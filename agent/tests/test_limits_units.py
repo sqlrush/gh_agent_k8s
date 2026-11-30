@@ -18,6 +18,8 @@ def test_every_limit_says_what_why_what_to_open_and_what_it_gains(key):
     text = limits.note(key, **INFO)
     assert "这次做不到" in text and "要做到需要" in text and "做到之后" in text
     assert "{" not in text, "占位没填完"
+    # 这段话模型原样转告用户,读的人就是用户本人:「由谁决定」只写用户(2026-11-30 真实对话里出现过别的称谓)
+    assert set(re.findall(r"由(\S{1,4}?)决定", text)) <= {"用户"}, text
     assert not re.search(r"未找到已验证方案|未明确方案", text), "不用否定式结论代替原因"
     assert not re.search(r"https?://|\b\d{1,3}(\.\d{1,3}){3}\b", text), "不出现地址"
 

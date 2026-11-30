@@ -37,7 +37,7 @@ LIMITS: Dict[str, Limit] = {
     "result_equivalence": Limit(
         what="改写前后的查询结果是否一致",
         why="白名单只允许对用户的 SQL 做 EXPLAIN(只出估算计划,不执行);核对结果要真正执行改写前后两条 SQL",
-        need="由客户决定是否允许在只读、限时、抽样的条件下执行这两条 SQL",
+        need="中间件团队开放「在只读、限时、抽样的条件下执行用户给的查询」,并由用户决定是否允许执行这两条 SQL",
         gain="改写能标「结果一致,已核对」"),
     # 统计信息陈旧:代价推演的校准闸不放行(skills/gaussdb-sqltune/scripts/derivation.py)
     "stale_stats": Limit(

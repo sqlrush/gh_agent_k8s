@@ -5,12 +5,14 @@
 
 Usage:
     lockwait.py -c <conn> [--limit 20] [--format json] [--timeout 30]
-    lockwait.py -c <conn> --from 'YYYY-MM-DD HH:MM[:SS]' [--to …]   # 时段回看(aspchain.py)
+    lockwait.py --from 'YYYY-MM-DD HH:MM[:SS]' [--to …]   # 时段回看:只说明回看不了(见下)
 
-**此刻模式只能在堵塞发生时抓。** openGauss 的 statement_history 只记
-lock_wait_time 总量，不记当时是谁在阻塞。事后追查「某段时间谁挡了谁」走 --from/--to：
-读活跃会话采样（gs_asp，每个样本带 block_sessionid），粒度约 10 秒、受保留天数限制，
-见 aspchain.py。（2026-10-21 之前这里写「事后做不到」——那时只看了 statement_history。）
+**只能在堵塞发生时抓。** openGauss 的 statement_history 只记 lock_wait_time 总量，不记当时是谁在阻塞。
+2026-10-21 起 --from/--to 曾读活跃会话采样(ASP)回看某段时间谁挡了谁;**2026-12-01 v1.5.5 移除**:
+现场转来的厂商说明 —— 查询 ASP 内存视图(dbe_perf.local_active_session 等)概率触发死循环、内存耗尽、
+主备倒换,生产环境禁止查询。lockwait.asp_* 三条白名单脚本与 aspchain.py 一并删除。--from/--to 参数保留
+(旧提示词、别的技能给出的命令照样能跑),但不连库、不取数:如实说回看不了 + 限制说明
+(common/limits.py 的 asp_forbidden),退出码 0。
 
 **本文件与 task-7-brief.md 的三处对照（详见 task-7-report.md）：**
 
@@ -51,10 +53,10 @@ for _anc in _HERE.parents:                      # locate common/
 import common  # noqa: E402
 from common import access  # noqa: E402
 from common import cli  # noqa: E402
+from common import limits  # noqa: E402
 from common.finding import Finding, Severity, findings_to_json  # noqa: E402
 from common.grmp.values import as_float, as_int, is_null  # noqa: E402
 from common.lockmodes import conflicts  # noqa: E402
-import aspchain  # noqa: E402
 import chain  # noqa: E402
 import deadlocklog  # noqa: E402
 import deadlockreport  # noqa: E402
@@ -71,6 +73,24 @@ WAIT_CRIT_S = 60.0
 PAIRS_SCRIPT = "lockwait.pairs"
 CHAIN_SCRIPT = "lockwait.chain"
 
+TS_FMT = "%Y-%m-%d %H:%M:%S"
+
+# 此刻模式没发现时的一句话结论(2026-12-01 v1.5.5 降噪 N9):现场噪音报告 —— 空结果时 JSON 只有空 findings、
+# 没有一句结论;健康检查报「长事务挡住 vacuum」而这里报无阻塞,被当成口径不一致。两者是不同现象,判定不改,
+# 只在这里指一句长事务与空闲事务的去处。
+NO_WAIT = "此刻没有锁等待与阻塞链（检查于 %s）。"
+XACT_HINT = "长事务与空闲事务看健康检查的事务维。"
+
+# 时段回看回看不了的原因(2026-12-01 v1.5.5 移除 ASP 查询,见模块说明);详细的原因与替代办法在限制说明里
+SPAN_LIMITS = ("asp_forbidden",)
+SPAN_REASON = "生产环境禁止查询活跃会话采样（ASP）的内存视图"
+SPAN_UNAVAILABLE = "过去时段的锁阻塞回看不了：" + SPAN_REASON
+
+
+def _clock() -> str:
+    """本机此刻(检查时间)。单列一个函数,单测可以换掉。"""
+    return datetime.now().strftime(TS_FMT)
+
 
 @dataclass(frozen=True)
 class LockReport:
@@ -79,6 +99,7 @@ class LockReport:
     roots: dict = field(default_factory=dict)
     deadlocks: list = field(default_factory=list)
     findings: list = field(default_factory=list)
+    checked_at: str = ""          # 取数时刻 'YYYY-MM-DD HH:MM:SS'(本机时间,2026-12-01 v1.5.5 N9)
 
 
 def _mode_conflict(holder_mode, waiter_mode):
@@ -192,6 +213,7 @@ def collect(runner, limit: int) -> LockReport:
     # limit 截断原始行，_filter_conflicting() 再从截断后的结果里剔除旁观
     # 者。所以 --limit 20 之后拿到的真冲突对可能少于 20 条（截断掉的那些
     # 原始行里如果混了旁观者，真冲突的名额被占掉了）。不是本次要改的行为。
+    checked_at = _clock()
     raw_pairs = runner.run(PAIRS_SCRIPT, {"limit": int(limit)})
     pairs = _filter_conflicting(raw_pairs)
     pairs = pairs + _queued_behind(raw_pairs, pairs)
@@ -202,7 +224,7 @@ def collect(runner, limit: int) -> LockReport:
     deadlocks = chain.cycles(edges)
     findings = _judge(pairs, deadlocks) + _ddl_findings(pairs)
     return LockReport(pairs=pairs, edges=edges, roots=roots,
-                      deadlocks=deadlocks, findings=findings)
+                      deadlocks=deadlocks, findings=findings, checked_at=checked_at)
 
 
 def _wait_seconds(p: dict):
@@ -289,6 +311,41 @@ def kb_section(findings) -> str:
     return kbquery.section_for(list(findings), alias=current_alias())[0]
 
 
+def _hms(ts: str) -> str:
+    """'YYYY-MM-DD HH:MM:SS' → 'HH:MM:SS';没记下检查时间时如实说。"""
+    return ts[11:19] if len(ts or "") >= 19 else "时间未记录"
+
+
+def empty_sentence(rep: LockReport) -> str:
+    """没有阻塞对、也没有死锁环时的一句话结论(2026-12-01 v1.5.5 N9)。
+
+    阻塞链视图里还有等待边、只是没配出成对明细时(两条查询之间状态变了),不说「没有阻塞链」——
+    那与链数据矛盾;如实说有几条边、请稍后再查一次。"""
+    at = _hms(rep.checked_at)
+    if rep.edges:
+        return ("此刻没有配出成对的锁等待明细（检查于 %s），但阻塞链视图里还有 %d 条等待边 —— "
+                "两条查询之间状态可能已经变化，请稍后再查一次。" % (at, len(rep.edges)))
+    return NO_WAIT % at + XACT_HINT
+
+
+def summary(rep: LockReport) -> str:
+    """JSON 的 summary:一句话结论,有没有发现都给(2026-12-01 v1.5.5 N9,空结果时不再只有空 findings)。"""
+    if not rep.pairs and not rep.deadlocks:
+        return empty_sentence(rep)
+    at = _hms(rep.checked_at)
+    if not rep.pairs:
+        return "检测到 %d 个死锁环，但未能取得对应的持有者/等待者明细（检查于 %s）。" % (len(rep.deadlocks), at)
+    waiters = {as_int(p.get("waiter_sessionid")) for p in rep.pairs}
+    ring = "；检测到 %d 个死锁环" % len(rep.deadlocks) if rep.deadlocks else ""
+    return "此刻有 %d 对阻塞关系，涉及 %d 个等待会话（检查于 %s）%s。" % (len(rep.pairs), len(waiters), at, ring)
+
+
+def to_json(rep: LockReport) -> str:
+    """此刻模式的 --format json:统一信封 + summary + checked_at(只增不减,health 汇总照旧只读 findings)。"""
+    d = json.loads(findings_to_json(rep.findings, skill=SKILL))
+    return json.dumps(dict(d, summary=summary(rep), checked_at=rep.checked_at), ensure_ascii=False, indent=2)
+
+
 def render_markdown(rep: LockReport) -> str:
     if not rep.pairs:
         # **空结果要明说。** 空白会被读成「这项没查」。
@@ -300,8 +357,8 @@ def render_markdown(rep: LockReport) -> str:
                     "等待者明细（两次查询之间状态发生了变化）。环上的会话："
                     + "；".join(" → ".join(str(s) for s in ring) + " → …回到起点"
                                 for ring in rep.deadlocks) + "\n\n" + kb_section(rep.findings))
-        return ("# 锁堵塞分析\n\n当前无锁等待 —— 查询正常返回，"
-                "没有任何会话在等锁。\n\n" + kb_section(rep.findings))
+        # 一句话结论 + 长事务的去处(2026-12-01 v1.5.5 N9;原先是「当前无锁等待 —— 查询正常返回……」)
+        return "# 锁堵塞分析\n\n" + empty_sentence(rep) + "\n\n" + kb_section(rep.findings)
 
     waiter_ids = sorted({as_int(p.get("waiter_sessionid")) for p in rep.pairs})
     deepest = max((chain.depth(rep.edges, sid) for sid in waiter_ids), default=0)
@@ -764,48 +821,35 @@ def run_deadlock_log(path: str, fmt: str) -> int:
     return 0
 
 
-def _span_ts(text: str, what: str) -> str:
-    """'YYYY-MM-DD HH:MM[:SS]' → 'YYYY-MM-DD HH:MM:SS';格式不对抛 ValueError(白名单的 DateTime 参数只认这一种)。"""
-    t = " ".join((text or "").replace("T", " ").split())
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
-        try:
-            return datetime.strptime(t, fmt).strftime(aspchain.TS_FMT)
-        except ValueError:
-            continue
-    raise ValueError("%s %r 格式不对,要 YYYY-MM-DD HH:MM 或 YYYY-MM-DD HH:MM:SS(数据库所在时区)" % (what, text))
+def _span_text(text: str) -> str:
+    """用户给的时段端点:只规整空白后回显(不再取数,也就不再按白名单的 DateTime 格式校验)。"""
+    return " ".join((text or "").replace("T", " ").split())
 
 
-def run_span(runner, args) -> int:
-    """时段回看:某段时间里谁挡了谁。终点不给 = 到数据库此刻。"""
-    try:
-        begin = _span_ts(args.from_, "--from")
-        end = _span_ts(args.to, "--to") if args.to else ""
-        if not end:
-            st = aspchain.parse_status(runner.run(aspchain.STATUS_SCRIPT,
-                                                  {"begin_time": begin, "end_time": begin}))
-            end = st.db_now or datetime.now().strftime(aspchain.TS_FMT)
-        if end <= begin:
-            raise ValueError("终点 %s 不晚于起点 %s" % (end, begin))
-        rep = aspchain.collect(runner, begin, end)
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    except (common.DBError, access.QueryError) as exc:
-        # 现场环境没导入新增的三条白名单时落到这里:说清是缺脚本,不是「没有锁等待」
-        print(f"error: 时段锁回溯取数失败({exc})。需要白名单里有 {aspchain.STATUS_SCRIPT} / "
-              f"{aspchain.PAIRS_SCRIPT} / {aspchain.SESSIONS_SCRIPT} 三条脚本", file=sys.stderr)
-        return 2
-    findings = aspchain.judge(rep, DIM, WAIT_WARN_S, WAIT_CRIT_S)
+def _span_sentence(begin: str, end: str) -> str:
+    return "%s → %s 这段时间的锁阻塞回看不了：%s。替代办法见限制说明。" % (begin, end or "此刻", SPAN_REASON)
+
+
+def span_dict(begin: str, end: str) -> dict:
+    """--from/--to 的 JSON(2026-12-01 v1.5.5):findings 为空;asp 段保留原有各键(值为空)并加 available=false ——
+    JSON 契约只增不减,读 asp 段的一方拿到的是「回看不了 + 原因」,不会当成「时段内没有锁等待」。"""
+    asp = {"available": False, "unavailable": SPAN_UNAVAILABLE, "begin": begin, "end": end, "basis": "",
+           "step_s": None, "samples": 0, "sources": {}, "truncated": False, "chains": [], "roots": [], "pairs": []}
+    d = json.loads(findings_to_json([], skill=SKILL))
+    return dict(d, summary=_span_sentence(begin, end), asp=asp, limits=limits.section(SPAN_LIMITS))
+
+
+def render_span(begin: str, end: str) -> str:
+    return "# 锁堵塞分析（时段回看）\n\n" + _span_sentence(begin, end) + "\n" + limits.section(SPAN_LIMITS)
+
+
+def run_span(args) -> int:
+    """时段回看:不连库、不取数,如实说回看不了 + 限制说明,退出码 0(2026-12-01 v1.5.5,见模块说明)。"""
+    begin, end = _span_text(args.from_), _span_text(args.to)
     if args.format == "json":
-        d = json.loads(findings_to_json(findings, skill=SKILL))
-        d["asp"] = aspchain.to_dict(rep)
-        print(json.dumps(d, ensure_ascii=False, indent=2))
-        return 0
-    conn = common.config.resolved_name(args.conn)
-    out = aspchain.render_markdown(rep, findings, conn, args.limit)
-    if findings:
-        out += kb_section(findings)
-    print(out, end="")
+        print(json.dumps(span_dict(begin, end), ensure_ascii=False, indent=2))
+    else:
+        print(render_span(begin, end), end="")
     return 0
 
 
@@ -820,15 +864,17 @@ def main(argv: Optional[list] = None) -> int:
     # 死锁明细只在数据库日志里(次数之外数据库不留),本工具读不到日志 —— 由用户把日志段给过来
     ap.add_argument("--deadlock-log", default="", metavar="文件|-",
                     help="解析数据库日志里的死锁段(含 deadlock detected 的那几段);- 表示从标准输入读。不连库")
-    # 时段回看:读活跃会话采样(gs_asp),不生成 恢复操作(见 aspchain.py)
+    # 时段回看:2026-12-01 v1.5.5 起不再取数(生产环境禁止查询 ASP 内存视图),参数保留,只说明回看不了与替代办法
     ap.add_argument("--from", dest="from_", default="", metavar="'YYYY-MM-DD HH:MM'",
-                    help="时段回看起点(数据库所在时区);给了就不看此刻,改读活跃会话采样")
+                    help="时段回看起点。不连库:只说明过去时段的锁阻塞回看不了及替代办法")
     ap.add_argument("--to", default="", metavar="'YYYY-MM-DD HH:MM'", help="时段回看终点;不给 = 到此刻")
     args = ap.parse_args(argv)
     if args.deadlock_log:
         return run_deadlock_log(args.deadlock_log, args.format)
     if args.to and not args.from_:
         ap.error("--to 要和 --from 一起给")
+    if args.from_:
+        return run_span(args)          # 不建连接、不调任何脚本
     cli.apply_session_arg(args)
 
     try:
@@ -836,8 +882,6 @@ def main(argv: Optional[list] = None) -> int:
     except (common.ConfigError, common.CredentialError, access.AccessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if args.from_:
-        return run_span(runner, args)
     try:
         rep = collect(runner, args.limit)
     except (common.DBError, access.QueryError) as exc:
@@ -845,7 +889,7 @@ def main(argv: Optional[list] = None) -> int:
         return 2
     try:
         if args.format == "json":
-            print(findings_to_json(rep.findings, skill=SKILL))
+            print(to_json(rep))
         else:
             print(render_markdown(rep), end="")
         return 0

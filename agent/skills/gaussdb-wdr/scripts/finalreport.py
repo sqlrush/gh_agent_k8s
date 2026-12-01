@@ -187,7 +187,7 @@ def _ansi_table(t, color: bool) -> str:
     if t.headline:
         out += "  " + t.headline + "\n"
     out += box_table(t.headers, t.rows) + "\n"
-    return out + ("  " + t.footer + "\n" if getattr(t, "footer", "") else "")
+    return out + "".join("  %s\n" % line for line in (getattr(t, "footer", "") or "").splitlines() if line.strip())
 
 
 def _emit_ansi(m: _ReportModel, color: bool) -> str:

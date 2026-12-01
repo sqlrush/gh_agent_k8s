@@ -141,22 +141,28 @@ def _screener(runner, include_system: bool):
     return run
 
 
+def _tail_lines(system_sql: Optional[dict]) -> list:
+    """榜单末尾的几行(各占一行,空的不出):
+    ① 「另有 N 条系统 SQL 未列入(合计 X 秒)」(2026-12-01 v1.5.5 N5,口径见 syssql.Screening.footer,不转述);
+    ② 被排除的审计日志查询合计耗时大时单独一句(2026-12-01 v1.5.5 现场反馈第 2 项,要转述;见 Screening.audit_note)。"""
+    sysq = system_sql or {}
+    return [x for x in (sysq.get("note") or "", (sysq.get("audit") or {}).get("note") or "") if x]
+
+
 def _screen_line(system_sql: Optional[dict]) -> str:
-    """榜单末尾那一行「另有 N 条系统 SQL 未列入(合计 X 秒)」(2026-12-01 v1.5.5 N5,口径见 syssql.Screening.footer)。"""
-    note = (system_sql or {}).get("note") or ""
-    return ("\n> %s\n" % note) if note else ""
+    return "".join("\n> %s\n" % line for line in _tail_lines(system_sql))
 
 
 def _note_after(system_sql: Optional[dict]) -> None:
-    """--format json 时那一行走 stderr,而且要排在 JSON 之后(2026-12-01 v1.5.5 N5)。
+    """--format json 时那几行走 stderr,而且要排在 JSON 之后(2026-12-01 v1.5.5 N5)。
 
     stdout 接到管道时有缓冲、stderr 没有:不先冲掉 stdout,合并输出里这句会跑到 JSON 前面去 ——
     现场看到的「排除说明放在榜首」就是这样来的。sql_id 清单在存档的 system_sql.excluded 里。
     """
-    note = (system_sql or {}).get("note") or ""
-    if note:
+    lines = _tail_lines(system_sql)
+    if lines:
         sys.stdout.flush()
-        print(note, file=sys.stderr)
+        print("\n".join(lines), file=sys.stderr)
 
 
 def _sample(runner, at: str) -> "delta_mod.Sample":
@@ -557,9 +563,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             # 而看榜的人完全不知道自己看的是多长时间的总量。
             win = _stats_window(runner)
             if screening.all_excluded():
-                # 榜是空的,「另有 N 条系统 SQL 未列入」那句不再重复(2026-12-01 v1.5.5)
+                # 榜是空的,「另有 N 条系统 SQL 未列入」那句不再重复(2026-12-01 v1.5.5);审计那一句照样要有
                 print("## Top SQL by %s\n\n%s。\n" % (args.by, screening.all_excluded_text(
                     args.limit + syssql.SCREEN_MARGIN, "按%s排的" % _BY_CN.get(args.by, args.by))))
+                if screening.audit_note():
+                    print("> %s\n" % screening.audit_note())
             else:
                 print(stmt_table("Top SQL by " + args.by, rows, args.by), end="")
                 print(_screen_line(system_sql), end="")

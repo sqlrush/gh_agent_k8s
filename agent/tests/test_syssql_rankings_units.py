@@ -91,7 +91,8 @@ def test_slowsql_says_the_ranking_was_all_system_sql_not_that_stats_are_off(monk
     monkeypatch.setattr(slowsql.cli, "apply_session_arg", lambda args: None)
     assert slowsql.main(["-c", "x"]) == 0
     out = capsys.readouterr().out
-    assert "平均耗时超过 1000 ms 的 1 条全是非业务 SQL(内核、数据字典、会话设置、运维管理等),没有业务语句" in out and "enable_stmt_track" not in out
+    assert ("平均耗时超过 1000 ms 的 1 条全是非业务 SQL(内核、数据字典、会话设置、运维管理、审计日志查询、COPY 等),"
+            "没有业务语句") in out and "enable_stmt_track" not in out
 
 
 def _drow(sid, query, total):

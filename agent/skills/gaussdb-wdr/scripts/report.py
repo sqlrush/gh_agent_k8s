@@ -13,6 +13,7 @@ import json
 
 import render
 import wdr_degrade
+import wdr_topsql
 from common import kbsection
 from model import Evidence
 
@@ -41,8 +42,8 @@ def _dim_text(d) -> str:
         out += f"{d.headline}\n\n"
     if d.headers and d.rows:
         out += render.table(d.headers, d.rows) + "\n"
-    if d.footer:                 # 表后一行(排除口径等,2026-12-01 v1.5.5 N5):放在表格之后,不占标题
-        out += f"> {d.footer}\n\n"
+    # 表后几行(排除口径、审计那一句,2026-12-01 v1.5.5):放在表格之后,不占标题,一句一行
+    out += wdr_topsql.footer_md(d.footer)
     return out
 
 

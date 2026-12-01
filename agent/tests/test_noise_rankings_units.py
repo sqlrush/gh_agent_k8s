@@ -203,8 +203,9 @@ def _stmt(sid, query):
 
 
 def test_slowsql_table_marks_rows_and_the_footer_says_follow_the_mark():
+    # COPY 自 2026-12-01 v1.5.5 起不上榜(syssql 归「数据同步与导入导出」),榜上会被标「非查询」的是 INSERT / UPDATE 这类
     out = slowsql.stmt_table("Slow SQL", [_stmt("1", "SELECT * FROM fl.a WHERE id = ?"),
-                                         _stmt("2", "COPY fl.b FROM STDIN"), _stmt("3", "SELECT * FROM fl.c")])
+                                         _stmt("2", "INSERT INTO fl.b SELECT * FROM fl.c"), _stmt("3", "SELECT * FROM fl.c")])
     assert "| 计划 | QUERY |" in out
     assert "| 取计划请走 SQL 调优 |" in out and "| 非查询语句,不取计划 |" in out
     assert "(「计划」列有标记的按标记走)" in out

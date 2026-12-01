@@ -383,3 +383,20 @@ def test_final_report_with_nothing_collected_is_one_sentence(fmt, tmp_path):
                                     Interp(), fmt=fmt, no_color=True, kb_dir=tmp_path)
     assert wdr_degrade.NOTHING_COLLECTED in out and "这次全部 2 项都查不了" in out
     assert "① 负载画像" not in out and "附录" not in out
+
+
+# ---------------------------------------------------------------- 审计日志查询与 COPY(2026-12-01 v1.5.5 现场反馈第 2、4 项)
+
+def test_wdr_top_sql_drops_audit_and_copy_and_adds_the_audit_line_with_db_time_as_basis():
+    rows = [stmt("7", 299, "SELECT * FROM pg_query_audit(now()-interval '1 day', now())"),
+            stmt("8", 120, "COPY (select REGEXP_REPLACE(t.OPERATION_NO, ?, ?, ?), t.INST_NUM from ods.t t) TO STDOUT"),
+            stmt("1", 200)]
+    d = C.collect_topsql(Runner(rows), _opt())                      # 窗口 DB time 1000 秒
+    assert [r[0] for r in d.rows] == ["1"]
+    first, second = d.footer.splitlines()
+    assert first == "另有 2 条系统 SQL 未列入(合计 419 秒)"
+    assert second.startswith("其中审计日志查询(pg_query_audit)1 条、合计 299 秒,占窗口 DB time 30%")
+    assert d.notes["kinds"] == {"审计日志查询": 1, "数据同步与导入导出(COPY)": 1}
+    assert d.notes["audit"]["basis"] == "窗口 DB time" and d.notes["audit"]["note"] == second
+    out = report.render_evidence(Evidence(conn="og5", window=Window(begin_id=1, end_id=2), dims=[d]))
+    assert ("> " + first + "\n\n> " + second) in out, "两句各成一行,提示词按行区分转不转述"

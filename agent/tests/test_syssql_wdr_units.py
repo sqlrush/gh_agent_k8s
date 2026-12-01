@@ -67,4 +67,5 @@ def test_system_sql_is_neither_listed_nor_picked_as_a_culprit():
 
 def test_a_window_with_only_system_sql_says_so():
     d = C.collect_topsql(Runner([stmt("9", 5, "select count(*) from pg_class")]), _opt())
-    assert d.headline == "窗口内只有内核系统 SQL(1 条,合计 5.0 秒),没有业务语句"
+    # 2026-12-01 v1.5.5:被排除的还有审计日志查询、COPY,统称「非业务 SQL」
+    assert d.headline == "窗口内只有非业务 SQL(1 条,合计 5.0 秒),没有业务语句"

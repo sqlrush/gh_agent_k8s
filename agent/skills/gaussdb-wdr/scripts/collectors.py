@@ -308,8 +308,8 @@ def collect_topsql(runner, opt: Options) -> DimResult:
     d = DimResult(dimension=DIM_TOPSQL, available=True,
                   headers=["sql_id", "calls", "elapsed_s", "cpu_s", "spill_MB", "物理读(块)", pct_header, "query"])
     # 2026-12-01 v1.5.5(N5):排除说明不再挂在 headline(榜首)后面,改成表后一行;sql_id 清单只进 notes(JSON)
-    d.footer = _topsql_footer(screening, cut, min_pct)
-    d.notes = _topsql_notes(screening, cut, min_pct)
+    d.footer = _topsql_footer(screening, cut, min_pct, db_time_us)
+    d.notes = _topsql_notes(screening, cut, min_pct, db_time_us)
     if not items:
         d.headline = _empty_headline(screening, wide, db_time_us, min_pct)
         return d

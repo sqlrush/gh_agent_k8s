@@ -122,17 +122,35 @@ def cpu_share_text(cpu_us: float, elapsed_us: float) -> str:
     return "CPU 时间/耗时 %d%%%s" % (pct, "(并行执行时可超过 100%)" if pct > 100 else "")
 
 
-def _topsql_footer(screening, cut: int, min_pct: float) -> str:
-    """Top SQL 表之后那一行:排除了几条系统 SQL、入榜门槛截掉了几条(2026-12-01 v1.5.5 N5 / N8)。没有就空串。"""
+def footer_md(footer: str) -> str:
+    """表后几行的 markdown:一行一个引用块(排除口径与审计那一句分开,提示词按行区分转不转述)。"""
+    return "".join("> %s\n\n" % line for line in (footer or "").splitlines() if line.strip())
+
+
+# 审计那一句里占比的分母:有窗口 DB time 时用它(与「占DB time%」列同一个分母),没有就用本榜涵盖总耗时
+_AUDIT_BASIS_DBTIME = "窗口 DB time"
+
+
+def _audit_basis(db_time_us: int) -> tuple:
+    return (db_time_us / 1e6, _AUDIT_BASIS_DBTIME) if db_time_us > 0 else (None, "本榜涵盖总耗时")
+
+
+def _topsql_footer(screening, cut: int, min_pct: float, db_time_us: int = 0) -> str:
+    """Top SQL 表之后的几行(一行一句,没有就空串):
+    ① 排除了几条系统 SQL、入榜门槛截掉了几条(2026-12-01 v1.5.5 N5 / N8),不转述;
+    ② 被排除的审计日志查询合计耗时大时单独一句(2026-12-01 v1.5.5 现场反馈第 2 项),要转述。"""
     parts = [screening.footer()] if screening.footer() else []
     if cut:
         parts.append("占 DB time 不足 %g%% 的 %d 条未列入" % (min_pct, cut))
-    return ";".join(parts)
+    audit = screening.audit_note(*_audit_basis(db_time_us))
+    return "\n".join(x for x in (";".join(parts), audit) if x)
 
 
-def _topsql_notes(screening, cut: int, min_pct: float) -> dict:
-    """只进 JSON 的明细:排除的 sql_id 清单与补取次数(syssql.Screening.as_dict)、入榜门槛截掉的条数。"""
-    return dict(screening.as_dict(), below_entry=cut, entry_min_dbtime_pct=min_pct)
+def _topsql_notes(screening, cut: int, min_pct: float, db_time_us: int = 0) -> dict:
+    """只进 JSON 的明细:排除的 sql_id 清单与补取次数(syssql.Screening.as_dict)、入榜门槛截掉的条数;
+    audit 按本窗口的分母重算(与文字里那一句一致)。"""
+    return dict(screening.as_dict(), below_entry=cut, entry_min_dbtime_pct=min_pct,
+                audit=screening.audit_dict(*_audit_basis(db_time_us)))
 
 
 def _empty_headline(screening, wide: list, db_time_us: int, min_pct: float) -> str:
@@ -142,7 +160,8 @@ def _empty_headline(screening, wide: list, db_time_us: int, min_pct: float) -> s
         return "窗口内没有单条占 DB time ≥%g%% 的业务 SQL(最高的 %s 占 %.2f%%)" % (min_pct, wide[0][0], best)
     if screening.excluded_ids:
         cost = ",合计 %.1f 秒" % screening.excluded_seconds if screening.excluded_seconds > 0 else ""
-        return "窗口内只有内核系统 SQL(%d 条%s),没有业务语句" % (len(screening.excluded_ids), cost)
+        # 2026-12-01 v1.5.5:被排除的不只是内核 SQL(还有审计日志查询、COPY),说「非业务 SQL」
+        return "窗口内只有非业务 SQL(%d 条%s),没有业务语句" % (len(screening.excluded_ids), cost)
     return "窗口内无正增量 SQL"
 
 

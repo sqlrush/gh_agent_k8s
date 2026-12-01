@@ -17,6 +17,7 @@ from typing import Dict, List, Tuple
 
 import render
 import wdr_degrade
+import wdr_topsql
 from appendix import _emit_next_steps, _emit_quarantine_md, _emit_sql_appendix
 from interp import PRIORITIES
 from model import DIM_DBSTAT, DIM_LOADPROFILE, DIM_TOPSQL, DIM_WAITS
@@ -82,8 +83,7 @@ def _table(t) -> str:
         out += "%s\n\n" % t.headline
     if t.headers and t.rows:
         out += render.table(t.headers, t.rows) + "\n"
-    if getattr(t, "footer", ""):    # 表后一行(排除口径等,2026-12-01 v1.5.5 N5)
-        out += "> %s\n\n" % t.footer
+    out += wdr_topsql.footer_md(getattr(t, "footer", ""))     # 表后几行(排除口径、审计那一句,2026-12-01 v1.5.5)
     return out
 
 

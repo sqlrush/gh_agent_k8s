@@ -240,7 +240,8 @@ def test_all_excluded_is_told_apart_from_an_empty_ranking():
 
 def test_all_excluded_text_says_whether_the_fetch_was_capped():
     s = _screen([_Row(str(i), "select count(*) from pg_class") for i in range(3)], want=3)
-    assert s.all_excluded_text(10, "按耗时排的") == "按耗时排的 3 条全是非业务 SQL(内核、数据字典、会话设置、运维管理等),没有业务语句"
+    assert s.all_excluded_text(10, "按耗时排的") == (
+        "按耗时排的 3 条全是非业务 SQL(内核、数据字典、会话设置、运维管理、审计日志查询、COPY 等),没有业务语句")
     assert "再往后的没取" in s.all_excluded_text(3, "按耗时排的")
     assert "include-system" not in s.all_excluded_text(3, "按耗时排的"), "不引导用户去看系统 SQL"
 

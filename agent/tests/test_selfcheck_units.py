@@ -86,10 +86,13 @@ class _Runner:
         return [{"x": "1"}]
 
 
-def _run(monkeypatch, tmp_path, runner, capsys, kb=True):
+def _run(monkeypatch, tmp_path, runner, capsys, kb=True, kb_reason=""):
+    """kb=True:目录在;kb_reason 非空 = 目录在但没接上(空库、kb.yaml 无效,1.5.5 起自检说准原因)。"""
+    import common.kbsection as kbsection
     kb_dir = tmp_path / "kb"
     if kb:
         kb_dir.mkdir()
+    monkeypatch.setattr(kbsection, "kb_status", lambda: (not kb_reason, kb_reason))
     monkeypatch.setenv("GSDB_KB_DIR", str(kb_dir))
     monkeypatch.setenv("GSDB_SKILLS_DIR", str(tmp_path))
     monkeypatch.setattr(sc.config, "resolve", lambda name=None: CONN)
@@ -255,3 +258,10 @@ def test_used_names_is_the_same_in_the_deployed_layout_and_equals_the_delivery(t
     sql = (_ROOT.parent / "docs" / "delivery" / "scripts.sql").read_text(encoding="utf-8")
     delivered = {n for n in reg.names() if re.search(r"%s" % re.escape(n), sql)}
     assert sc.used_names(reg, tmp_path) == sc.used_names(reg) == delivered
+
+
+
+def test_a_kb_dir_that_is_there_but_not_attached_says_why(monkeypatch, tmp_path, capsys):
+    """2026-12-01 v1.5.5:诊断报告未接入时不再逐份说,改由自检说准原因(与诊断时同一个判定)。"""
+    rc, out = _run(monkeypatch, tmp_path, _Runner(Registry().names()), capsys, kb=True, kb_reason="知识库是空的")
+    assert "知识库目录" in out and "未接入(知识库是空的)" in out

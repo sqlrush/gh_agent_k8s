@@ -466,7 +466,20 @@ def _describe(conn: Connection, note: str, path, role: str = "", handle: str = "
     if conn.driver == "grmp":
         out += ("\n> 中间件模式下 hypopg 虚拟索引验证不可用（白名单模型没有"
                 "跨语句持久会话）。sqltune 会改用代价推演给证据。\n")
-    return out
+    return out + _kb_note()
+
+
+def _kb_note() -> str:
+    """知识库未接入时在登录输出里说一次;接上了不说(2026-12-01 v1.5.5 降噪 N3:诊断报告里不再逐份说)。
+    判定与诊断时同一个(common/kbsection.kb_status,永不抛);旧技能包没有这个函数时不说。"""
+    try:
+        from common.kbsection import kb_status
+    except ImportError:
+        return ""
+    attached, reason = kb_status()
+    if attached:
+        return ""
+    return "\n> 知识库：未接入（%s）。本次对话里的诊断报告不再逐份提这件事，回答里也不用提。\n" % reason
 
 
 def _status(handle: str) -> int:

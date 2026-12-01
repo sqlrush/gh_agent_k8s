@@ -119,14 +119,24 @@ def check_install() -> List[Item]:
     items.append(Item("GSDB_SKILLS_DIR", OK if skills else FAIL,
                       skills or "没设:根提示词里的命令按它找脚本", "" if skills else DEPLOY))
     try:
-        from common.kb.config import resolve_kb_dir
-        kb = resolve_kb_dir(None)
-        items.append(Item("知识库目录", OK if kb.is_dir() else WARN,
-                          str(kb) if kb.is_dir() else "%s 不存在:gaussdb-kb 不可用,诊断报告里没有本行知识引用" % kb,
-                          "" if kb.is_dir() else DEPLOY))
+        items.append(_kb_item())
     except Exception as exc:  # noqa: BLE001 —— 自检本身不因为某一项出错而中断
         items.append(Item("知识库目录", WARN, _err(exc), DEPLOY))
     return items
+
+
+def _kb_item() -> "Item":
+    """知识库:目录在不在,在的话接没接上(2026-12-01 v1.5.5:诊断报告未接入时不再逐份说,改由登录与自检说;
+    目录在但是空库、kb.yaml 无效这类原因,用与诊断时同一个判定 kbsection.kb_status 说准)。"""
+    from common.kb.config import resolve_kb_dir
+    kb = resolve_kb_dir(None)
+    if not kb.is_dir():
+        return Item("知识库目录", WARN, "%s 不存在:gaussdb-kb 不可用,诊断报告里没有本行知识引用" % kb, DEPLOY)
+    from common.kbsection import kb_status
+    attached, reason = kb_status()
+    if attached:
+        return Item("知识库目录", OK, str(kb), "")
+    return Item("知识库目录", WARN, "%s 在,但知识库未接入(%s):诊断报告里没有本行知识引用" % (kb, reason), DEPLOY)
 
 
 def used_names(registry: Registry, skills: Optional[pathlib.Path] = None) -> set:

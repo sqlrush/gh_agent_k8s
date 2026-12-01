@@ -134,7 +134,7 @@ SELECT ''now'', to_char(now(), ''YYYY-MM-DD HH24:MI:SS'');
 
 -- [memanalyze.session_ctx_top] 内存最高的几个会话各自最大的内存上下文（按会话拆）
 --   读取：gs_session_memory_detail（sessid、sesstype、contextname、parent、totalsize、usedsize），窗口函数按会话汇总与排名
---   用途：内存冲高时定位到「哪个会话、哪类算子」：会话号对上 pg_stat_activity 就知道它正在执行哪条 SQL；不依赖 resource_track_level（现场为 query 时算子级资源跟踪不记录）。只扫一遍视图，最多返回 per_session × limit 行（默认 5 个会话 × 10 个上下文）。官方文档提示不要并发查询这一视图，技能内串行调用。必须在 postgres 库执行。只读
+--   用途：内存冲高时定位到「哪个会话、哪类算子」：上下文名按实测对应到算子类型（例如 HashBatchContext 对应哈希连接，TupleHashTable、AggContext 对应哈希聚合，TupleSort main 对应排序）；sessid 的尾号对上 pg_stat_activity 的 sessionid，就知道它正在执行哪条 SQL。不依赖 resource_track_level（现场为 query 时算子级资源跟踪不记录）。只扫一遍视图，返回行数不超过 limit（技能传 per_session=10、limit=50，即最多 5 个会话、每个会话 10 个上下文），按分配量 totalsize 排序。官方文档提示不要并发查询这一视图，技能内串行调用。必须在 postgres 库执行。只读
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.session_ctx_top', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT sessid, sesstype, contextname, parent, totalsize, usedsize, sess_total
 FROM (SELECT sessid, sesstype, contextname, parent, totalsize, usedsize,
              sum(totalsize) OVER (PARTITION BY sessid) AS sess_total,
@@ -147,7 +147,7 @@ LIMIT {{limit}};
 
 -- [memanalyze.sql_sort_hash] SQL 的排序 / 哈希连接内存与落盘（平均每次执行最高的）
 --   读取：dbe_perf.statement（unique_sql_id、user_name、query 前 300 字、n_calls、sort_count、sort_mem_used、sort_spill_size、hash_count、hash_mem_used、hash_spill_size）
---   用途：事后（冲高已经过去）找出单次执行排序 / 哈希连接内存需求最高的 SQL，作为算子级内存的实测依据；不依赖 resource_track_level。与 topsql.top_sql 同一视图、同样按 unique_sql_id 合并，开销同量级。必须在 postgres 库执行。只读
+--   用途：事后（冲高已经过去）找出单次执行排序 / 哈希连接内存需求最高的 SQL，作为算子级内存的实测依据；不依赖 resource_track_level。与 topsql.top_sql 同一视图、同样按 unique_sql_id 合并，开销同量级。缺的统计列补 0；哈希聚合、集合运算、物化不计入这几列，落盘的排序 sort_mem_used 记 0，所以按内存 + 落盘排序。必须在 postgres 库执行。只读
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.sql_sort_hash', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT unique_sql_id::text AS unique_sql_id, user_name, n_calls,
        sort_count, sort_mem_used, sort_spill_size,
        hash_count, hash_mem_used, hash_spill_size,

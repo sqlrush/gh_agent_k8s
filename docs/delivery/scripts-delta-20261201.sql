@@ -3,12 +3,12 @@
 -- =====================================================================
 --
 -- 适用前提：已导入过上一版的 133 条脚本。本文件只含相对那一版的**增量**，
--- 不要整份重导（整份见同目录 scripts.sql，共 133 条）。
+-- 不要整份重导（整份见同目录 scripts.sql，共 135 条）。
 --
 -- 从 agent-v1.5.4 升级到 agent-v1.5.5;更早的版本请改用同目录 scripts-align.sql 一次对齐
 --
---   新增   3 条 INSERT
---   更新   1 条 UPDATE
+--   新增   5 条 INSERT
+--   更新   2 条 UPDATE
 --
 -- 全部脚本均为**只读查询**，只访问系统视图与系统表，不读业务数据、
 -- 不含 DML/DDL、不修改任何对象。
@@ -25,7 +25,7 @@
 --   2. id 用 `grmp.script_config_seq.nextval`，不硬编码，避免与现有记录冲突。
 --
 -- =====================================================================
--- 一、新增 3 条
+-- 一、新增 5 条
 -- =====================================================================
 
 -- [lockwait.hist_pairs] 时段内的锁阻塞对（只读落表的活跃会话采样 gs_asp）
@@ -132,8 +132,45 @@ UNION ALL
 SELECT ''now'', to_char(now(), ''YYYY-MM-DD HH24:MI:SS'');
 ', '[{"key":"begin_time","value":"","type":"DATETIME","autoAcquire":false},{"key":"end_time","value":"","type":"DATETIME","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 
+-- [memanalyze.session_ctx_top] 内存最高的几个会话各自最大的内存上下文（按会话拆）
+--   读取：gs_session_memory_detail（sessid、sesstype、contextname、parent、totalsize、usedsize），窗口函数按会话汇总与排名
+--   用途：内存冲高时定位到「哪个会话、哪类算子」：会话号对上 pg_stat_activity 就知道它正在执行哪条 SQL；不依赖 resource_track_level（现场为 query 时算子级资源跟踪不记录）。只扫一遍视图，最多返回 per_session × limit 行（默认 5 个会话 × 10 个上下文）。官方文档提示不要并发查询这一视图，技能内串行调用。必须在 postgres 库执行。只读
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.session_ctx_top', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT sessid, sesstype, contextname, parent, totalsize, usedsize, sess_total
+FROM (SELECT sessid, sesstype, contextname, parent, totalsize, usedsize,
+             sum(totalsize) OVER (PARTITION BY sessid) AS sess_total,
+             row_number() OVER (PARTITION BY sessid ORDER BY totalsize DESC) AS rn
+        FROM (SELECT sessid, sesstype, contextname, parent, totalsize, usedsize FROM gs_session_memory_detail) d) t
+WHERE rn <= {{per_session}}
+ORDER BY sess_total DESC, sessid, totalsize DESC
+LIMIT {{limit}};
+', '[{"key":"per_session","value":"","type":"INTEGER","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
+
+-- [memanalyze.sql_sort_hash] SQL 的排序 / 哈希连接内存与落盘（平均每次执行最高的）
+--   读取：dbe_perf.statement（unique_sql_id、user_name、query 前 300 字、n_calls、sort_count、sort_mem_used、sort_spill_size、hash_count、hash_mem_used、hash_spill_size）
+--   用途：事后（冲高已经过去）找出单次执行排序 / 哈希连接内存需求最高的 SQL，作为算子级内存的实测依据；不依赖 resource_track_level。与 topsql.top_sql 同一视图、同样按 unique_sql_id 合并，开销同量级。必须在 postgres 库执行。只读
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.sql_sort_hash', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT unique_sql_id::text AS unique_sql_id, user_name, n_calls,
+       sort_count, sort_mem_used, sort_spill_size,
+       hash_count, hash_mem_used, hash_spill_size,
+       substr(query, 1, 300) AS query
+  FROM (SELECT unique_sql_id,
+               max(query) AS query,
+               sum(n_calls) AS n_calls,
+               sum(COALESCE(sort_count, 0)) AS sort_count,
+               sum(COALESCE(sort_mem_used, 0)) AS sort_mem_used,
+               sum(COALESCE(sort_spill_size, 0)) AS sort_spill_size,
+               sum(COALESCE(hash_count, 0)) AS hash_count,
+               sum(COALESCE(hash_mem_used, 0)) AS hash_mem_used,
+               sum(COALESCE(hash_spill_size, 0)) AS hash_spill_size,
+               CASE WHEN count(DISTINCT user_name) = 1 THEN max(user_name) END AS user_name
+          FROM (SELECT unique_sql_id, user_name, query, n_calls, sort_count, sort_mem_used, sort_spill_size, hash_count, hash_mem_used, hash_spill_size FROM dbe_perf.statement) s
+         GROUP BY unique_sql_id) t
+ WHERE sort_mem_used + hash_mem_used + sort_spill_size + hash_spill_size > 0
+ ORDER BY (sort_mem_used + hash_mem_used + sort_spill_size + hash_spill_size)::numeric / GREATEST(n_calls, 1) DESC
+ LIMIT {{limit}};
+', '[{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
+
 -- =====================================================================
--- 二、更新 1 条已有脚本（SQL 正文 / 参数定义 / 执行库）
+-- 二、更新 2 条已有脚本（SQL 正文 / 参数定义 / 执行库）
 -- =====================================================================
 
 -- [health.wal_slots]
@@ -156,17 +193,27 @@ UPDATE grmp.script_config
        last_modify_time = now()
  WHERE script_name = 'health.wal_slots';
 
+-- [memanalyze.activity]
+--   **多取一列 unique_sql_id**(会话正在执行的语句的归一化 ID):内存分析把内存最高的会话对上它正在执行的 SQL, 交给 SQL 调优时用这个 ID。筛选、其余列不变。只读。
+UPDATE grmp.script_config
+   SET script_content   = 'SELECT sessionid, pid, usename, application_name, state, query, unique_sql_id FROM pg_stat_activity;
+',
+       last_modify_user = '999999999',
+       last_modify_time = now()
+ WHERE script_name = 'memanalyze.activity';
+
 -- =====================================================================
 -- 三、导入后自检
 -- =====================================================================
--- 应为 133(登记过第四部分那 3 条、又没删除时多出这几条)：
+-- 应为 135(登记过第四部分那 3 条、又没删除时多出这几条)：
 --   SELECT count(*) FROM grmp.script_config WHERE scene = 'AGENT';
--- 新增的 3 条应全部在列：
---   SELECT script_name FROM grmp.script_config WHERE script_name IN ('lockwait.hist_pairs','lockwait.hist_sessions','lockwait.hist_status');
+-- 新增的 5 条应全部在列：
+--   SELECT script_name FROM grmp.script_config WHERE script_name IN ('lockwait.hist_pairs','lockwait.hist_sessions','lockwait.hist_status','memanalyze.session_ctx_top','memanalyze.sql_sort_hash');
 -- 更新应已生效（应返回 0 行；库编码为 UTF8 时 md5 与这里一致）：
 --   SELECT c.script_name FROM grmp.script_config c
 --     JOIN (VALUES
---     ('health.wal_slots', 'a6d449a594e5e94ad25a34048b3b7c00')) AS v(name, sum) ON c.script_name = v.name
+--     ('health.wal_slots', 'a6d449a594e5e94ad25a34048b3b7c00'),
+--     ('memanalyze.activity', '95de2c8d003fe51f8b6a04c53bb4b675')) AS v(name, sum) ON c.script_name = v.name
 --    WHERE md5(c.script_content) <> v.sum;
 -- 参数定义也一起更新了的（应列出这些脚本、且 parameter_config 与 scripts.sql 里一致）：
 --   SELECT script_name, parameter_config FROM grmp.script_config WHERE script_name IN ('-');

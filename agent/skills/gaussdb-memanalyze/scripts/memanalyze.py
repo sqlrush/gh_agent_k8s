@@ -40,6 +40,7 @@ from common.grmp.values import as_bool, as_float, as_int  # noqa: E402
 
 import capability  # noqa: E402
 import collectors  # noqa: E402
+import oplayer  # noqa: E402
 import probe  # noqa: E402
 import report  # noqa: E402
 import trend  # noqa: E402
@@ -48,7 +49,7 @@ from model import DIM_CONTEXT, DIM_INSTANCE, DIM_SESSION, MemEvidence  # noqa: E
 from model import degraded  # noqa: E402
 from thresholds import default_thresholds  # noqa: E402
 
-_HIST_NOTE = "历史模式不可用：该视图是实时视图，不保留历史数据"
+_HIST_NOTE = "实时视图，冲高过去后不保留当时的数据，history 模式回看不了"
 
 
 def _setup(runner):
@@ -69,12 +70,14 @@ def run_snapshot(runner, conn: str, top: int) -> MemEvidence:
     th = default_thresholds()
     cat, cap = _setup(runner)
     mem = _instance_mem(runner, cat)
+    activity = collectors.activity_map(runner, cat)     # L3 与 L5 共用,只扫一次 pg_stat_activity
     dims = [
         collectors.collect_instance(runner, cat, th, top),
         collectors.collect_context(runner, cat, th, top),
-        collectors.collect_session(runner, cat, th, top),
+        collectors.collect_session(runner, cat, th, top, activity=activity),
         wlm.collect_sql(runner, cat, cap, th, top),
-        wlm.collect_operator(runner, cat, cap, th, top),
+        # L5:WLM 算子级 → 按会话拆内存上下文 → SQL 的排序 / 哈希连接统计 + 执行计划推断(2026-12-01 v1.5.5)
+        oplayer.live(runner, cat, cap, th, top, activity),
         collectors.collect_config(runner, cap, th, top, mem=mem),
     ]
     return MemEvidence(
@@ -87,20 +90,21 @@ def run_snapshot(runner, conn: str, top: int) -> MemEvidence:
 def run_history(runner, conn: str, top: int) -> MemEvidence:
     th = default_thresholds()
     cat, cap = _setup(runner)
+    l4 = wlm.collect_sql(runner, cat, cap, th, top, historical=True)
     dims = [
         degraded(DIM_INSTANCE, _HIST_NOTE),
         degraded(DIM_CONTEXT, _HIST_NOTE),
         degraded(DIM_SESSION, _HIST_NOTE),
-        wlm.collect_sql(runner, cat, cap, th, top, historical=True),
-        wlm.collect_operator(runner, cat, cap, th, top, historical=True),
+        l4,
+        # L5:WLM 算子级历史 → SQL 的排序 / 哈希连接统计 + 执行计划推断(2026-12-01 v1.5.5)
+        oplayer.history(runner, cat, cap, th, top, l4),
         collectors.collect_config(runner, cap, th, top, mem=_instance_mem(runner, cat)),
     ]
+    # L1/L2/L3 回看不了的原因只在「无法查询的部分」说一次(原来这里还有一条注,同一件事说两遍)
     return MemEvidence(
         conn=conn, target=f"历史回溯（Top {top}）", mode="history",
         capability=cap, catalog=cat, dims=dims,
         findings=[f for d in dims for f in d.findings],
-        notes=["L1/L2/L3 是实时视图，冲高过去后无法回溯；只有 WLM 历史表保留了"
-               "当时的 SQL 与算子内存"],
     )
 
 

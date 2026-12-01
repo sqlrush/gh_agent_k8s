@@ -345,7 +345,8 @@ def test_memanalyze_places_kb_section_after_findings(monkeypatch, load):
     report = load("gaussdb-memanalyze", "report")
     model = sys.modules["model"]
     monkeypatch.setattr(kbquery, "from_findings", _canned)
-    dim = model.DimResult(dimension="SQL 级", available=True, headline="h")
+    # 各层明细只展开有数据的层(2026-12-01 v1.5.5:没数据的层只在「能力与视图探测」里说一次),所以给一行数据
+    dim = model.DimResult(dimension="SQL 级", available=True, headline="h", headers=["k"], rows=[["v"]])
     out = report.render_markdown(model.MemEvidence(conn="og", dims=[dim], findings=[_mem_finding()]))
     assert "### 对 🟠 MEM_SQL_SPILL" in out
     assert out.index("## Deterministic Findings") < out.index("## 本行知识库参照") < out.index("## SQL 级")

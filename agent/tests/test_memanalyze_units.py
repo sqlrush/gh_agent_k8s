@@ -116,8 +116,10 @@ def test_operator_layer_blocked_when_resource_track_level_is_query():
         _catalog(wlm_operator="gs_wlm_operator_statistics"))
     assert cap.operator_available is False
     reason = cap.reasons["L5"]
-    assert "resource_track_level" in reason      # names the GUC
-    assert "operator" in reason                  # names the target value
+    assert "resource_track_level = query" in reason      # names the GUC and its current value
+    # 2026-12-01 v1.5.5:写成事实,不写「需设为 operator…[需人工执行]」—— 模型据此把改参数当首要建议
+    assert "不记录算子" in reason
+    assert "需设为" not in reason and "需人工执行" not in reason
 
 
 def test_operator_layer_available_when_guc_and_view_both_present():
@@ -609,8 +611,10 @@ def test_empty_operator_layer_points_at_the_unmet_prerequisite():
     cap = capability.assess(dict(_PREREQ_ON, use_workload_manager="off"),
                             _catalog(wlm_operator="gs_wlm_operator_statistics"))
     d = wlm.collect_operator(_FakeRunner(), _catalog(wlm_operator="v"), cap, TH, 10)
-    assert "use_workload_manager=off" in d.note and "需设为 on" in d.note
+    assert "use_workload_manager=off" in d.note and "这一层要 on 才有数据" in d.note
     assert "都已满足" not in d.note
+    # 2026-12-01 v1.5.5:没满足的前置参数是事实陈述,参数交 DBA 按配置基线评估,不是「[需人工执行]」的动作
+    assert "需人工执行" not in d.note and "需设为" not in d.note and "按配置基线评估" in d.note
 
 
 def test_empty_history_names_record_and_duration():

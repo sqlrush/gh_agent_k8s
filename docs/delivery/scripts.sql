@@ -25,8 +25,6 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
 FROM pg_stat_database
 WHERE datname = current_database();
 ', '[]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
-INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.activity', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT sessionid, pid, usename, application_name, state, query FROM pg_stat_activity;
-', '[]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.cols_bare', 'appbusiness', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT a.attname::text AS attname
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -1321,4 +1319,35 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
        END                               AS lag_bytes
   FROM pg_replication_slots
  ORDER BY lag_bytes DESC NULLS LAST, slot_name;
+', '[]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.session_ctx_top', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT sessid, sesstype, contextname, parent, totalsize, usedsize, sess_total
+FROM (SELECT sessid, sesstype, contextname, parent, totalsize, usedsize,
+             sum(totalsize) OVER (PARTITION BY sessid) AS sess_total,
+             row_number() OVER (PARTITION BY sessid ORDER BY totalsize DESC) AS rn
+        FROM (SELECT sessid, sesstype, contextname, parent, totalsize, usedsize FROM gs_session_memory_detail) d) t
+WHERE rn <= {{per_session}}
+ORDER BY sess_total DESC, sessid, totalsize DESC
+LIMIT {{limit}};
+', '[{"key":"per_session","value":"","type":"INTEGER","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.sql_sort_hash', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT unique_sql_id::text AS unique_sql_id, user_name, n_calls,
+       sort_count, sort_mem_used, sort_spill_size,
+       hash_count, hash_mem_used, hash_spill_size,
+       substr(query, 1, 300) AS query
+  FROM (SELECT unique_sql_id,
+               max(query) AS query,
+               sum(n_calls) AS n_calls,
+               sum(COALESCE(sort_count, 0)) AS sort_count,
+               sum(COALESCE(sort_mem_used, 0)) AS sort_mem_used,
+               sum(COALESCE(sort_spill_size, 0)) AS sort_spill_size,
+               sum(COALESCE(hash_count, 0)) AS hash_count,
+               sum(COALESCE(hash_mem_used, 0)) AS hash_mem_used,
+               sum(COALESCE(hash_spill_size, 0)) AS hash_spill_size,
+               CASE WHEN count(DISTINCT user_name) = 1 THEN max(user_name) END AS user_name
+          FROM (SELECT unique_sql_id, user_name, query, n_calls, sort_count, sort_mem_used, sort_spill_size, hash_count, hash_mem_used, hash_spill_size FROM dbe_perf.statement) s
+         GROUP BY unique_sql_id) t
+ WHERE sort_mem_used + hash_mem_used + sort_spill_size + hash_spill_size > 0
+ ORDER BY (sort_mem_used + hash_mem_used + sort_spill_size + hash_spill_size)::numeric / GREATEST(n_calls, 1) DESC
+ LIMIT {{limit}};
+', '[{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.activity', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT sessionid, pid, usename, application_name, state, query, unique_sql_id FROM pg_stat_activity;
 ', '[]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());

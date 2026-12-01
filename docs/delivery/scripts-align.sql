@@ -1,11 +1,11 @@
 -- =====================================================================
--- GRMP 诊断脚本白名单 · 对齐到本版(与同目录 scripts.sql 同一版,共 133 条)
+-- GRMP 诊断脚本白名单 · 对齐到本版(与同目录 scripts.sql 同一版,共 135 条)
 -- =====================================================================
 --
 -- 不管现在导到了哪一份增量,按下面做完就与本版一致,不用再按顺序导各份增量:
---   一、按脚本名更新(133 条 UPDATE)—— 整段执行。已登记的覆盖成本版的正文、执行库与参数定义;
+--   一、按脚本名更新(135 条 UPDATE)—— 整段执行。已登记的覆盖成本版的正文、执行库与参数定义;
 --       还没登记的那几条更新 0 行,无害。
---   二、补登记(133 条 INSERT,每条前面标了脚本名)—— **只执行部署自检报「缺」的那几条**,
+--   二、补登记(135 条 INSERT,每条前面标了脚本名)—— **只执行部署自检报「缺」的那几条**,
 --       不要整段执行(已登记的再插一遍会多出同名记录)。
 --   三、导入后自检。
 --
@@ -16,7 +16,7 @@
 -- id 用 `grmp.script_config_seq.nextval`,不硬编码。
 --
 -- =====================================================================
--- 一、按脚本名更新 133 条(整段执行)
+-- 一、按脚本名更新 135 条(整段执行)
 -- =====================================================================
 
 UPDATE grmp.script_config
@@ -879,7 +879,7 @@ UPDATE grmp.script_config
  WHERE script_name = 'login.current_db';
 
 UPDATE grmp.script_config
-   SET script_content   = 'SELECT sessionid, pid, usename, application_name, state, query FROM pg_stat_activity;
+   SET script_content   = 'SELECT sessionid, pid, usename, application_name, state, query, unique_sql_id FROM pg_stat_activity;
 ',
        database_type    = 'postgres',
        parameter_config = '[]',
@@ -967,6 +967,22 @@ ORDER BY peak_mem DESC NULLS LAST LIMIT {{limit}};
  WHERE script_name = 'memanalyze.session';
 
 UPDATE grmp.script_config
+   SET script_content   = 'SELECT sessid, sesstype, contextname, parent, totalsize, usedsize, sess_total
+FROM (SELECT sessid, sesstype, contextname, parent, totalsize, usedsize,
+             sum(totalsize) OVER (PARTITION BY sessid) AS sess_total,
+             row_number() OVER (PARTITION BY sessid ORDER BY totalsize DESC) AS rn
+        FROM (SELECT sessid, sesstype, contextname, parent, totalsize, usedsize FROM gs_session_memory_detail) d) t
+WHERE rn <= {{per_session}}
+ORDER BY sess_total DESC, sessid, totalsize DESC
+LIMIT {{limit}};
+',
+       database_type    = 'postgres',
+       parameter_config = '[{"key":"per_session","value":"","type":"INTEGER","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]',
+       last_modify_user = '999999999',
+       last_modify_time = now()
+ WHERE script_name = 'memanalyze.session_ctx_top';
+
+UPDATE grmp.script_config
    SET script_content   = 'SELECT unique_query_id AS queryid,
        user_name,
        start_time,
@@ -984,6 +1000,33 @@ UPDATE grmp.script_config
        last_modify_user = '999999999',
        last_modify_time = now()
  WHERE script_name = 'memanalyze.sql_mem_history';
+
+UPDATE grmp.script_config
+   SET script_content   = 'SELECT unique_sql_id::text AS unique_sql_id, user_name, n_calls,
+       sort_count, sort_mem_used, sort_spill_size,
+       hash_count, hash_mem_used, hash_spill_size,
+       substr(query, 1, 300) AS query
+  FROM (SELECT unique_sql_id,
+               max(query) AS query,
+               sum(n_calls) AS n_calls,
+               sum(COALESCE(sort_count, 0)) AS sort_count,
+               sum(COALESCE(sort_mem_used, 0)) AS sort_mem_used,
+               sum(COALESCE(sort_spill_size, 0)) AS sort_spill_size,
+               sum(COALESCE(hash_count, 0)) AS hash_count,
+               sum(COALESCE(hash_mem_used, 0)) AS hash_mem_used,
+               sum(COALESCE(hash_spill_size, 0)) AS hash_spill_size,
+               CASE WHEN count(DISTINCT user_name) = 1 THEN max(user_name) END AS user_name
+          FROM (SELECT unique_sql_id, user_name, query, n_calls, sort_count, sort_mem_used, sort_spill_size, hash_count, hash_mem_used, hash_spill_size FROM dbe_perf.statement) s
+         GROUP BY unique_sql_id) t
+ WHERE sort_mem_used + hash_mem_used + sort_spill_size + hash_spill_size > 0
+ ORDER BY (sort_mem_used + hash_mem_used + sort_spill_size + hash_spill_size)::numeric / GREATEST(n_calls, 1) DESC
+ LIMIT {{limit}};
+',
+       database_type    = 'postgres',
+       parameter_config = '[{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]',
+       last_modify_user = '999999999',
+       last_modify_time = now()
+ WHERE script_name = 'memanalyze.sql_sort_hash';
 
 UPDATE grmp.script_config
    SET script_content   = 'SELECT queryid, plan_node_id, plan_node_name, duration, NULL AS estimate_memory, NULL AS memory_used, max_peak_memory, average_peak_memory, NULL AS spill_size, warning FROM gs_wlm_operator_statistics
@@ -2906,7 +2949,7 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
 ', '[{"key":"dbName","value":"","type":"String","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 
 -- [memanalyze.activity]
-INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.activity', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT sessionid, pid, usename, application_name, state, query FROM pg_stat_activity;
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.activity', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT sessionid, pid, usename, application_name, state, query, unique_sql_id FROM pg_stat_activity;
 ', '[]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 
 -- [memanalyze.cols_bare]
@@ -2958,6 +3001,17 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
 ORDER BY peak_mem DESC NULLS LAST LIMIT {{limit}};
 ', '[{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 
+-- [memanalyze.session_ctx_top]
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.session_ctx_top', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT sessid, sesstype, contextname, parent, totalsize, usedsize, sess_total
+FROM (SELECT sessid, sesstype, contextname, parent, totalsize, usedsize,
+             sum(totalsize) OVER (PARTITION BY sessid) AS sess_total,
+             row_number() OVER (PARTITION BY sessid ORDER BY totalsize DESC) AS rn
+        FROM (SELECT sessid, sesstype, contextname, parent, totalsize, usedsize FROM gs_session_memory_detail) d) t
+WHERE rn <= {{per_session}}
+ORDER BY sess_total DESC, sessid, totalsize DESC
+LIMIT {{limit}};
+', '[{"key":"per_session","value":"","type":"INTEGER","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
+
 -- [memanalyze.sql_mem_history]
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.sql_mem_history', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT unique_query_id AS queryid,
        user_name,
@@ -2969,6 +3023,28 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
  WHERE start_time > now() - interval ''1 day''
    AND used_memory > 0
  ORDER BY used_memory DESC
+ LIMIT {{limit}};
+', '[{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
+
+-- [memanalyze.sql_sort_hash]
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.sql_sort_hash', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT unique_sql_id::text AS unique_sql_id, user_name, n_calls,
+       sort_count, sort_mem_used, sort_spill_size,
+       hash_count, hash_mem_used, hash_spill_size,
+       substr(query, 1, 300) AS query
+  FROM (SELECT unique_sql_id,
+               max(query) AS query,
+               sum(n_calls) AS n_calls,
+               sum(COALESCE(sort_count, 0)) AS sort_count,
+               sum(COALESCE(sort_mem_used, 0)) AS sort_mem_used,
+               sum(COALESCE(sort_spill_size, 0)) AS sort_spill_size,
+               sum(COALESCE(hash_count, 0)) AS hash_count,
+               sum(COALESCE(hash_mem_used, 0)) AS hash_mem_used,
+               sum(COALESCE(hash_spill_size, 0)) AS hash_spill_size,
+               CASE WHEN count(DISTINCT user_name) = 1 THEN max(user_name) END AS user_name
+          FROM (SELECT unique_sql_id, user_name, query, n_calls, sort_count, sort_mem_used, sort_spill_size, hash_count, hash_mem_used, hash_spill_size FROM dbe_perf.statement) s
+         GROUP BY unique_sql_id) t
+ WHERE sort_mem_used + hash_mem_used + sort_spill_size + hash_spill_size > 0
+ ORDER BY (sort_mem_used + hash_mem_used + sort_spill_size + hash_spill_size)::numeric / GREATEST(n_calls, 1) DESC
  LIMIT {{limit}};
 ', '[{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 
@@ -3918,14 +3994,16 @@ FROM (SELECT start_ts FROM snapshot.snapshot WHERE snapshot_id={{begin}}) b,
 --     ('lockwait.hist_status', '12b0cbe9c2ed4f619807a67352b56e0e'),
 --     ('lockwait.pairs', '52cfd536e1f5b7564039cb04bbf9c41f'),
 --     ('login.current_db', '365d9bd8f934527ff3a53503d9052fd4'),
---     ('memanalyze.activity', '26709163f475e474abbff9ae64896494'),
+--     ('memanalyze.activity', '95de2c8d003fe51f8b6a04c53bb4b675'),
 --     ('memanalyze.cols_bare', 'c9d84c8f6072b99fdd806b6ca49516da'),
 --     ('memanalyze.cols_qualified', 'f2ebbad7d8c1a2a6998b62c9be7cfe8c'),
 --     ('memanalyze.context', '5c18b61b847b44188b1380776155f9f9'),
 --     ('memanalyze.gucs', 'ca07802b1c013a92d8b28071509db1e0'),
 --     ('memanalyze.instance', '7147b797a40823539783d691c73ab447'),
 --     ('memanalyze.session', '66af934fe9dc5cedc23e93422d020360'),
+--     ('memanalyze.session_ctx_top', '05a7c0666719d454d633dcf35b2712ca'),
 --     ('memanalyze.sql_mem_history', 'f9a0256bddb29659ab32ccbe329f9701'),
+--     ('memanalyze.sql_sort_hash', '5d46ecb1903a5176927ecd5888769cf4'),
 --     ('memanalyze.wlm_operator', 'f61d4a124b7e2e1283cbba2ba7da140e'),
 --     ('memanalyze.wlm_operator_hist', '0d3136ac3b543ffa8c1aaca247d2d9bf'),
 --     ('memanalyze.wlm_sql', 'ef97eb8eee1e7b0383876531d1762dcc'),

@@ -10,6 +10,14 @@
 # removed: 本版不再使用的脚本 → 一句原因(增量里只写注释与注释掉的停用语句,不生成 DELETE)
 
 added:
+  memanalyze.session_ctx_top:
+    - 内存最高的几个会话各自最大的内存上下文（按会话拆）
+    - gs_session_memory_detail（sessid、sesstype、contextname、parent、totalsize、usedsize），窗口函数按会话汇总与排名
+    - 内存冲高时定位到「哪个会话、哪类算子」：会话号对上 pg_stat_activity 就知道它正在执行哪条 SQL；不依赖 resource_track_level（现场为 query 时算子级资源跟踪不记录）。只扫一遍视图，最多返回 per_session × limit 行（默认 5 个会话 × 10 个上下文）。官方文档提示不要并发查询这一视图，技能内串行调用。必须在 postgres 库执行。只读
+  memanalyze.sql_sort_hash:
+    - SQL 的排序 / 哈希连接内存与落盘（平均每次执行最高的）
+    - dbe_perf.statement（unique_sql_id、user_name、query 前 300 字、n_calls、sort_count、sort_mem_used、sort_spill_size、hash_count、hash_mem_used、hash_spill_size）
+    - 事后（冲高已经过去）找出单次执行排序 / 哈希连接内存需求最高的 SQL，作为算子级内存的实测依据；不依赖 resource_track_level。与 topsql.top_sql 同一视图、同样按 unique_sql_id 合并，开销同量级。必须在 postgres 库执行。只读
   lockwait.hist_status:
     - 时段锁回溯的前提（只读落表的活跃会话采样 gs_asp）
     - pg_settings（enable_asp、asp_sample_interval、asp_flush_rate、asp_retention_days、asp_flush_mode、asp_sample_num）、gs_asp（时段内样本数、最早与最新样本时间）
@@ -76,6 +84,9 @@ added:
     - 两个 WDR 快照之差：redo 物理写次数与写入块数，对应官方 WDR 报告的 Redo size。只读
 
 changed:
+  memanalyze.activity: >-
+    **多取一列 unique_sql_id**(会话正在执行的语句的归一化 ID):内存分析把内存最高的会话对上它正在执行的 SQL,
+    交给 SQL 调优时用这个 ID。筛选、其余列不变。只读。
   health.wal_slots: >-
     **多取两列 restart_lsn 原值与当前 WAL 位置,落后量只在 restart_lsn 有效时计算**:restart_lsn 为空、0/0 或 FFFFFFFF/FFFFFFFF
     (槽建了但还没保留过 WAL,备份软件的槽常见)时 lag_bytes 返回 NULL,不再算出「落后 -9223371932102290359B」「钉住约 196TB」

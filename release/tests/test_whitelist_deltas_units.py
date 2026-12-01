@@ -23,10 +23,12 @@ def test_each_delta_file_is_read_in_order_and_the_newest_bodies_match_the_full_s
         "vacuum.dead_tuples"]                                    # v1.5.2 增量 20261125:M 兼容业务库输出列收口
     assert list(d1125["added"]) == ["sqltune.plan_yaml"]
     last = deltas[-1]
-    # v1.5.5 增量 20261201:时段锁回看改读落表 gs_asp 的三条新脚本;复制槽保留位置无效时不算落后量
+    # v1.5.5 增量 20261201:时段锁回看改读落表 gs_asp 的三条新脚本;复制槽保留位置无效时不算落后量;
+    # 内存分析按会话拆上下文、SQL 排序 / 哈希统计两条新脚本,activity 多取 unique_sql_id
     assert last["file"] == "scripts-delta-20261201.sql"
-    assert sorted(last["added"]) == ["lockwait.hist_pairs", "lockwait.hist_sessions", "lockwait.hist_status"]
-    assert sorted(last["changed"]) == ["health.wal_slots"]
+    assert sorted(last["added"]) == ["lockwait.hist_pairs", "lockwait.hist_sessions", "lockwait.hist_status",
+                                     "memanalyze.session_ctx_top", "memanalyze.sql_sort_hash"]
+    assert sorted(last["changed"]) == ["health.wal_slots", "memanalyze.activity"]
     for name, md5 in last["changed"].items():
         assert md5 == full[name].md5, "最新一份增量导完后的正文就是全量里的正文:%s" % name
     d1111 = next(d for d in deltas if d["file"] == "scripts-delta-20261111.sql")

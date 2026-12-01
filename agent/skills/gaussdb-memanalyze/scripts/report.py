@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 
+import capability
 import render
 from common import kbsection, limits
 from model import (
@@ -33,24 +34,40 @@ _LAYER_ROWS = (
 _OK, _EMPTY, _BLIND = "ok", "empty", "blind"
 
 
+def _probed_status(ev: MemEvidence, slot, reason_key) -> tuple:
+    """这一层本次没有采集结果(watch 只采 L1/L3/L6)时,按能力探测说。"""
+    reason = ev.capability.reasons.get(reason_key) if reason_key else None
+    vi = ev.catalog.get(slot) if slot else None
+    if reason:
+        return _BLIND, reason
+    if vi is not None and not vi.available:
+        return _BLIND, vi.reason
+    return _OK, vi.name if vi is not None else "pg_settings"
+
+
+def _dim_status(d, fallback_source: str) -> tuple:
+    """有采集结果时以结果为准(2026-12-01 v1.5.5):L4 / L5 会换来源(SQL 执行历史、按会话的内存上下文、
+    排序与哈希连接统计),原来先看能力探测,L4 换来源取到了数据还写「采不到」,同一层前后矛盾。"""
+    if not d.available:
+        return _BLIND, d.note or "原因不明"
+    if not d.rows:
+        return _EMPTY, d.note or "无数据"
+    return _OK, d.source or fallback_source
+
+
 def _layer_status(ev: MemEvidence) -> list:
     """[(层名, 状态, 说明)],按 L1–L6 顺序。说明:有数据 = 数据来源;没数据 / 采不到 = 原因。"""
     by_dim = {d.dimension: d for d in ev.dims}
     out = []
     for label, dim, slot, reason_key in _LAYER_ROWS:
-        reason = ev.capability.reasons.get(reason_key) if reason_key else None
-        vi = ev.catalog.get(slot) if slot else None
-        if reason:
-            status = (_BLIND, reason)
-        elif vi is not None and not vi.available:
-            status = (_BLIND, vi.reason)
-        else:
-            status = (_OK, vi.name if vi is not None else "pg_settings")
         d = by_dim.get(dim)
-        if status[0] == _OK and d is not None and not d.available:
-            status = (_BLIND, d.note or "原因不明")
-        elif status[0] == _OK and d is not None and not d.rows and not d.headline:
-            status = (_EMPTY, d.note or "无数据")
+        if d is None and ev.mode == "watch":
+            continue                # watch 只采 L1 / L3 / L6:没采的层不列,免得把没去采的层说成「采不到」或「有数据」
+        if d is None:
+            status = _probed_status(ev, slot, reason_key)
+        else:
+            vi = ev.catalog.get(slot) if slot else None
+            status = _dim_status(d, vi.name if vi is not None and vi.name else "pg_settings")
         out.append((label, status[0], status[1]))
     return out
 
@@ -86,18 +103,39 @@ def _findings_block(ev: MemEvidence) -> str:
 
 def _dim_block(d) -> str:
     """只展开有数据的层;不可用、没数据的层已经在「能力与视图探测」里合并说过,这里不再各说一遍。"""
-    if not d.available or (not d.rows and not d.headline):
+    if not d.available or not d.rows:
         return ""
     out = [f"## {d.dimension}", ""]
     if d.headline:
         out.append(d.headline + "\n")
-    if d.note:                      # a resolvable-but-empty layer must explain itself
+    if d.note:                      # 口径 / 换了来源的说明
         out.append(f"> {d.note}\n")
-    if d.headers and d.rows:
+    if d.headers:
         out.append(render.table(d.headers, [[str(c) for c in r] for r in d.rows]))
-    elif not d.rows:
-        out.append("（无数据）\n")
     return "\n".join(out)
+
+
+def _tracking_appendix(ev: MemEvidence) -> str:
+    """WLM 算子级因参数取值没有数据时,在报告最后说一次事实与边界(2026-12-01 v1.5.5)。
+
+    现场反馈:回答把「resource_track_level 改成 operator、风险低」当首要建议;而生产参数固定,开了也只记代价超过
+    resource_track_cost 的语句,存储层、共享缓存这类非算子内存(如 StorageTopMemoryContext)它根本记不到。
+    所以只陈述事实、放在最后,参数按 common/guc_policy 的口径交 DBA 按配置基线评估,不作为处置。"""
+    l5 = next((d for d in ev.dims if d.dimension == DIM_OPERATOR), None)
+    facts = capability.param_facts(ev.capability, historical=ev.mode == "history") if l5 is not None else ()
+    if not facts:
+        return ""
+    cost = ev.capability.gucs.get("resource_track_cost") or "?（没读到）"
+    if l5.available and l5.rows:
+        alt = "上面「%s」一节的数据来源是「%s」，不依赖这些参数。" % (DIM_OPERATOR, l5.source or "其他来源")
+    else:
+        alt = "按会话的内存上下文、SQL 的排序与哈希连接统计这次也没取到（见「无法查询的部分」）。"
+    lines = ["## 附：算子级资源跟踪的边界（不作为这次的处置）", ""]
+    lines += ["- 本实例 %s。" % fact for fact in facts]
+    lines += ["- 即使打开算子级资源跟踪，也只记录代价超过 resource_track_cost（本实例 = %s）的语句；"
+              "存储层、元数据缓存、共享内存这类非算子内存（例如 StorageTopMemoryContext）它记不到。" % cost,
+              "- " + alt + "参数是否调整属于配置基线，请 DBA 按配置基线评估。"]
+    return "\n".join(lines) + "\n"
 
 
 def render_markdown(ev: MemEvidence) -> str:
@@ -115,6 +153,9 @@ def render_markdown(ev: MemEvidence) -> str:
     # 处置建议以本行先例为首选依据,不能让读者看完通用分析再想起它。JSON 输出不带(形状不变)。
     parts.append(kbsection.markdown(ev.findings))
     parts += [b for b in (_dim_block(d) for d in ev.dims) if b]
+    appendix = _tracking_appendix(ev)
+    if appendix:
+        parts.append(appendix)
     return "\n".join(parts)
 
 

@@ -71,6 +71,7 @@ metadata:
 
    脚本会取到 SQL 原文和它当初执行的 schema（statement_history 记录值；备机退回 dbe_perf.statement 时按执行账号推测），
    表名不带 schema 也能出计划。「来源:」行会写 `sql_id=…;schema=…`。文本被库截断时脚本会拒绝并让你改走 `--sql-stdin`。
+   取到的是归一化文本（带占位符）、SQL 历史里也没有当时的真实计划时，脚本只输出一句「sql_id … 存的是归一化文本(带占位符),取计划与调优请用 gaussdb-sqltune 按 sql_id … 调优」，退出码 0。这不是出错：直接转 gaussdb-sqltune 按这个 id 调优（`sqltune.py <sql_id>`），不要向用户要 SQL 原文。系统表、系统视图上的全表扫描不给加索引建议。
 
 1b. 如果用户提供的是一条 SQL 文本，执行：
 

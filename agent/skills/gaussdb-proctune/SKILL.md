@@ -84,20 +84,25 @@ metadata:
    - 若显示 "No index candidate passed verification"，索引「思路」标明依据是「推断」（合成值下未确认收益，可试 `--bind`）。
    - 走中间件时虚拟索引验证做不了：索引建议标「推断」，原因与开放条件在游标调优报告末尾「## 限制说明」，原样转告。
 
-6. **游标 SELECT 改写——每条先验证再呈现。** 对每个想改的只读游标 SELECT：
+6. **游标 SELECT 改写——每条先验证再呈现。** 对每个想改的只读游标 SELECT，两条 SQL 放进 JSON，用加引号的 heredoc 从标准输入传（下面这段顶格写，heredoc 的收尾行必须顶格）：
 
-   ```bash
-   python3 {baseDir}/scripts/verify.py -c <conn> \
-     --original '<substituted cursor SELECT>' \
-     --rewrite  '<your rewrite>'
-   ```
+```bash
+python3 {baseDir}/scripts/verify.py -c <conn> --pair-stdin <<'JSON'
+{"original": "<substituted cursor SELECT>",
+ "rewrite":  "<your rewrite>"}
+JSON
+```
 
+   - **不要把 SQL 写在命令行参数里**（`--original '…'`）：SQL 里的 `>`、`>=`、`<>` 会被命令白名单拦下。heredoc 正文里原样写，**不要为了绕开拦截改写条件**；
+     SQL 里的双引号写成 `\"`，换行可以原样写。其他选项（`--schema`、`--auto-index`、`--no-equiv`）放在 `--pair-stdin` 前面，`<<'JSON'` 放在命令行最后；要一起验的索引写进 JSON 的 `"indexes": ["CREATE INDEX …"]`。
    - 两侧都用**替换后**的 SQL（不含变量/占位符）——verify 会拒绝带占位符的 SQL。
    - **只有 `verify.py` 判 ACCEPTED 时**（加速 ≥ 1.3× 且结果集等价）才把改写当成确定优化呈现，引用真实的 `cost X → Y (N×)` 与等价性结果。
    - **改写必须保持游标的输出列名与列序**（循环体用 `rec.col`）。列序/值变化会被 md5 等价校验挡下；**列改名 md5 抓不到——你要自己确保不改列名**。
    - REJECT 的移入「其他建议」并注明驳回原因。
-   - **走中间件时 verify 只比估算代价**：判 COST-PASS 的改写可进「推荐方案」，依据标「估算」并写明结果是否一致没有核对（原因见它的「## 限制说明」）；
-     COST-REJECT 进「其他建议」。命令加 `--schema <过程所在 schema>`。
+   - **走中间件时 verify 只比估算代价**（两条 SQL 各 EXPLAIN 一次，不执行）：输出 `## Rewrite Cost Comparison`，判 COST-PASS / COST-REJECT。
+     COST-PASS 的改写可以进「推荐方案」，依据标「估算」，并写明「结果是否与原 SQL 一致没有核对」及原因（它的「## 限制说明」，原样转告）；
+     COST-REJECT 进「其他建议」。要了索引组合（`--auto-index` 或 JSON 里的 `indexes`）时这一部分做不了，原因同样在「## 限制说明」里。
+     命令加 `--schema <过程所在 schema>`（放在 `--pair-stdin` 前面），游标 SELECT 里不带 schema 的表名按它补全。
 
 7. **其他建议（明确分区）。** 以下**只给建议、不自动改写**：
    - `## Skipped Cursors`：FOR UPDATE / 被 `WHERE CURRENT OF` 消费的游标、动态游标、依赖过程内临时表的游标，以及参数化/包内/REF CURSOR。

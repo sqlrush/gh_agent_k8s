@@ -67,13 +67,13 @@ python3 {baseDir}/scripts/lockwait.py --from 'YYYY-MM-DD HH:MM' [--to 'YYYY-MM-D
 
 1. 请用户到数据库日志目录（通常是 `$PGDATA/pg_log/`）找那段时间的日志，`grep -A 12 'deadlock detected'`，
    把结果**贴回对话里**（ERROR 那一行连同后面的 DETAIL / STATEMENT 几行；只贴 ERROR 一行是解析不出环的）。
-2. 用户贴过来之后，原样交给脚本（从标准输入给，**不连库**，不需要登录）：
+2. 用户贴过来之后，原样交给脚本（从标准输入给，**不连库**，不需要登录；下面这段顶格写，heredoc 的收尾行 `EOF` 必须单独顶格）：
 
-   ```bash
-   python3 {baseDir}/scripts/lockwait.py --deadlock-log - <<'EOF'
-   <用户贴来的日志原文，一字不改>
-   EOF
-   ```
+```bash
+python3 {baseDir}/scripts/lockwait.py --deadlock-log - <<'EOF'
+<用户贴来的日志原文，一字不改>
+EOF
+```
 
    用户给的是文件路径时用 `--deadlock-log <文件>`。`--format json` 给结构化结果。
 3. 报告按「模式」归类（同一条语句改不同的行算同一种），每种模式给最近一次的环（进程、正在执行的语句、

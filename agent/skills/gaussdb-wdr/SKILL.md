@@ -95,12 +95,14 @@ metadata:
      **实例重启过**（`dbe_perf.statement` 是自上次清零以来的累计视图，重启即清空；
      og5 实测重启后整个视图只剩 51 条）或语句已从 `statement_history` 老化出去。
      而这时你**手上往往已经有 SQL 文本**——证据包的 `sql_texts` 里就有（它来自快照，
-     不受重启影响）。直接把文本用 `--sql-id` 换成 `--sql-stdin` 传进去取计划：
+     不受重启影响）。直接把文本用 `--sql-id` 换成 `--sql-stdin`，用加引号的 heredoc 传进去取计划
+     （不要用 `printf … |` 把 SQL 写在命令行里——SQL 里的 `>` 会被命令白名单拦下；下面这段顶格写，heredoc 的收尾行必须顶格）：
 
-     ```bash
-     printf '%s' "<证据包 sql_texts 里的那条 SQL>" | \
-       python3 {baseDir}/../gaussdb-explain/scripts/explain.py --sql-stdin --schema <schema>
-     ```
+```bash
+python3 {baseDir}/../gaussdb-explain/scripts/explain.py --sql-stdin --schema <schema> <<'SQL'
+<证据包 sql_texts 里的那条 SQL>
+SQL
+```
 
      参数化语句里的 `?` 要先填上真实值才出计划；填不出来就在 `rootCause` 里说明
      「计划未取到：语句是参数化的且已不在统计视图里」，**不要**编一个计划。

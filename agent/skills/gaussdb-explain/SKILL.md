@@ -73,13 +73,14 @@ metadata:
    表名不带 schema 也能出计划。「来源:」行会写 `sql_id=…;schema=…`。文本被库截断时脚本会拒绝并让你改走 `--sql-stdin`。
    取到的是归一化文本（带占位符）、SQL 历史里也没有当时的真实计划时，脚本只输出一句「sql_id … 存的是归一化文本(带占位符),取计划与调优请用 gaussdb-sqltune 按 sql_id … 调优」，退出码 0。这不是出错：直接转 gaussdb-sqltune 按这个 id 调优（`sqltune.py <sql_id>`），不要向用户要 SQL 原文。系统表、系统视图上的全表扫描不给加索引建议。
 
-1b. 如果用户提供的是一条 SQL 文本，执行：
+1b. 如果用户提供的是一条 SQL 文本，执行（SQL 一律走加引号的 heredoc，绝不写在命令行里——`>` 会被命令白名单拦下；
+   本技能的 heredoc 示例都顶格写，收尾行 `SQL` 必须单独顶格）：
 
-   ```bash
-   python3 {baseDir}/scripts/explain.py -c <conn> --sql-stdin <<'SQL'
-   <the SQL>
-   SQL
-   ```
+```bash
+python3 {baseDir}/scripts/explain.py -c <conn> --sql-stdin <<'SQL'
+<the SQL>
+SQL
+```
 
    **SQL 文本来自 sqlfetch 的输出时，把它打印的 `Schema:` 那一行原样带成 `--schema <schema>`**（见 2c）。
    没带 `--schema` 时脚本会按表名在目录里找：只在一个 schema 下就直接用（「来源:」行写「按表名在目录里唯一匹配推断」）；
@@ -88,11 +89,11 @@ metadata:
 
 2. 如果用户明确要求 `EXPLAIN ANALYZE`，执行：
 
-   ```bash
-   python3 {baseDir}/scripts/explain.py -c <conn> --analyze --sql-stdin <<'SQL'
-   <the SQL>
-   SQL
-   ```
+```bash
+python3 {baseDir}/scripts/explain.py -c <conn> --analyze --sql-stdin <<'SQL'
+<the SQL>
+SQL
+```
 
 2b. 如果用户给的是**正在执行的会话 pid**（从 gaussdb-lockwait / gaussdb-health / `pg_stat_activity` 看到的 `pid`），而不是 SQL 文本：
 
@@ -110,11 +111,11 @@ metadata:
 2c. 如果 SQL 里的表名不带 schema（业务 SQL 通常如此），或脚本报 `relation "xxx" does not exist` 并提示 search_path：
    问用户这条 SQL 平时在哪个 schema 下跑，然后加 `--schema <schema>` 重跑：
 
-   ```bash
-   python3 {baseDir}/scripts/explain.py -c <conn> --schema <schema> --sql-stdin <<'SQL'
-   <the SQL>
-   SQL
-   ```
+```bash
+python3 {baseDir}/scripts/explain.py -c <conn> --schema <schema> --sql-stdin <<'SQL'
+<the SQL>
+SQL
+```
 
    **脚本自己把 SQL 里不带 schema 的表名按该 schema 补全后取计划**（不发两段 SQL，行方中间件会拦截），计划下方会有
    「已把 SQL 里不带 schema 的表名按该 schema 补全」说明——计划与原 SQL 等价，照常分析。

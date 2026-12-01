@@ -45,13 +45,13 @@ metadata:
      python3 {baseDir}/scripts/sqltune.py -c <conn> <unique_sql_id>
      ```
 
-   - 直接给 SQL 文本（一律走 stdin heredoc，绝不内联）：
+   - 直接给 SQL 文本（一律走 stdin heredoc，绝不内联；下面这段顶格写，heredoc 的收尾行必须顶格）：
 
-     ```bash
-     python3 {baseDir}/scripts/sqltune.py -c <conn> --sql-stdin <<'SQL'
-     SELECT ... user's SQL here ...
-     SQL
-     ```
+```bash
+python3 {baseDir}/scripts/sqltune.py -c <conn> --sql-stdin <<'SQL'
+SELECT ... user's SQL here ...
+SQL
+```
 
    这会自动取 SQL、自动替换占位符、采集完整证据包；**直连会话时自动用 hypopg 验证索引候选**。走中间件（api 模式）时
    虚拟索引与 EXPLAIN 落不到同一个会话，索引收益没法实测：定量依据换成代价推演，转述时标「估算」（推演也给不出数字的标「推断」），
@@ -121,12 +121,17 @@ metadata:
    - 表别名本身通常不会导致查询变慢，不能以查询性能为理由机械增加或删除表别名。表别名是否保留，应根据字段来源是否唯一以及是否存在歧义决定。
    ```
    
-   ```bash
-   python3 {baseDir}/scripts/verify.py -c <conn> \
-     --original 'SELECT ... (the substituted original) ...' \
-     --rewrite  'SELECT ... (your rewrite) ...'
-   ```
-   
+   两条 SQL 放进 JSON，用加引号的 heredoc 从标准输入传（下面这段顶格写，是因为 heredoc 的收尾行必须顶格）：
+
+```bash
+python3 {baseDir}/scripts/verify.py -c <conn> --pair-stdin <<'JSON'
+{"original": "SELECT ... (the substituted original) ...",
+ "rewrite":  "SELECT ... (your rewrite) ..."}
+JSON
+```
+
+   - **不要把 SQL 写在命令行参数里**（`--original '…'`）：SQL 里的 `>`、`>=`、`<>` 会被命令白名单拦下。heredoc 正文里原样写，**不要为了绕开拦截改写条件**；
+     SQL 里的双引号写成 `\"`，换行可以原样写。其他选项（`--schema`、`--auto-index`）放在 `--pair-stdin` 前面，`<<'JSON'` 放在命令行最后。
    - 两侧都用**替换后**的 SQL（不含 `?` 占位符）——verify 会拒绝带占位符的 SQL。
    - **只有当 verify 判 ACCEPTED 时**（加速 ≥ 1.3× 且结果集等价）才把改写当成确定的优化呈现。引用其真实的 `cost X → Y (N×)` 和等价性结果。
    - 若 verify REJECTS（加速不足，或不等价），把它移到「其他思路」并注明驳回原因——**不要**当成确定的改进呈现。
@@ -137,17 +142,17 @@ metadata:
    
 7. **组合验证——改写+索引的赢点。** 一个改写单独看常常很弱，却是某个索引生效的*前提*（例如 `TO_CHAR(col)=...` → `col >= ... AND col < ...` 才让日期索引可用）。当单独的改写不达标，或 `## Verified Index Candidates` 一无所获时，别急着放弃，先验证**组合**：
 
-   ```bash
-   python3 {baseDir}/scripts/verify.py -c <conn> \
-     --original 'SELECT ... (substituted original) ...' \
-     --rewrite  'SELECT ... (your rewrite) ...' \
-     --auto-index \
-     --index 'CREATE INDEX ON schema.table(col_your_rootcause_found)'
-   ```
+```bash
+python3 {baseDir}/scripts/verify.py -c <conn> --auto-index --pair-stdin <<'JSON'
+{"original": "SELECT ... (substituted original) ...",
+ "rewrite":  "SELECT ... (your rewrite) ...",
+ "indexes":  ["CREATE INDEX ON schema.table(col_your_rootcause_found)"]}
+JSON
+```
 
    合并**两个**索引来源，因为各有盲区：
    - `--auto-index` 让脚本在改写后的 SQL 上用 gs_index_advise（OpenGauss 内置顾问）发现索引。
-   - **`--index 'CREATE INDEX ...'`（可重复）**——把你根因分析推断出的关键索引补上，尤其是被改写刚刚解锁的列。gs_index_advise 经常漏掉这些：例如把 `TO_CHAR(order_date)=...` 改写成范围后，gs_index_advise 可能不建议 `order_date` 索引，但你已识别该列是瓶颈——所以显式传 `--index 'CREATE INDEX ON sqltune_demo.orders(order_date)'`。同理，对你标记为 Seq Scan 热点的 join 键也补一个索引。
+   - **JSON 里的 `indexes`（可以写多条）**——把你根因分析推断出的关键索引补上，尤其是被改写刚刚解锁的列。gs_index_advise 经常漏掉这些：例如把 `TO_CHAR(order_date)=...` 改写成范围后，gs_index_advise 可能不建议 `order_date` 索引，但你已识别该列是瓶颈——所以在 `indexes` 里写上 `CREATE INDEX ON sqltune_demo.orders(order_date)`。同理，对你标记为 Seq Scan 热点的 join 键也补一个索引。索引 DDL 同样写在 heredoc 里，不要写成命令行参数（部分索引的 `WHERE` 里常有 `>`）。
 
    走中间件时组合验证做不了（虚拟索引要和 EXPLAIN 落在同一会话），verify 只给改写本身的代价对比，并在「## 限制说明」里写原因——照转。
 

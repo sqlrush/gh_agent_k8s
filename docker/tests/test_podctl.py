@@ -37,9 +37,32 @@ _ENV = {"MODEL_BASE_URL": "u", "MODEL_API_KEY": "k", "MODEL_ID": "deepseek-flash
 
 
 def test_model_is_text_only_unless_modalities_are_declared():
-    """不设 MODEL_INPUT_MODALITIES 时与以前完全一样:opencode 按纯文本模型处理。"""
+    """不设 MODEL_INPUT_MODALITIES 时 opencode 按纯文本模型处理(1.5.5 起多了 limit,见下)。"""
     cfg = podctl.render_opencode_config(_ENV)
-    assert cfg["provider"]["model-service"]["models"]["deepseek-flash"] == {"name": "deepseek-flash"}
+    m = cfg["provider"]["model-service"]["models"]["deepseek-flash"]
+    assert "modalities" not in m and m["name"] == "deepseek-flash"
+
+
+# ---- 模型上下文 / 输出上限(2026-12-01,v1.5.5:不写 limit 时 opencode 从不自动压缩,会话撑爆后每条都失败) --------
+
+def test_the_model_always_gets_a_limit_so_opencode_compacts_before_overflow():
+    m = podctl.render_opencode_config(_ENV)["provider"]["model-service"]["models"]["deepseek-flash"]
+    assert m["limit"] == {"context": podctl.CONTEXT_LIMIT_DEFAULT, "output": podctl.OUTPUT_LIMIT_DEFAULT}
+    assert m["limit"]["context"] > 0, "0 = 未知,opencode 就不判溢出"
+
+
+@pytest.mark.parametrize("ctx,out,want", [("131072", "16384", (131072, 16384)), ("128k", "8K", (131072, 8192)),
+                                          (" 65_536 ", "", (65536, podctl.OUTPUT_LIMIT_DEFAULT))])
+def test_limits_come_from_env(ctx, out, want):
+    lim = podctl.model_limits({"MODEL_CONTEXT_LIMIT": ctx, "MODEL_OUTPUT_LIMIT": out})
+    assert (lim["context"], lim["output"]) == want
+
+
+@pytest.mark.parametrize("ctx,out,word", [("abc", "", "正整数"), ("4096", "", "太小"), ("32768", "20000", "一半")])
+def test_bad_limits_fail_loudly(ctx, out, word):
+    with pytest.raises(podctl.ConfigError) as exc:
+        podctl.model_limits({"MODEL_CONTEXT_LIMIT": ctx, "MODEL_OUTPUT_LIMIT": out})
+    assert word in str(exc.value)
 
 
 def test_declared_image_input_reaches_the_model_config():

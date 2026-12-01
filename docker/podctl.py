@@ -92,6 +92,40 @@ def input_modalities(env: Mapping[str, str]) -> Optional[list]:
     return list(dict.fromkeys(["text"] + items))      # text 总要有;去重保序
 
 
+# 模型的上下文 / 输出上限(2026-12-01,v1.5.5)。
+# 现场:同一会话里某次之后每条消息都报模型服务的「业务处理失败(HTTP 200 但正文是错误)」。opencode 1.18.27 只在
+# 知道模型上限时才会在快满前自动压缩历史(源码:`if(e.model.limit.context===0)return!1`);自定义接入的模型不在它的
+# 模型目录里,配置不写 limit 就是 0 = 未知 → 从不压缩,历史一直涨到模型服务拒收。默认值偏保守:偏小只是早压缩,
+# 偏大照样撑爆;现场按模型服务的规格填。写法支持纯数字与 k 后缀(64k = 65536)。
+CONTEXT_LIMIT_DEFAULT = 65536
+OUTPUT_LIMIT_DEFAULT = 8192
+_LIMIT_MIN = {"MODEL_CONTEXT_LIMIT": 8192, "MODEL_OUTPUT_LIMIT": 512}
+
+
+def _token_count(env: Mapping[str, str], name: str, default: int) -> int:
+    raw = (env.get(name) or "").strip().lower().replace("_", "").replace(",", "")
+    if not raw:
+        return default
+    scale = 1024 if raw.endswith("k") else 1
+    digits = raw[:-1] if raw.endswith("k") else raw
+    if not digits.isdigit():
+        raise ConfigError("%s=%r 要填正整数 token 数,如 65536 或 64k" % (name, env.get(name)))
+    value = int(digits) * scale
+    if value < _LIMIT_MIN[name]:
+        raise ConfigError("%s=%r 太小(至少 %d)" % (name, env.get(name), _LIMIT_MIN[name]))
+    return value
+
+
+def model_limits(env: Mapping[str, str]) -> dict:
+    """MODEL_CONTEXT_LIMIT / MODEL_OUTPUT_LIMIT → opencode 模型配置里的 limit {context, output}。"""
+    context = _token_count(env, "MODEL_CONTEXT_LIMIT", CONTEXT_LIMIT_DEFAULT)
+    output = _token_count(env, "MODEL_OUTPUT_LIMIT", OUTPUT_LIMIT_DEFAULT)
+    if output * 2 > context:
+        raise ConfigError("MODEL_OUTPUT_LIMIT=%d 不能超过 MODEL_CONTEXT_LIMIT=%d 的一半(否则留给历史的空间太小)"
+                          % (output, context))
+    return {"context": context, "output": output}
+
+
 # 工具权限(2026-10-23 落到 opencode 配置里)。技能包的 AGENTS.md 开头也写了一组 permission,但它是作为全局规则
 # (提示词)装进去的,opencode 不执行那里的权限 —— 「不能改文件、不能联网、只能调预置技能」原来只靠提示词。
 # 写进 opencode.json 才是 opencode 真执行的(1.18.27 实测这些键都认)。bash 规则**最后一条匹配的生效**,
@@ -172,7 +206,7 @@ def render_opencode_config(env: Mapping[str, str]) -> dict:
         raise ConfigError("缺少环境变量:%s(模型服务地址、密钥、模型 id 由平台注入)" % "、".join(missing))
     name = env.get("MODEL_PROVIDER_NAME") or PROVIDER_DEFAULT
     model = env["MODEL_ID"]
-    model_def = {"name": model}
+    model_def = {"name": model, "limit": model_limits(env)}
     mods = input_modalities(env)
     if mods:
         model_def["modalities"] = {"input": mods, "output": ["text"]}

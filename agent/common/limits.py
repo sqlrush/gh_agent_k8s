@@ -9,19 +9,24 @@
     limits.section(["index_measure", ("stale_stats", {...})])   → 「## 限制说明」一节
 
 条目里的 {名字} 是调用方要填的具体信息(表名、功能名、脚本名);漏填当场 KeyError,不输出半截话。
+
+**「无法查询的部分」同因只说一次(2026-12-01,v1.5.5)。** 现场噪音报告:一个实例经中间件全部失败时,
+健康检查把同一段 500 字的提示逐维打了 20 遍(17KB)。`unavailable_section` 按原因分组、列出受影响的部分;
+全部查不了时只给一句;报错里的「详情编号」不参与分组,汇总在句末。各技能的渲染层统一用它。
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
-from typing import Dict, Iterable, Mapping, Tuple, Union
+from typing import Dict, Iterable, List, Mapping, Sequence, Tuple, Union
 
 
 @dataclass(frozen=True)
 class Limit:
     what: str          # 做不到的事
     why: str           # 真实原因
-    need: str          # 要开放什么 / 找谁
-    gain: str          # 开放后能做到什么
+    need: str          # 要开放什么 / 找谁(不开放的写替代办法)
+    gain: str          # 开放后能做到什么;空串 = 这项不开放(生产安全要求),不写「做到之后」
 
 
 LIMITS: Dict[str, Limit] = {
@@ -70,6 +75,15 @@ LIMITS: Dict[str, Limit] = {
         why="中间件白名单里没有登记这条脚本({script}),或登记的内容与本版不一致",
         need="请中间件团队按部署自检生成的白名单补齐 SQL 导入,导完再跑一次部署自检",
         gain="{feature}恢复正常"),
+    # 生产环境禁止查询 ASP 内存视图(2026-11-30 现场转来的华为说明:dbe_perf.local_active_session 等概率触发死循环、
+    # 内存耗尽、主备倒换)。v1.5.5 移除 lockwait.asp_* 三条脚本,时段锁回看改为如实说回看不了
+    "asp_forbidden": Limit(
+        what="回看过去时段的锁阻塞(谁挡了谁)",
+        why="回看要读活跃会话采样留在内存里的样本(ASP 内存视图);生产环境禁止查询这类视图 ——"
+            "查询有概率让数据库内存持续上涨直至主备倒换",
+        need="这项按生产安全要求不开放;要追查过去时段,请结合数据库运行日志、应用日志与当时的监控,"
+             "问题正在发生时直接问「现在谁挡了谁」(此刻的锁等待与阻塞链照常可查)",
+        gain=""),
     "opaque_failure": Limit(
         what="{feature}",
         why="中间件只回了「执行失败」,没有带回数据库的原始报错;最常见的原因是白名单与本版不一致,或执行账号没有对应权限",
@@ -84,6 +98,8 @@ def note(key: str, **info: str) -> str:
     """一条说明(Markdown 列表项)。info 填条目里的 {名字}。"""
     lim = LIMITS[key]
     what, why, need, gain = (part.format(**info) for part in (lim.what, lim.why, lim.need, lim.gain))
+    if not gain:
+        return "- **%s,这次做不到**:%s。\n  %s。" % (what, why, need)
     return "- **%s,这次做不到**:%s。\n  要做到需要:%s。\n  做到之后:%s。" % (what, why, need, gain)
 
 
@@ -100,3 +116,50 @@ def section(items: Iterable[Item]) -> str:
         return ""
     return ("\n## 限制说明\n\n以下是这次做不到的部分与真实原因(请原样转告用户,并说明需要谁做什么):\n\n"
             + "\n".join(lines) + "\n")
+
+
+# ---- 无法查询的部分(同因合并) --------------------------------------------------------------------
+
+# 报错末尾的「(详情编号 E-xxxx,完整原文见本机日志 …)」:每次失败编号不同,不能拿来分组
+_DETAIL = re.compile(r"[(（]\s*详情编号\s*(E-[0-9A-Za-z]+)[^)）]*[)）]")
+
+
+def _reason_key(reason: str) -> Tuple[str, Tuple[str, ...]]:
+    """(去掉详情编号、合并空白后的原因, 详情编号们)。"""
+    text = reason or "原因不明"
+    ids = tuple(_DETAIL.findall(text))
+    plain = re.sub(r"\s+", " ", _DETAIL.sub("", text)).strip().rstrip("。;;,,")
+    return plain or "原因不明", ids
+
+
+def _ids_note(ids: Sequence[str]) -> str:
+    if not ids:
+        return ""
+    shown = "、".join(ids[:3]) + (" 等 %d 个" % len(ids) if len(ids) > 3 else "")
+    return "(详情编号 %s,原文在本机诊断日志)" % shown
+
+
+def unavailable_section(items: Iterable[Tuple[str, str]], total: int = 0) -> str:
+    """「## 无法查询的部分」:同一原因只说一次,列出受影响的部分。items = [(部分名, 原因)]。
+
+    total > 0 且全部部分都查不了、原因只有一种时,只给一句「这次全部 N 项都查不了」——不再逐项列。
+    没有条目返回空串(调用方直接拼接)。"""
+    order: List[str] = []
+    parts: Dict[str, List[str]] = {}
+    ids: Dict[str, List[str]] = {}
+    for part, reason in items:
+        key, found = _reason_key(reason)
+        if key not in parts:
+            order.append(key)
+            parts[key], ids[key] = [], []
+        if part not in parts[key]:
+            parts[key] = parts[key] + [part]
+        ids[key] = ids[key] + [i for i in found if i not in ids[key]]
+    if not order:
+        return ""
+    n = sum(len(v) for v in parts.values())
+    if total and n >= total and len(order) == 1:
+        key = order[0]
+        return "\n## 无法查询的部分\n\n这次全部 %d 项都查不了,原因相同:%s。%s\n" % (total, key, _ids_note(ids[key]))
+    lines = ["- %s(%d 项):%s。%s" % ("、".join(parts[k]), len(parts[k]), k, _ids_note(ids[k])) for k in order]
+    return "\n## 无法查询的部分\n\n" + "\n".join(lines) + "\n"

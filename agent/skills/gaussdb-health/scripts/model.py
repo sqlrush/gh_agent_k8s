@@ -109,12 +109,18 @@ class HealthEvidence:
     dims: list = field(default_factory=list)
     findings: list = field(default_factory=list)
     overall: Severity = Severity.OK
+    # 检查时刻(本机时间 'YYYY-MM-DD HH:MM:SS';2026-12-01 v1.5.5):报告抬头写一行,健康的库简短作答时要说
+    # 「什么时候查的」。空 = 不写(时段体检有自己的评估时段)。进 to_dict(有才出,只增)。
+    checked_at: str = ""
 
     def to_dict(self) -> dict:
-        return {"conn": self.conn, "target": self.target,
-                "dims": [d.to_dict() for d in self.dims],
-                "findings": [f.to_dict() for f in self.findings],
-                "overall": int(self.overall)}
+        d = {"conn": self.conn, "target": self.target,
+             "dims": [d.to_dict() for d in self.dims],
+             "findings": [f.to_dict() for f in self.findings],
+             "overall": int(self.overall)}
+        if self.checked_at:
+            d["checked_at"] = self.checked_at
+        return d
 
 
 def degraded(dim: str, reason: str) -> DimResult:

@@ -181,7 +181,8 @@ def test_the_text_is_a_block_for_the_agent_not_for_the_user():
     统一成「## 给智能体的下一步（不转述给用户）」区块,标题在第一行,提示词按这个标题引用。"""
     out = F.render_plan(F.plan([_f("WDR_TOPSQL_CPU_HEAVY", "s1")], _W), 10.0)
     assert out.splitlines()[0] == "## 给智能体的下一步（不转述给用户）" == F.BLOCK_TITLE
-    assert "interp.json" in out and "explain.py --sql-id s1" in out
+    # 2026-12-01 v1.5.5:判断不再写成 interp.json 文件(生产容器禁止),区块里叫「判断(interp)」
+    assert "判断(interp)" in out and "explain.py --sql-id s1" in out
     assert "给你执行" not in out and "不要把命令贴给用户" not in out
 
 

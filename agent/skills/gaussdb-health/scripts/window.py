@@ -517,4 +517,6 @@ def plan(runner, from_text: str, to_text: str, window_text: str):
     if not pts:
         raise ValueError("取不到任何 WDR 快照（enable_wdr_snapshot 未开启，或快照已全部过期），"
                          "累计计数器没有历史，回看不了这段时间；不带时间参数的普通巡检照常可用")
-    return timewin.cover(want_from, want_to, pts, ck.db_now, ck.reset_at), ck
+    # started_at:实例启动时刻,把「少了开头一段」的原因说准 —— 实例那时才启动 / 统计那时重置 / 过了保留期
+    # (2026-12-01 v1.5.5,Harbor B02:新起 4 分钟的实例被说成「更早的快照已按保留期清理」)
+    return timewin.cover(want_from, want_to, pts, ck.db_now, ck.reset_at, started_at=ck.postmaster_start), ck

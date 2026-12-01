@@ -12,9 +12,9 @@ import dataclasses
 from model import (
     DIM_CACHE, DIM_CHECKPOINT, DIM_DBSTAT, DIM_FILEIO, DIM_LOADPROFILE,
     DIM_TOPSQL, DIM_WAITS, DIM_WRITES, DimResult, Evidence, Finding, NativeInfo, Options, Severity,
-    degraded, worst,
+    Window, degraded, worst,
 )
-from native import generate_native, load_window
+from native import WindowUnavailable, generate_native, load_window
 from util import f2, i64, mib, summarize_err, trunc
 import wdr_degrade  # noqa: E402  —— 采集器兜底与「无法查询的部分」合并(2026-12-01 v1.5.5)
 # Top SQL 的展示与取舍小函数(2026-12-01 v1.5.5 拆出)。这里原样导出:老调用方与测试按 collectors.X 取
@@ -723,7 +723,12 @@ def collect_evidence(runner, opt: Options) -> Evidence:
     if opt.top <= 0:
         opt.top = 10
     ev = Evidence()
-    ev.window = load_window(runner, opt)            # validate snaps + scope/node + wdr-enabled
+    try:
+        ev.window = load_window(runner, opt)        # validate snaps + scope/node + wdr-enabled
+    except WindowUnavailable as exc:
+        # 窗口查不了(不是不存在):记成一个查不了的部分,各维度照常采 —— 它们只按快照号取数(2026-12-01 v1.5.5)
+        ev.window = Window(begin_id=int(opt.begin), end_id=int(opt.end), scope=opt.scope or "node", node=opt.node)
+        ev.window_error = exc.reason
     # 窗口墙钟长度给 Load Profile 用:DB time ÷ 墙钟 = 平均并发活跃会话数
     opt.window_s = int(getattr(ev.window, "duration_min", 0) or 0) * 60
     opt.sql_texts = {}                              # 采集过程中由 Top SQL 填,见 _clip_sql

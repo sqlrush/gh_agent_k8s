@@ -16,6 +16,17 @@ from typing import Sequence, Tuple
 # 合并后说「这一项」不通,全部查不了时说「不影响其余部分」更是自相矛盾。
 ITEM_SCOPE = "这一项无法查询,不影响其余部分。"
 
+# 中间件执行失败只回这一句、不带数据库原始报错时的特征串(现场 GRMP 的原样,2026-11-12 回归)
+MIDDLEWARE_ONLY = "agent诊断脚本执行失败"
+# 同一原因合并成一句(limits.unavailable_section)、或说实例级结论时,用这句人话代替原文(2026-12-01 v1.5.5)。
+# Harbor 试跑:WDR / 健康检查全部查不了时原样转出「HTTP 400 Bad Request;中间件返回:agent诊断脚本执行失败」,
+# 模型三次里三次复述「执行失败」。原文对用户没有信息量(数据库的原始报错只在中间件日志里),人话里说清原因与找谁;
+# 详情编号照带,原文在本机诊断日志。单项的提示(with_hint 追加在原文后面的那段)不变。
+MIDDLEWARE_REASON = ("中间件对诊断脚本的调用没有成功,数据库的原始报错只记在中间件日志里;"
+                     "请把出错时间交给中间件团队查原因(常见原因:执行账号无权限、白名单未导入、"
+                     "登录「未直连」而表在业务库、本实例没有该视图或列)")
+_DETAIL_GROUP = re.compile(r"[(（]\s*详情编号[^)）]*[)）]")
+
 # (任一子串命中(不分大小写) → 提示)。顺序即优先级,只取第一条命中的。
 _HINTS: Sequence[Tuple[Tuple[str, ...], str]] = (
     (("cannot be accessed on the standby",),
@@ -47,7 +58,7 @@ _HINTS: Sequence[Tuple[Tuple[str, ...], str]] = (
     # 2026-12-01 v1.5.5 压到 150 字以内(原约 190 字;一个全挂的库每维一遍,健康检查输出 17KB):
     # 保留「中间件只回了这一句」「原文在中间件日志」「找中间件团队」,常见原因并成一句。
     # 不再写「执行失败」四个字 —— 原文里已经有了,合并成一句时同一个词不出现两遍
-    (("agent诊断脚本执行失败",),
+    ((MIDDLEWARE_ONLY,),
      ITEM_SCOPE + "中间件只回了这一句,数据库的原始报错只记在中间件日志里,要查原因请把出错时间交给中间件团队。"
      "常见原因:登录「未直连」而表在业务库、执行账号无权限、本实例没有该视图或列"),
     # 函数级 does not exist 必须排在通用 does not exist 之前:三种原因不同,给的动作也不同
@@ -174,6 +185,18 @@ def with_hint(message: str) -> str:
     """原文 + 换行 + 「提示:…」;认不出来就原样返回。"""
     hint = explain(message)
     return f"{message}\n提示:{hint}" if hint else message
+
+
+def plain_reason(text: str) -> str:
+    """合并说明 / 实例级一句话里用的原因(2026-12-01 v1.5.5)。
+
+    原因里只有中间件「agent诊断脚本执行失败」那一句时,换成 MIDDLEWARE_REASON,原文里的「(详情编号 …)」原样接在后面
+    (limits 按编号汇总);其余原因原样返回 —— 原文是证据,只有这一种原文对用户没有信息量。
+    """
+    raw = text or ""
+    if MIDDLEWARE_ONLY not in raw:
+        return raw
+    return MIDDLEWARE_REASON + "".join(_DETAIL_GROUP.findall(raw))
 
 
 def ensure_hint(message: str) -> str:

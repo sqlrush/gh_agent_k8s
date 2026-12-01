@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import shlex
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
 # 窗口结束多久之后，「只反映当前」的检查就不再有参考价值。
@@ -198,7 +199,8 @@ def plan(findings, window, top_sql_headers=(), top_sql_rows=(),
 # 人直接看很怪。统一成一个有标题的区块,放在输出最后(wdr.py 先冲掉 stdout 再打它);标题全技能同一个写法,
 # 提示词按标题引用(wdr SKILL.md 第 6.5 步)。
 BLOCK_TITLE = "## 给智能体的下一步（不转述给用户）"
-_HEAD = ("逐条跑完，把结论并进 interp.json 的根因与建议；跑不动的在报告里说明原因。"
+# 2026-12-01 v1.5.5:判断不再写成文件(生产容器禁止),叫「判断(interp)」,由 render 从标准输入读
+_HEAD = ("逐条跑完，把结论并进判断(interp)的根因与建议；跑不动的在报告里说明原因。"
          "命令沿用本次登录的连接，api 模式记得带 --session。")
 
 _STALE_NOTE = ("窗口结束已过 %d 分钟，只反映「此刻」的检查（阻塞链、膨胀、正在执行的 SQL）"
@@ -255,17 +257,44 @@ def _stale_note(stale_s: Optional[float]) -> str:
     return _STALE_NOTE % int(stale_s // 60) if stale_s > STALE_AFTER_S else ""
 
 
+def render_step(script: str, evidence_path: str, save_error: str = "") -> str:
+    """区块最后一项:渲染报告的确切命令(2026-12-01 v1.5.5,Harbor 试跑缺陷 A)。
+
+    生产容器禁止 shell 重定向写文件、禁止 write 工具:证据包 collect 已经存好(wdr_store),判断从标准输入给,
+    用加引号的 heredoc(`<<'JSON'`,正文里的 $、反引号都不展开)。命令行顶格写 —— heredoc 的收尾 JSON 必须单独顶格一行,
+    缩进了就收不了尾。存不下证据包时说清 render 跑不了、怎么收尾。
+    """
+    if not evidence_path:
+        return ("证据包没能存盘(%s),render 这一步跑不了:在回答里直接给出结论,并说明这次报告没能按版式渲染。"
+                % (save_error or "原因不明"))
+    return ("最后渲染报告:判断(interp JSON,字段见技能说明第 7 步)直接放进 heredoc 从标准输入传,"
+            "不写文件、不用 > 重定向:\n"
+            "python3 %s render --evidence %s --interp - <<'JSON'\n"
+            "{ …判断… }\n"
+            "JSON" % (shlex.quote(script), shlex.quote(evidence_path)))
+
+
+# 一项都没查到时(全挂)区块里只有这一句:不要重试、不要翻源码,照「无法查询的部分」那一句回答(2026-12-01 v1.5.5 缺陷 B)
+ALL_DOWN = ("这个实例这次一项都查不了,原因见上面「无法查询的部分」(同一个原因)。再跑 snaps / collect / render 结果一样,"
+            "不要重试,也不要去翻脚本源码找绕法;照那一句回答用户 —— 这次 WDR 出不了、原因、该找谁,"
+            "不复述报错原文,不对这段时间的负载下任何结论。")
+
+
+def all_down_block() -> str:
+    return "\n".join([BLOCK_TITLE, "", ALL_DOWN]) + "\n"
+
+
 def render_plan(steps: List[Step], stale_s: Optional[float],
-                manual: Optional[List[str]] = None, look: Optional[List[str]] = None) -> str:
+                manual: Optional[List[str]] = None, look: Optional[List[str]] = None, final: str = "") -> str:
     """给标准错误的文本:「## 给智能体的下一步（不转述给用户）」区块(2026-12-01 v1.5.5 N7)。
 
-    没有任何要说的(无检查、无撤掉检查的说明、无改看别处的、无要请用户做的)就返回空串(不打空区块)。
+    没有任何要说的(无检查、无撤掉检查的说明、无改看别处的、无要请用户做的、无收尾一步)就返回空串(不打空区块)。
     区块里依次是:要执行的检查(带说明与命令)→ 撤掉了哪些检查及原因 → 不发命令、改看本报告别处的
-    (look_instead_notes)→ 要请用户做的(manual_notes)。
+    (look_instead_notes)→ 要请用户做的(manual_notes)→ 收尾一步(final,collect 给的是 render 的确切命令)。
     """
     note = _stale_note(stale_s)
     manual, look = list(manual or []), list(look or [])
-    if not (steps or note or manual or look):
+    if not (steps or note or manual or look or final):
         return ""
     lines = [BLOCK_TITLE, ""]
     if steps:
@@ -280,4 +309,6 @@ def render_plan(steps: List[Step], stale_s: Optional[float],
     if manual:
         lines.append(_MANUAL_HEAD)
         lines += ["- " + m for m in manual]
+    if final:
+        lines.append(final)
     return "\n".join(lines) + "\n"

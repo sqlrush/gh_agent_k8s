@@ -28,6 +28,8 @@ def _title(ev: Evidence) -> str:
 
 def _window(ev: Evidence) -> str:
     w = ev.window
+    if getattr(ev, "window_error", ""):          # 窗口读不到:只有快照号(原因在「无法查询的部分」)
+        return f"## Report Window\n\nsnap {w.begin_id} → snap {w.end_id}（快照时间读不到）\n\n"
     return ("## Report Window\n\n"
             f"snap {w.begin_id} ({w.begin_ts}) → snap {w.end_id} ({w.end_ts})，"
             f"时长 {w.duration_min} 分钟，scope={w.scope} node={w.node}，"
@@ -73,7 +75,7 @@ def _collection_notes(ev: Evidence) -> str:
 
 
 def render_evidence(ev: Evidence) -> str:
-    unavailable = wdr_degrade.unavailable_md(ev.dims, ev.native)
+    unavailable = wdr_degrade.unavailable_md(ev.dims, ev.native, getattr(ev, "window_error", ""))
     if wdr_degrade.nothing_collected(ev.dims):
         return (_title(ev) + wdr_degrade.NOTHING_COLLECTED + "\n\n" + _window(ev)
                 + wdr_degrade.block(unavailable))

@@ -13,12 +13,15 @@
 **「无法查询的部分」同因只说一次(2026-12-01,v1.5.5)。** 现场噪音报告:一个实例经中间件全部失败时,
 健康检查把同一段 500 字的提示逐维打了 20 遍(17KB)。`unavailable_section` 按原因分组、列出受影响的部分;
 全部查不了时只给一句;报错里的「详情编号」不参与分组,汇总在句末。各技能的渲染层统一用它。
+中间件只回「agent诊断脚本执行失败」的原因在这里换成人话(common/grmp/hints.plain_reason),不贴原文。
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple, Union
+
+from common.grmp import hints
 
 
 @dataclass(frozen=True)
@@ -127,8 +130,13 @@ _DETAIL = re.compile(r"[(（]\s*详情编号\s*(E-[0-9A-Za-z]+)[^)）]*[)）]")
 
 
 def _reason_key(reason: str) -> Tuple[str, Tuple[str, ...]]:
-    """(去掉详情编号、合并空白后的原因, 详情编号们)。"""
-    text = reason or "原因不明"
+    """(去掉详情编号、合并空白后的原因, 详情编号们)。
+
+    2026-12-01 v1.5.5:原因里只有中间件「agent诊断脚本执行失败」那一句时,先换成人话(hints.plain_reason)——
+    合并成一句、全部查不了说一句时都不再带「HTTP 400 / Bad Request / 执行失败」原文,详情编号照带。
+    各技能(健康检查、WDR、内存分析……)走这里的都一样。
+    """
+    text = hints.plain_reason(reason) or "原因不明"
     ids = tuple(_DETAIL.findall(text))
     plain = re.sub(r"\s+", " ", _DETAIL.sub("", text)).strip().rstrip("。;;,,")
     return plain or "原因不明", ids

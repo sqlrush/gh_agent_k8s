@@ -11,10 +11,12 @@ JSON 不动:每个维度的 available / note / headline 照旧;合并后的明�
 """
 from __future__ import annotations
 
+import re
 import traceback
 from typing import Callable, Iterable, List, Tuple
 
 from common import limits
+from common.grmp import hints
 from common.grmp.hints import ITEM_SCOPE
 
 # 与 util.HINT_MARK 同一个值(common/grmp/hints.with_hint 追加的提示)。不 import util / model:各技能的脚本同名
@@ -25,6 +27,7 @@ UNAVAILABLE_TITLE = "无法查询的部分"           # 与 common/limits.unavai
 UNAVAILABLE_REF = "（原因见「%s」）" % UNAVAILABLE_TITLE
 NOTHING_COLLECTED = "总体状态：无法判断（这次一项都没查到，原因见下）"
 NATIVE_PART = "原生 WDR 报告"
+WINDOW_PART = "快照窗口"        # wdr.window 读不到(2026-12-01 v1.5.5:原先整条 collect 报错退出,现在算一个查不了的部分)
 NATIVE_FAILED = "generate_wdr_report 不可用或失败："   # native.generate_native 写的前缀;合并时去掉才认得出同因
 # collect_writes 自己加的单项口吻;多项合并后说「这一项」不通
 _WRITES_SCOPE = "这一项无法查询,不影响其余部分的结论与报告"
@@ -71,6 +74,27 @@ def crashed_dim(dim: str, exc: Exception, degrade: Callable):
     return degrade(dim, crash_note("维度 %s 采集" % dim, exc))
 
 
+# 中间件只回「agent诊断脚本执行失败」这一句的情形:换成一句人话、详情编号照带。2026-12-01 Harbor 试跑:原样转出去的是
+# 「HTTP 400 Bad Request;中间件返回:agent诊断脚本执行失败」加单项口吻的提示,模型三次里三次复述「执行失败」。
+# 实现在 common/grmp/hints.plain_reason(健康检查等走 limits.unavailable_section 的技能共用,limits 合并时也会换),
+# 这里只接上 WDR 自己的单项口吻处理(merged_reason)。
+MIDDLEWARE_REASON = hints.MIDDLEWARE_REASON
+_DETAIL_ID = re.compile(r"[(（]\s*详情编号\s*(E-[0-9A-Za-z]+)[^)）]*[)）]")
+
+
+def plain_reason(note: str) -> str:
+    """说明里只有中间件那一句失败时,换成公共的人话(hints.plain_reason,详情编号保留);其余照 merged_reason。"""
+    if hints.MIDDLEWARE_ONLY not in (note or ""):
+        return merged_reason(note)
+    return hints.plain_reason(note)
+
+
+def one_line_reason(note: str) -> str:
+    """单独一句说原因时用(不经 limits 合并):人话原因,详情编号缩成「(详情编号 E-…,原文在本机诊断日志)」——
+    不把本机日志的路径带进输出。"""
+    return _DETAIL_ID.sub(lambda m: "(详情编号 %s,原文在本机诊断日志)" % m.group(1), plain_reason(note))
+
+
 def merged_reason(note: str) -> str:
     """单个部分的降级说明 → 合并成一句时用的原因:原文与提示接成一句,去掉单项口吻(「这一项无法查询…」)。
     详情编号留着,由 limits.unavailable_section 汇总到句末。"""
@@ -87,19 +111,21 @@ def _native_failed(native) -> bool:
     return native is not None and not getattr(native, "generated", False) and bool(getattr(native, "note", ""))
 
 
-def unavailable_parts(dims: Iterable, native=None) -> List[Tuple[str, str]]:
-    """[(部分名, 合并用的原因)]:不可用的维度,外加没生成的原生 WDR 报告(给了 native 时)。"""
-    parts = [(d.dimension, merged_reason(d.note)) for d in dims if not d.available]
+def unavailable_parts(dims: Iterable, native=None, window_error: str = "") -> List[Tuple[str, str]]:
+    """[(部分名, 合并用的原因)]:快照窗口读不到(给了 window_error 时)、不可用的维度、没生成的原生 WDR 报告。"""
+    parts = [(WINDOW_PART, plain_reason(window_error))] if window_error else []
+    parts += [(d.dimension, plain_reason(d.note)) for d in dims if not d.available]
     if _native_failed(native):
-        parts.append((NATIVE_PART, merged_reason(native.note.replace(NATIVE_FAILED, "", 1))))
+        parts.append((NATIVE_PART, plain_reason(native.note.replace(NATIVE_FAILED, "", 1))))
     return parts
 
 
-def unavailable_md(dims: Iterable, native=None) -> str:
-    """「## 无法查询的部分」(同因合并);没有不可用的部分返回空串。total 计入原生报告这一项(给了 native 时)。"""
+def unavailable_md(dims: Iterable, native=None, window_error: str = "") -> str:
+    """「## 无法查询的部分」(同因合并);没有不可用的部分返回空串。
+    total 计入原生报告(给了 native 时);快照窗口读不到时也算一项(读到了不算,免得「全部 N 项」差一项说不出口)。"""
     dims = list(dims)
-    total = len(dims) + (1 if native is not None else 0)
-    return limits.unavailable_section(unavailable_parts(dims, native), total=total)
+    total = len(dims) + (1 if native is not None else 0) + (1 if window_error else 0)
+    return limits.unavailable_section(unavailable_parts(dims, native, window_error), total=total)
 
 
 def nothing_collected(dims: Iterable) -> bool:

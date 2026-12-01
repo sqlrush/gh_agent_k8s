@@ -122,7 +122,11 @@ def test_all_dimensions_failing_through_the_middleware_collapse_to_one_sentence(
     assert ev.dims and all(not d.available for d in ev.dims)
     assert all("详情编号 E-" in d.note for d in ev.dims), "每维的说明照旧带详情编号(JSON 里留着)"
     out = report.render_health(ev, sub_results=subs)
-    assert out.count("执行失败") == 1, out
+    # 2026-12-01 v1.5.5:全部查不了时用公共的人话(hints.MIDDLEWARE_REASON),不再带中间件原文 —— Harbor 试跑里
+    # 模型照抄原文复述「执行失败」
+    for raw in ("HTTP 400", "Bad Request", "agent诊断脚本执行失败", "执行失败"):
+        assert raw not in out, raw
+    assert out.count(hints.MIDDLEWARE_REASON) == 1, out
     assert len(out) < 1500, len(out)
     n = len(ev.dims) + len(subs)
     assert ("这次全部 %d 项都查不了,原因相同" % n) in out
@@ -152,14 +156,30 @@ def test_the_bytes_shrink_by_an_order_of_magnitude():
     assert len(out.encode("utf-8")) < 1024
 
 
+def test_all_failing_says_it_in_plain_words_and_keeps_the_detail_ids():
+    """2026-12-01 v1.5.5(上移到 common 的人话):全部查不了时的那一句不带中间件原文,详情编号照带、不带日志路径。"""
+    subs = _subs_failed()
+    ev = _run(_AllFail(), subs=subs)
+    out = report.render_health(ev, sub_results=subs)
+    body = out[out.index("## 无法查询的部分"):]
+    assert body.count("\n- ") == 0, "全部查不了只说一句,不逐项列"
+    assert re.search(r"\(详情编号 E-[0-9A-F]{6}、E-[0-9A-F]{6}、E-[0-9A-F]{6} 等 %d 个,原文在本机诊断日志\)" % len(ev.dims), body)
+    for raw in ("HTTP 400", "Bad Request", "执行失败", "grmp-errors.log", hints.ITEM_SCOPE):
+        assert raw not in out, raw
+    assert "中间件团队" in out and "中间件日志" in out and "白名单未导入" in out
+    assert len(out.encode("utf-8")) < 1024
+
+
 def test_partial_failure_says_each_reason_once_and_names_the_dims():
     runner = _standalone(**{"health.overview": GrmpError(user_error(OPAQUE, "raw overview")),
                             "health.db_concurrency": GrmpError(user_error(OPAQUE, "raw conc"))})
     subs = _subs_ok()
     ev = _run(runner, include=_LOCAL, subs=subs)
     out = report.render_health(ev, sub_results=subs)
-    assert out.count("执行失败") == 1
-    assert "- 概览、事务与并发(2 项):" + OPAQUE in out
+    # 部分查不了:合并那一行同样用人话,说清找谁(中间件团队);原文与单项提示照旧留在各维度的 note(JSON)里
+    assert "执行失败" not in out and "HTTP 400" not in out
+    assert "- 概览、事务与并发(2 项):" + hints.MIDDLEWARE_REASON in out and "中间件团队" in out
+    assert all(hints.MIDDLEWARE_ONLY in d.note and "中间件团队" in d.note for d in ev.dims if not d.available)
     assert "## Overview\n\n> 不可用（原因见「无法查询的部分」）" in out
     notes = out[out.index("## Collection Notes"):]
     assert "Overview、Transactions / Concurrency" in notes and "执行失败" not in notes, "Collection Notes 只点名"
@@ -362,3 +382,17 @@ def test_current_value_mark_survives_the_one_line_form():
     marked = health._as_current_value(d)
     assert marked.brief.startswith(health.CURRENT_VALUE_MARK) and marked.headline.startswith(health.CURRENT_VALUE_MARK)
     assert d.brief == "单机部署，同步提交不适用", "原对象不改"
+
+
+# ================================================================ 检查时间(2026-12-01 v1.5.5,Harbor D05)
+
+def test_the_report_says_when_it_was_checked(monkeypatch):
+    """健康的库简短作答时要说「什么时候查的」:抬头一行,JSON 只加字段。全挂的那一句话报告里也有。"""
+    monkeypatch.setattr(health, "_clock", lambda: "2026-12-01 14:32:05")
+    ev = _run(_standalone(), include=_LOCAL)
+    out = report.render_health(ev)
+    assert out.startswith("# Health Evidence — og\n检查时间：2026-12-01 14:32:05\n")
+    assert report.health_dict(ev)["checked_at"] == "2026-12-01 14:32:05"
+    subs = _subs_failed()
+    assert "检查时间：2026-12-01 14:32:05" in report.render_health(_run(_AllFail(), subs=subs), sub_results=subs)
+    assert "checked_at" not in model.HealthEvidence().to_dict(), "时段体检等不填的,JSON 形状不变"

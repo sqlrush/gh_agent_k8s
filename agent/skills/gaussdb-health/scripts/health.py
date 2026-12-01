@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
 import json
 import pathlib
 import sys
@@ -108,13 +109,19 @@ def run_health(runner, include: list[str], exclude: list[str], top: int,
     inc, exc = set(include), set(exclude)
     selected = [(key, fn) for key, fn in collectors.registry()
                 if (not inc or key in inc) and key not in exc]
+    checked_at = _clock()
     dims = [_collect_one(key, fn, runner, th, top) for key, fn in selected]
     findings = [f for d in dims for f in d.findings]
     findings += [f for r in sub_results if r.ok for f in r.findings]
     # Stable sort by severity desc (matches Go sort.SliceStable).
     findings = sorted(findings, key=lambda f: int(f.severity), reverse=True)
     return HealthEvidence(dims=dims, findings=findings,
-                          overall=worst([f.severity for f in findings]))
+                          overall=worst([f.severity for f in findings]), checked_at=checked_at)
+
+
+def _clock() -> str:
+    """检查时刻(本机时间)。与 gaussdb-lockwait 的「检查于」同一口径;单列一个函数,单测可以换掉。"""
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _collect_one(key: str, fn, runner, th: Thresholds, top: int):

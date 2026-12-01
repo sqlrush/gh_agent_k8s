@@ -49,6 +49,8 @@ from model import DIM_CONTEXT, DIM_INSTANCE, DIM_SESSION, MemEvidence  # noqa: E
 from model import degraded  # noqa: E402
 from thresholds import default_thresholds  # noqa: E402
 
+# 直连时不给 --timeout 用的语句超时(与改动前 --timeout 的默认值一致;走 default_timeout,中间件路径不提示)
+DEFAULT_TIMEOUT_SECONDS = 60
 _HIST_NOTE = "实时视图，冲高过去后不保留当时的数据，history 模式回看不了"
 
 
@@ -171,7 +173,10 @@ def _parse_args(argv):
     cli.add_session_arg(shared)
     shared.add_argument("--top", type=int, default=20, help="每层返回行数（默认 20）")
     shared.add_argument("--format", choices=["markdown", "json"], default="markdown")
-    shared.add_argument("--timeout", type=int, default=60, help="查询超时（秒）")
+    # 默认 None:只有用户显式给了 --timeout 才当成「要求」往下传(2026-12-01 v1.5.5 N4 漏网:原来默认 60 被当成
+    # 显式值,经中间件访问时每次都打一句「--timeout 60 不会生效」)。直连时不给仍按 DEFAULT_TIMEOUT_SECONDS。
+    shared.add_argument("--timeout", type=int, default=None,
+                        help="查询超时（秒；不给时直连默认 %d 秒，经中间件访问时设不了）" % DEFAULT_TIMEOUT_SECONDS)
 
     ap = argparse.ArgumentParser(
         prog="memanalyze.py",
@@ -197,7 +202,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
 
     try:
-        runner = access.for_conn(args.conn, timeout=args.timeout)
+        runner = access.for_conn(args.conn, timeout=args.timeout, default_timeout=DEFAULT_TIMEOUT_SECONDS)
     except (common.ConfigError, common.CredentialError, access.AccessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

@@ -343,7 +343,9 @@ def test_everything_down_for_the_same_reason_is_said_once():
     """现场一个全挂的库:8 维 + 原生报告都是同一句 HTTP 400 —— 整份只剩一句实例级结论加一段合并说明。"""
     ev = _collect(WindowRunner())
     out = report.render_evidence(ev)
-    assert out.count("agent诊断脚本执行失败") == 1, "同一原因只说一次"
+    # 同一原因只说一次;中间件那句原文换成人话(2026-12-01 v1.5.5 缺陷 B:模型三次里三次复述「执行失败」)
+    assert out.count(wdr_degrade.MIDDLEWARE_REASON) == 1, "同一原因只说一次"
+    assert "agent诊断脚本执行失败" not in out and "HTTP 400" not in out
     assert "这次全部 9 项都查不了,原因相同" in out and wdr_degrade.NOTHING_COLLECTED in out
     assert "## Deterministic Findings" not in out and "## Top SQL" not in out, "不出空的维度小节与发现表"
     assert "这一项无法查询" not in out, "合并后不再用单项口吻"
@@ -358,7 +360,7 @@ def test_some_down_lists_the_parts_once_and_each_section_just_points_there():
     ev = Evidence(conn="og5", window=Window(begin_id=1, end_id=2),
                   dims=[d_ok, model.degraded(model.DIM_CACHE, reason), model.degraded(model.DIM_FILEIO, reason)])
     out = report.render_evidence(ev)
-    assert out.count("agent诊断脚本执行失败") == 1
+    assert out.count(wdr_degrade.MIDDLEWARE_REASON) == 1 and "agent诊断脚本执行失败" not in out
     assert "- Cache / Memory、File IO(2 项):" in out
     assert out.count("> 不可用（原因见「无法查询的部分」）") == 2
     assert out.index("## 无法查询的部分") < out.index("## Deterministic Findings")
@@ -371,7 +373,8 @@ def test_final_report_merges_the_reasons_too(fmt, tmp_path):
     bad = [model.degraded(x, _HTTP400) for x in (model.DIM_CACHE, model.DIM_FILEIO)]
     out = finalreport.render_report(Evidence(conn="og5", window=Window(begin_id=1, end_id=2), dims=[d_ok] + bad),
                                     Interp(), fmt=fmt, no_color=True, kb_dir=tmp_path)
-    assert out.count("agent诊断脚本执行失败") == 1 and "无法查询的部分" in out
+    assert out.count(wdr_degrade.MIDDLEWARE_REASON) == 1 and "agent诊断脚本执行失败" not in out
+    assert "无法查询的部分" in out
     assert out.index("无法查询的部分") < out.index("① 负载画像"), "先说清这次没查到什么,再进正文"
     assert out.count("不可用（原因见「无法查询的部分」）") >= 2, "维度概览里每个查不了的维度只写这一句"
 

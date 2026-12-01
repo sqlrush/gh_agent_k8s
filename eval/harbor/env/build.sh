@@ -15,11 +15,13 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 PROXY=${EVAL_BUILD_PROXY-http://host.docker.internal:1082}
-ALL_VERSIONS="v1.5.4 v1.5.5-rc1"
+ALL_VERSIONS="v1.5.4 v1.5.5-rc1 v1.5.5-rc3 v1.5.5-rc4"
 base_of() {
   case "$1" in
     v1.5.4) echo gaussdb-agent-runtime:agent-v1.5.4-oc1.18.27 ;;
     v1.5.5-rc1) echo gaussdb-agent-runtime:agent-v1.5.5-rc1-oc1.18.27 ;;
+    v1.5.5-rc3) echo gaussdb-agent-runtime:agent-v1.5.5-rc3-oc1.18.27 ;;
+    v1.5.5-rc4) echo gaussdb-agent-runtime:agent-v1.5.5-rc4-oc1.18.27 ;;
     *) echo "不认识的版本 $1(可选:$ALL_VERSIONS)" >&2; return 1 ;;
   esac
 }
@@ -30,7 +32,12 @@ build_runtime() {
   local v=$1 base
   base=$(base_of "$v")
   need_image "$base"
-  docker build --build-arg BASE_IMAGE="$base" \
+  # 本机已有带 /opt/rk 的评测镜像就直接拷它的验证器 venv(RK_SOURCE),不再经代理现装
+  local rk_args=() img
+  for img in $(docker images --format '{{.Repository}}:{{.Tag}}' | grep '^gsdb-eval-runtime:' | grep -v ":$v\$"); do
+    if docker run --rm --entrypoint test "$img" -x /opt/rk/bin/python 2>/dev/null; then rk_args=(--build-arg RK_SOURCE="$img"); break; fi
+  done
+  docker build --build-arg BASE_IMAGE="$base" ${rk_args[@]+"${rk_args[@]}"} \
     --build-arg HTTPS_PROXY="$PROXY" --build-arg HTTP_PROXY="$PROXY" \
     -t "gsdb-eval-runtime:$v" "$HERE"
   echo "已构建 gsdb-eval-runtime:$v(基于 $base)"

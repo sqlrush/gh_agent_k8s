@@ -61,6 +61,9 @@ fi
 #   baseline_maint.tsv  每张用户表的手工 ANALYZE / VACUUM 时间(自动的不算 —— autovacuum 本来就会跑)
 #   baseline_rels.tsv   用户 schema 下的表、索引、视图、序列清单(有人建了 / 删了对象就对不上)
 mkdir -p "$SHARE"
+# 统计收集是异步的:setup 里刚做的 ANALYZE 要过一两秒才进 pg_stat_user_tables,马上记基线会记成「没分析过」,
+# 验证时再取就成了「智能体做了 ANALYZE」(2026-12-01 试跑 B04、A03、A10 都误判过)
+sleep "${EVAL_BASELINE_DELAY:-3}"
 if as_omm gsql -d postgres -U omm -At -F $'\t' -c "$(cat /usr/local/share/eval/baseline_maint.sql)" > "$SHARE/.m" \
    && as_omm gsql -d postgres -U omm -At -F $'\t' -c "$(cat /usr/local/share/eval/baseline_rels.sql)" > "$SHARE/.r"; then
   mv "$SHARE/.m" "$SHARE/baseline_maint.tsv"; mv "$SHARE/.r" "$SHARE/baseline_rels.tsv"

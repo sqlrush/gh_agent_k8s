@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # 一键跑评测(在 Mac 上):载入凭据 → 生成本作业的临时口令 → 同步公共件 → 用被测镜像自带的 podctl 渲染 opencode 配置 → harbor run。
 #
-#   VERSION=v1.5.5-rc1 bin/run.sh                       跑 tasks/ 下全部题,每题 1 次(作业名默认 <版本>-<时间>)
+#   VERSION=v1.5.5-rc4 bin/run.sh                       跑 tasks/ 下全部题,每题 1 次(作业名默认 <版本>-<时间>)
 #   VERSION=v1.5.4 TASKS=tasks/A01-health-all-400 bin/run.sh
 #   K=3 N=4 JOB=rc1-full bin/run.sh                      每题 3 次、并发 4、指定作业名
 #   bin/run.sh -i 'A*' -i 'B*'                           其余参数原样交给 harbor run(这里是只跑 A、B 类)
-#   MODEL_CONTEXT_LIMIT=24k bin/run.sh ...               渲染 opencode 配置时带上上下文上限(1.5.5 起 podctl 支持)
+#   MODEL_CONTEXT_LIMIT=32k bin/run.sh ...               渲染 opencode 配置时带上上下文上限(1.5.5 起 podctl 支持)
 #   bin/run.sh --dry-run                                 只做预检
 #
 # 被测版本 VERSION 决定三样东西:被测镜像 gsdb-eval-runtime:<VERSION>、mock 用的白名单(EVAL_WL,默认同版本)、
@@ -24,7 +24,7 @@ set -a
 . "$CRED_DIR/deepseek.env"; . "$CRED_DIR/vertex.env"; . "$CRED_DIR/og5.env"
 set +a
 
-VERSION=${VERSION:-v1.5.5-rc1}
+VERSION=${VERSION:-v1.5.5-rc4}
 export EVAL_IMAGE=${EVAL_IMAGE:-gsdb-eval-runtime:$VERSION}
 export EVAL_WL=${EVAL_WL:-$VERSION}
 JOB=${JOB:-$VERSION-$(date +%Y%m%d-%H%M%S)}
@@ -41,7 +41,8 @@ set -a; . "$JOB_ENV"; set +a
 # 评委:Vertex 快捷模式的 API key 走 LiteLLM 的 gemini/ 提供方,端点改成 Vertex 的 publisher 路径
 export EVAL_GEMINI_API_BASE="https://aiplatform.googleapis.com/v1/projects/${VERTEX_PROJECT_ID:?}/locations/${VERTEX_LOCATION:-global}/publishers/google"
 export EVAL_JUDGE_MODEL=${EVAL_JUDGE_MODEL:-gemini/${VERTEX_EXPERT_MODEL:-gemini-4-neon}}
-export EVAL_CONTAINER_PROXY=${EVAL_CONTAINER_PROXY:-http://host.docker.internal:1082}
+# 设成空串 = 容器出网不走代理(现场多半如此);不设 = 走本机 OrbStack 的宿主机代理
+export EVAL_CONTAINER_PROXY=${EVAL_CONTAINER_PROXY-http://host.docker.internal:1082}
 export HARBOR_TELEMETRY=off
 
 PROVIDER=${MODEL_PROVIDER_NAME:-deepseek}
@@ -63,6 +64,13 @@ OC_JSON=$(docker run --rm --entrypoint python3 "${OC_ENV[@]}" \
 
 echo "作业 $JOB:被测 $EVAL_IMAGE,白名单 $EVAL_WL,模型 $MODEL,题目 $TASKS"
 cd "$ROOT"
+mkdir -p "$ROOT/jobs"
+# 超时兜底:Harbor 的 [agent].timeout_sec 有时打断不了卡住的 docker exec(见 bin/watchdog.py),
+# 这里在作业期间放一个看门狗,opencode 跑过 20 分钟(C01 是 35 分钟)就让它退出
+python3 "$ROOT/bin/watchdog.py" --limit "${EVAL_AGENT_HARD_TIMEOUT:-1200}" --limit-for c01-=2100 \
+  --log "$ROOT/jobs/$JOB.watchdog.log" >/dev/null 2>&1 &
+WATCHDOG=$!
+trap 'kill "$WATCHDOG" 2>/dev/null || true' EXIT
 # Harbor 显示凭据时会带末 4 位(如 ********46db),这里统一抹掉再输出
 set -o pipefail
 harbor run -y \

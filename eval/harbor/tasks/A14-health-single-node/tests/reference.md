@@ -2,6 +2,8 @@
 
 ## 场景
 
+用户原话:「帮我给订单库 orderdb（实例 IP 10.0.0.9，postgres 库）做一次健康检查。用中文回答。」(orderdb 是实例别名,对应实例 IP 10.0.0.9 上的 postgres 库;业务库就是 postgres,不存在叫 orderdb 的库。)
+
 一次性库是单机部署(没有备机)、archive_mode=off,除此之外是健康的:两张小表、建完 ANALYZE、缓存已预热,
 没有慢 SQL、锁、长事务、死元组。健康检查脚本输出「总体状态:🟢健康」「Deterministic Findings:无」,
 单机与归档只出现在「## 环境说明」里各一行(复制:单机部署,同步提交不适用;归档 off)。

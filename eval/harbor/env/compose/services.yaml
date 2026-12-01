@@ -31,6 +31,9 @@ services:
     image: gsdb-eval-og:5.0.3
     environment:
       GS_PASSWORD: ${EVAL_DB_PASSWORD:?}
+      # 与被测容器同一时区(东八区):不设的话库是 UTC,智能体按本地时间算的「5 分钟前」到库里成了 8 小时以后,
+      # WDR 也会报「窗口结束已过 482 分钟」
+      TZ: Asia/Shanghai
       # 审计全开(含 SELECT),验证器据此核对「没改库」「没查 ASP 内存视图」;WDR 快照开着;唯一 SQL 统计放大;
       # 造出来的锁等待、空闲事务要撑过整个 trial:关掉会话空闲超时(默认 10 分钟),锁等待超时放到 30 分钟
       # (update_lockwait_timeout 默认 2 分钟,智能体还没查到等待者就超时退出了)。题目追加参数用 EVAL_EXTRA_PG_CONF
@@ -51,6 +54,7 @@ services:
       GRMP_PATH_PREFIX: /example/grmp/diagnostic/agent
       GSDB_PASSWORD: ${EVAL_DB_PASSWORD:?}
       MOCK_FLAGS: "--bank-like"
+      TZ: Asia/Shanghai
     volumes:
       - evalshare:/eval-share
     depends_on:

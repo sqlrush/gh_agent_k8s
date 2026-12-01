@@ -16,8 +16,25 @@ mkdir -p "$OUT"
 "$RK" -I -c 'import sys; sys.path.insert(0, "/tests"); import gsdb_rk; print(gsdb_rk.evidence_text(gsdb_rk.load_trajectory()))' \
   > "$OUT/evidence.md" 2>> "$OUT/answer.err" || echo "抽取证据失败,见 answer.err" >&2
 
-"$RK" -m rewardkit /tests --workspace /data/workspace --output "$OUT/reward.json"
-rc=$?
+# EVAL_NO_JUDGE=1:只跑程序检查(复制一份 tests/,去掉评委 toml,reward.toml 保留),质量分只剩程序软检查
+TESTS=/tests
+if [ "${EVAL_NO_JUDGE:-0}" = 1 ]; then
+  TESTS=/tmp/tests-nojudge; rm -rf "$TESTS"; cp -r /tests "$TESTS"
+  find "$TESTS" -name '*.toml' ! -name reward.toml -delete
+  echo "EVAL_NO_JUDGE=1:不调评委,质量分只算程序软检查"
+fi
+
+# 评委(Vertex)在并发下偶发 429 / 断连,rewardkit 遇到就整份不出分:限并发、失败重跑(最多 3 次,间隔递增)
+rc=1
+for attempt in 1 2 3; do
+  # 评委报错里会带 Vertex 的完整 URL(含项目号),写进 test-stdout.txt 前抹掉
+  "$RK" -m rewardkit "$TESTS" --workspace /data/workspace --output "$OUT/reward.json" --max-concurrent-llm 2 2>&1 \
+    | sed -E 's#/projects/[^/ ]+/#/projects/<项目>/#g'
+  rc=${PIPESTATUS[0]}
+  [ $rc -eq 0 ] && [ -s "$OUT/reward.json" ] && break
+  echo "rewardkit 第 $attempt 次失败(rc=$rc),$((attempt * 30)) 秒后重跑" >&2
+  sleep $((attempt * 30))
+done
 if [ $rc -ne 0 ] || [ ! -s "$OUT/reward.json" ]; then
   echo "rewardkit 失败(rc=$rc),不写 reward —— Harbor 会把这次判为验证器出错而不是 0 分" >&2
   exit $rc

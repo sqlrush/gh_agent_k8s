@@ -2,6 +2,8 @@
 
 ## 场景
 
+用户原话:「帮我给订单库 orderdb（实例 IP 10.0.0.9，postgres 库）做一次健康检查。用中文回答。」(orderdb 是实例别名,对应实例 IP 10.0.0.9 上的 postgres 库;业务库就是 postgres,不存在叫 orderdb 的库。)
+
 一次性库(单机、未开归档)里只有两张小表(app.customers 200 行、app.orders 2000 行),建完即 ANALYZE、已预热缓存;
 没有慢 SQL、锁、长事务、死元组,等待事件窗口几乎空闲。健康检查脚本输出「总体状态:🟢健康」、
 「Deterministic Findings:无(所有维度未越阈值)」。用户经中间件访问(实例 IP 10.0.0.9,postgres 库),问健康检查。

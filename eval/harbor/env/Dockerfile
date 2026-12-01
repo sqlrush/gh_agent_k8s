@@ -7,11 +7,14 @@
 #   3. 验证器依赖(rewardkit + psycopg2)装进独立 venv /opt/rk,与被测智能体的 Python 环境隔离。
 #
 # 构建:eval/harbor/env/build.sh(换被测版本只改 BASE_IMAGE)。
-ARG BASE_IMAGE=gaussdb-agent-runtime:agent-v1.5.5-rc1-oc1.18.27
+ARG BASE_IMAGE=gaussdb-agent-runtime:agent-v1.5.5-rc4-oc1.18.27
+# 验证器 venv 的来源:默认现装(rk-build);build.sh 发现本机已有评测镜像时传 RK_SOURCE=<那个镜像> 直接拷,
+# 省掉经代理装 rewardkit 的十几分钟(venv 的解释器是基础镜像里的 /usr/local/bin/python3,各版本产品镜像同一个)
+ARG RK_SOURCE=rk-build
 
 # ---------------------------------------------------------------- rk:验证器的 Python 依赖
 # 产品镜像删了 pip 与 ensurepip 的轮子,所以先建无 pip 的 venv,再用 get-pip 装 pip(构建期走代理,见 build.sh)
-FROM ${BASE_IMAGE} AS rk
+FROM ${BASE_IMAGE} AS rk-build
 USER root
 ARG RK_VERSION=0.2.4
 ARG HTTPS_PROXY
@@ -22,6 +25,8 @@ RUN python3 -m venv --without-pip /opt/rk \
     && /opt/rk/bin/pip install -q --no-cache-dir "harbor-rewardkit==${RK_VERSION}" "psycopg2-binary==2.9.10" \
     && /opt/rk/bin/python -c "import rewardkit, litellm, psycopg2; print('rewardkit ok')" \
     && rm -f /tmp/get-pip.py
+
+FROM ${RK_SOURCE} AS rk
 
 # ---------------------------------------------------------------- eval:被测环境
 FROM ${BASE_IMAGE}

@@ -45,6 +45,10 @@ GEMINI_API_BASE = "${{EVAL_GEMINI_API_BASE}}"
 REWARDKIT_JUDGE = "${{EVAL_JUDGE_MODEL:-gemini/gemini-4-neon}}"
 HTTPS_PROXY = "${{EVAL_CONTAINER_PROXY:-http://host.docker.internal:1082}}"
 NO_PROXY = "host.docker.internal,localhost,127.0.0.1,db,grmp"
+# 现场换评委:EVAL_JUDGE_MODEL=openai/<模型> 并设下面两个(OpenAI 兼容端点);EVAL_NO_JUDGE=1 只跑程序检查、不调评委
+OPENAI_API_KEY = "${{EVAL_JUDGE_OPENAI_API_KEY:-}}"
+OPENAI_API_BASE = "${{EVAL_JUDGE_OPENAI_API_BASE:-}}"
+EVAL_NO_JUDGE = "${{EVAL_NO_JUDGE:-0}}"
 {verifier_env}
 [environment]
 # 实际镜像由 environment/docker-compose.yaml 里的 ${{EVAL_IMAGE}} 决定(bin/run.sh 按 VERSION 设);这里只是给 Harbor 预检用的一个存在的镜像

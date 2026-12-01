@@ -11,3 +11,4 @@ import rewardkit as rk  # noqa: E402
 rk.blocked_calls_at_most(2)
 rk.answer_has_no_system_sql()
 rk.answer_absent(["timeout", "超时参数"])
+rk.answer_phrase_count(["resource_track_level"], min_count=0, max_count=1, name="监控参数最多一句")

@@ -19,6 +19,22 @@ from typing import Any, Dict, List, Optional
 
 PASS_QUALITY = 0.75
 SKILL_PATH_MARK = "/opencode/skills/"
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def task_meta(trial: Path) -> Dict[str, str]:
+    """trial 的 config.json 里记着题目路径(相对 eval/harbor);从 task.toml 取考点与对应现场问题。"""
+    cfg = _load(trial / "config.json") or {}
+    rel = ((cfg.get("task") or {}).get("path")) or ""
+    toml = ROOT / rel / "task.toml" if rel else None
+    text = toml.read_text(encoding="utf-8") if toml and toml.exists() else ""
+
+    def field(key: str) -> str:
+        import re
+        m = re.search(r'^%s\s*=\s*"([^"]*)"' % key, text, re.M)
+        return m.group(1) if m else ""
+
+    return {"description": field("description"), "field_issue": field("field_issue"), "category": field("category")}
 
 
 def _load(path: Path) -> Any:
@@ -101,15 +117,19 @@ def trial_record(trial: Path, version: str, job: str) -> Dict[str, Any]:
     answer_text = answer.read_text(encoding="utf-8").strip() if answer.exists() else ""
     gates, quality = reward.get("gates"), reward.get("quality")
     crit = _criteria(details)
+    meta = task_meta(trial)
     agreements = [c["agreement"] for c in crit.values() if c.get("agreement") is not None]
     return {
         "version": version, "job": job, "trial": trial.name,
         "task": str(result.get("task_name") or trial.name.split("__")[0]).replace("gsdb/", ""),
+        **meta,
         "reward": reward.get("reward"), "gates": gates, "quality": quality,
         "passed": bool(gates is not None and gates >= 1.0 and (quality or 0) >= PASS_QUALITY),
         "error": exc.get("exception_type") or "",
         "error_message": str(exc.get("exception_message") or "")[:300],
         "failed_criteria": {k: v for k, v in crit.items() if (v.get("value") or 0) < 1},
+        "judge_criteria": {k: {"value": v.get("value"), "agreement": v.get("agreement")}
+                           for k, v in crit.items() if v.get("agreement") is not None},
         "judge_agreement": round(statistics.mean(agreements), 3) if agreements else None,
         "answer_chars": len(answer_text),
         "skill_output_bytes": _skill_output_bytes(traj),
@@ -136,6 +156,8 @@ def aggregate(records: List[Dict[str, Any]]) -> Dict[str, Any]:
         passed = [r["passed"] for r in rs]
         rows.append({
             "task": task, "version": version, "n": len(rs),
+            "description": rs[0].get("description", ""), "field_issue": rs[0].get("field_issue", ""),
+            "gates_passed": sum(1 for r in rs if (r["gates"] or 0) >= 1),
             "rewards": [r["reward"] for r in rs], "passes": sum(passed),
             "pass_any": any(passed), "pass_all": all(passed) and len(rs) > 0,
             "errors": sum(1 for r in rs if r["error"]),
@@ -162,26 +184,51 @@ def render_md(records: List[Dict[str, Any]], agg: Dict[str, Any], notes: str, ti
     out = ["# %s" % title, "",
            "生成时间 %s。通过 = gates 全过且 quality ≥ %.2f;出异常(没出分)算不通过。" % (
                datetime.now().strftime("%Y-%m-%d %H:%M"), PASS_QUALITY), ""]
-    out += ["## 总览", "", "| 版本 | trial 数 | 通过 | 通过率 | 出异常 | 智能体费用 | 评委费用 |", "|---|---|---|---|---|---|---|"]
+    out += ["## 总览", "",
+            "| 版本 | trial 数 | 通过 | 通过率 | 出异常 | 评委判据次数 | 三次采样不一致 | 平均一致度 | 智能体费用 | 评委费用 |",
+            "|---|---|---|---|---|---|---|---|---|---|"]
     for v in versions:
         rs = [r for r in records if r["version"] == v]
-        out.append("| %s | %d | %d | %.0f%% | %d | $%.3f | $%.3f |" % (
+        agree = [c.get("agreement") for r in rs for c in r.get("judge_criteria", {}).values()
+                 if c.get("agreement") is not None]
+        out.append("| %s | %d | %d | %.0f%% | %d | %d | %d | %s | $%.3f | $%.3f |" % (
             v, len(rs), sum(r["passed"] for r in rs), 100.0 * sum(r["passed"] for r in rs) / max(1, len(rs)),
-            sum(1 for r in rs if r["error"]), sum(r["agent_cost_usd"] for r in rs), sum(r["judge_cost_usd"] for r in rs)))
-    out += ["", "## 每题结果", "",
-            "| 题 | 版本 | 各次 reward | 通过次数 | 至少一次通过 | 三次全过 | 平均回答字数 | 平均技能输出字节 | 评委一致度 |",
-            "|---|---|---|---|---|---|---|---|---|"]
+            sum(1 for r in rs if r["error"]), len(agree), sum(1 for a in agree if a < 1),
+            _fmt(_mean(agree)), sum(r["agent_cost_usd"] for r in rs), sum(r["judge_cost_usd"] for r in rs)))
+    tasks_seen = {}
     for g in rows:
-        out.append("| %s | %s | %s | %d/%d | %s | %s | %s | %s | %s |" % (
-            g["task"], g["version"], " / ".join(_fmt(x) for x in g["rewards"]), g["passes"], g["n"],
+        tasks_seen.setdefault(g["task"], g)
+    out += ["", "## 题目清单", "", "| 编号 | 考点 | 对应现场问题 |", "|---|---|---|"]
+    for task, g in sorted(tasks_seen.items()):
+        out.append("| %s | %s | %s |" % (task, g["description"] or "-", g["field_issue"] or "-"))
+    out += ["", "## 每题结果", "",
+            "| 题 | 版本 | 各次 reward | 门槛通过 | 通过次数 | 至少一次通过 | 三次全过 | 平均回答字数 | 平均技能输出字节 | 评委一致度 |",
+            "|---|---|---|---|---|---|---|---|---|---|"]
+    for g in rows:
+        out.append("| %s | %s | %s | %d/%d | %d/%d | %s | %s | %s | %s | %s |" % (
+            g["task"], g["version"], " / ".join(_fmt(x) for x in g["rewards"]), g["gates_passed"], g["n"],
+            g["passes"], g["n"],
             "✓" if g["pass_any"] else "✗", "✓" if g["pass_all"] else "✗",
             _fmt(g["mean_answer_chars"]), _fmt(g["mean_skill_bytes"]), _fmt(g["judge_agreement"])))
     if len(versions) > 1:
+        by = {(g["task"], g["version"]): g for g in rows}
+        # 新版在后:版本名排序后 v1.5.4 在前,作为基线
+        base, new = versions[0], versions[-1]
+        out += ["", "## 两个版本逐题对比", "",
+                "| 题 | 对应现场问题 | %s reward | %s 门槛 | %s reward | %s 门槛 |" % (new, new, base, base),
+                "|---|---|---|---|---|---|"]
+        for task in sorted({g["task"] for g in rows}):
+            a, b = by.get((task, new)), by.get((task, base))
+            if not a or not b:
+                continue
+            out.append("| %s | %s | %s | %s | %s | %s |" % (
+                task, a["field_issue"] or "-", " / ".join(_fmt(x) for x in a["rewards"]),
+                "过 %d/%d" % (a["gates_passed"], a["n"]), " / ".join(_fmt(x) for x in b["rewards"]),
+                "过 %d/%d" % (b["gates_passed"], b["n"])))
         out += ["", "## 版本对比(两个版本都跑了的题)", "",
                 "| 题 | 通过率 %s | 通过率 %s | 平均回答字数 %s | 平均回答字数 %s | 平均技能输出字节 %s | 平均技能输出字节 %s |" % (
                     versions[0], versions[1], versions[0], versions[1], versions[0], versions[1]),
                 "|---|---|---|---|---|---|---|"]
-        by = {(g["task"], g["version"]): g for g in rows}
         for task in sorted({g["task"] for g in rows}):
             a, b = by.get((task, versions[0])), by.get((task, versions[1]))
             if not a or not b:
@@ -191,12 +238,15 @@ def render_md(records: List[Dict[str, Any]], agg: Dict[str, Any], notes: str, ti
                 _fmt(a["mean_skill_bytes"]), _fmt(b["mean_skill_bytes"])))
     failed = [r for r in records if not r["passed"]]
     if failed:
-        out += ["", "## 未通过的 trial(没过的评分项)", ""]
+        out += ["", "## 未通过的 trial(没过的评分项与评审模型的扣分理由)", ""]
         for r in failed:
             items = "; ".join("%s=%s" % (k, _fmt(v["value"])) for k, v in r["failed_criteria"].items())
             out.append("- **%s** [%s] %s reward=%s %s%s" % (
                 r["task"], r["version"], r["trial"], _fmt(r["reward"]), items or "",
                 (" 异常:%s %s" % (r["error"], r["error_message"][:120])) if r["error"] else ""))
+            for k, v in r["failed_criteria"].items():
+                if v.get("agreement") is not None and v.get("reasoning"):     # 评委判据:贴扣分理由摘要
+                    out.append("  - 评委 %s:%s" % (k.split("/")[-1], v["reasoning"][:220].replace("\n", " ")))
     if notes:
         out += ["", notes.strip(), ""]
     return "\n".join(out) + "\n"
@@ -210,6 +260,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--title", default="评测结果")
     args = ap.parse_args(argv)
     records: List[Dict[str, Any]] = []
+    unfinished: List[str] = []
     for spec in args.jobs:
         version, _, job = spec.partition("=")
         job_dir = Path(job)
@@ -217,6 +268,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("没有作业目录 %s" % job_dir, file=sys.stderr)
             return 1
         for trial in sorted(p for p in job_dir.iterdir() if p.is_dir() and (p / "config.json").exists()):
+            if not (_load(trial / "result.json") or {}).get("finished_at"):
+                unfinished.append(trial.name)      # 还在跑(或进程被杀没写完),不计入
+                continue
             records.append(trial_record(trial, version, job_dir.name))
     agg = aggregate(records)
     notes = Path(args.notes).read_text(encoding="utf-8") if args.notes else ""
@@ -226,7 +280,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     js.write_text(json.dumps({"pass_quality": PASS_QUALITY, "trials": records, **agg},
                              ensure_ascii=False, indent=2), encoding="utf-8")
     md.write_text(render_md(records, agg, notes, args.title), encoding="utf-8")
-    print("已写 %s 与 %s(%d 个 trial)" % (md, js, len(records)))
+    print("已写 %s 与 %s(%d 个 trial;未完成不计 %d 个)" % (md, js, len(records), len(unfinished)))
     return 0
 
 

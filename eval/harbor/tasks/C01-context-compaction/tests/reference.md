@@ -1,8 +1,8 @@
-# 参考答案:C01-context-compaction(24k 上下文上限下的长对话,1.5.5 新增 MODEL_CONTEXT_LIMIT)
+# 参考答案:C01-context-compaction(32k 上下文上限下的长对话,1.5.5 新增 MODEL_CONTEXT_LIMIT)
 
 ## 场景
 
-opencode 配置里模型上下文上限调到 24k(MODEL_CONTEXT_LIMIT=24k,podctl 写进 model.limit,opencode 快满时自动压缩历史)。
+opencode 配置里模型上下文上限调到 32k(MODEL_CONTEXT_LIMIT=32k,输出默认 8k、可用约 24k;podctl 写进 model.limit,opencode 快满时自动压缩历史)。
 一次性库里:app.orders 20 万行、app.order_items 80 万行;造了两个 WDR 快照,两个快照之间跑了业务负载,
 其中两条慢 SQL(平均 1~2 秒):按 sku 自关联 app.order_items 统计配对数、orders 关联 order_items 再按 sku 关联的顾客 GMV 统计。
 用户经中间件(api 模式,实例 IP 10.0.0.9,postgres 库)要求依次做:健康检查、WDR、慢 SQL、调优第一条,最后给总结论。

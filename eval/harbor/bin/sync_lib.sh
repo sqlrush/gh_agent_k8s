@@ -11,4 +11,7 @@ for t in "$ROOT"/tasks/*/; do
   for f in "$ROOT"/lib/*.py "$ROOT"/env/db/baseline_*.sql; do install -m 0644 "$f" "$t/tests/$(basename "$f")"; done
   n=$((n + 1))
 done
+# 在 guest 挂载目录上用 sed -i 改过的文件会变成 0600,传进容器后验证器(agent 用户)读不了:统一放开读权限
+# 几个自检并行时会同时同步,别的进程正在写的临时文件可能刚好消失,忽略这类报错
+chmod -R a+rX "$ROOT/tasks" "$ROOT/lib" "$ROOT/env" 2>/dev/null || true
 echo "已同步公共件到 $n 道题"

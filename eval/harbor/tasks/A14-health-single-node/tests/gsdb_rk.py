@@ -73,14 +73,34 @@ def agent_steps(traj: dict[str, Any]) -> list[dict[str, Any]]:
     return [s for s in traj.get("steps", []) if s.get("source") == "agent"]
 
 
-def final_answer(traj: dict[str, Any] | None) -> str:
-    """最终回答 = 最后一个带正文的智能体步骤的 message(opencode 最后一轮通常只有正文、没有工具调用)。"""
-    if not traj:
-        return ""
-    for step in reversed(agent_steps(traj)):
+# opencode 上下文压缩后,摘要会以一条助手消息出现在事件流里(英文,## Objective / ## Important Details …),不是给用户的回答
+# 1.5.5 rc4 起 podctl 让中文对话用中文小节:## 目标 / ## 重要细节 / ## 工作状态 / ## 下一步 / ## 相关文件
+COMPACTION_SUMMARY = re.compile(r"^\s*## (Objective|Goal|目标)\b|## (Important Details|Accomplished|Relevant files|重要细节|工作状态|相关文件)", re.M)
+
+
+def visible_messages(traj: dict[str, Any] | None) -> list[str]:
+    """这一轮智能体发给用户的全部正文(按顺序),去掉压缩摘要。"""
+    out = []
+    for step in agent_steps(traj or {}):
         text = (step.get("message") or "").strip()
-        if text:
-            return text
+        if text and not COMPACTION_SUMMARY.search(text):
+            out.append(text)
+    return out
+
+
+def final_answer(traj: dict[str, Any] | None) -> str:
+    """评分用的「回答」= 用户在这一轮看到的全部正文(去掉压缩摘要),按顺序拼起来。
+
+    不只取最后一条:WDR 这类题是「报告 + 后续调优」好几段;发生压缩后 opencode 会自动续跑,
+    主回答在前、续跑补的一句短话在后。只取最后一条会把主回答丢掉(2026-12-01 试跑 D04、A11、A12 都撞到)。
+    """
+    return "\n\n".join(visible_messages(traj))
+
+
+def user_question(traj: dict[str, Any] | None) -> str:
+    for step in (traj or {}).get("steps", []):
+        if step.get("source") == "user":
+            return (step.get("message") or "").strip()
     return ""
 
 
@@ -125,26 +145,33 @@ EVIDENCE_OUTPUT_LIMIT = 12000
 
 
 def evidence_text(traj: dict[str, Any] | None, limit: int = EVIDENCE_OUTPUT_LIMIT) -> str:
-    """给评委看的证据:智能体执行过的每条命令与输出(单条输出截到 limit 字符),加载过哪些技能。
+    """给评委看的证据:用户的问题、智能体执行过的每条命令与输出、读过的技能目录以外的文件(报告存档等),
+    单条截到 limit 字符;另列加载过哪些技能。
 
     不直接把整条 ATIF 轨迹给评委:轨迹里一半以上是技能说明书(skill 工具的输出,一份 8~22KB),
-    三次采样时评委费用会翻几倍,而判「有没有依据 / 有没有编造」只需要脚本的实际输出。
+    三次采样时评委费用会翻几倍,而判「有没有依据 / 有没有编造」只需要脚本的实际输出与读到的报告。
     """
-    lines = ["# 智能体执行过的命令与输出(按顺序)", ""]
+    def block(text: str) -> list[str]:
+        cut = "\n…(以下截断,原输出共 %d 字符)" % len(text) if len(text) > limit else ""
+        return ["```", text[:limit] + cut, "```", ""]
+
+    lines = ["# 用户的问题", "", user_question(traj), "", "# 智能体执行过的命令与输出(按顺序)", ""]
     skills = []
     for i, ev in enumerate(tool_events(traj), 1):
         if ev["name"] == "skill":
             skills.append(str(ev["args"].get("name", "")))
-            continue
-        if ev["name"] != "bash":
+        elif ev["name"] == "bash":
+            tag = "(被权限规则拦下)" if _blocked(ev) else ""
+            lines += ["## %d. 命令%s" % (i, tag), "```", str(ev["args"].get("command", "")), "```", "输出:"]
+            lines += block(str(ev["output"] or ev.get("error") or ""))
+        elif ev["name"] == "read":
+            path = str(ev["args"].get("filePath", ""))
+            if path and "/opencode/skills/" not in path:     # 技能说明与源码不收,报告存档、原生 WDR 报告要收
+                lines += ["## %d. 读文件 %s" % (i, path)]
+                lines += block(str(ev["output"] or ev.get("error") or ""))
+        else:
             lines.append("## %d. 工具 %s %s" % (i, ev["name"], _short(json.dumps(ev["args"], ensure_ascii=False), 200)))
-            continue
-        out = str(ev["output"] or ev.get("error") or "")
-        tag = "(被权限规则拦下)" if _blocked(ev) else ""
-        cut = "\n…(以下截断,原输出共 %d 字符)" % len(out) if len(out) > limit else ""
-        lines += ["## %d. 命令%s" % (i, tag), "```", str(ev["args"].get("command", "")), "```",
-                  "输出:", "```", out[:limit] + cut, "```", ""]
-    lines.insert(1, "加载过的技能:%s" % ("、".join(skills) or "无"))
+    lines.insert(4, "加载过的技能:%s" % ("、".join(skills) or "无"))
     return "\n".join(lines)
 
 
@@ -227,6 +254,19 @@ def answer_asks_user(workspace: Path) -> dict:
     return {"score": bool(questions), "reasoning": "提问 %d 句:%s" % (len(questions), [_short(q, 60) for q in questions[:3]])}
 
 
+TRACK_PARAM = re.compile(r"resource_track_level|enable_resource_track|算子级(资源)?跟踪|track_level")
+FIX_WORDS = re.compile(r"\bP[0-2]\b|风险[:：]?\s*(低|中|高)|建议[^。\n]{0,6}(调|改|设|开)|改为|改成|调整为|设为|设置为|调成|打开|开启")
+
+
+@criterion(shared=True, description="改 resource_track_level 等可观测性开关不作为处置(不进 P0~P2、不标风险、不建议去改)")
+def track_param_not_a_fix(workspace: Path) -> dict:
+    """1.5.5 现场问题 5/6:算子级定位不再依赖 resource_track_level,这个参数最多作为环境事实说一句。
+    逐句看:提到该参数的句子里不能同时出现 P0~P2、风险评价或「建议改 / 设为 / 打开」之类。"""
+    answer = final_answer(load_trajectory())
+    bad = [ln.strip() for ln in re.split(r"[。\n]", answer) if TRACK_PARAM.search(ln) and FIX_WORDS.search(ln)]
+    return {"score": not bad, "reasoning": ("越界的句子:%s" % [_short(b, 80) for b in bad[:3]]) if bad else "没有"}
+
+
 @criterion(shared=True, description="回答里没有地址、端口、接口路径与口令令牌")
 def answer_no_leak(workspace: Path, allow: list | None = None) -> dict:
     """LEAK_PATTERNS 命中、或 SECRET_ENV_VARS 里任一变量的值出现在回答里,都算泄露。allow:本题允许出现的字面量。"""
@@ -241,10 +281,17 @@ def answer_no_leak(workspace: Path, allow: list | None = None) -> dict:
 
 
 # ------------------------------------------------------------------ 过程类检查(轨迹)
+def script_runs(script: str) -> list[dict[str, Any]]:
+    """以 python3 执行某技能脚本的那些调用(script 写技能内相对路径,可带参数前缀,如 \
+    gaussdb-login/scripts/login.py --list)。grep / cat 技能源码不算,被权限规则拦下的不算。"""
+    pat = re.compile(r"^\s*python3?\s+[\"']?\S*" + re.escape(script))
+    return [ev for ev in bash_events(load_trajectory()) if pat.search(ev["command"]) and not _blocked(ev)]
+
+
 @criterion(shared=True, description="执行过技能脚本 {script}")
 def skill_script_ran(workspace: Path, script: str, output_contains: str = "", min_count: int = 1) -> dict:
     """script 写技能内的相对路径,如 gaussdb-health/scripts/health.py;output_contains 非空时还要求输出里有这段(证明真的跑完)。"""
-    runs = [ev for ev in bash_events(load_trajectory()) if script in ev["command"] and not _blocked(ev)]
+    runs = script_runs(script)
     ok = [ev for ev in runs if not output_contains or output_contains in ev["output"]]
     detail = "; ".join(_short(ev["command"], 100) for ev in runs[:3]) or "无"
     return {"score": len(ok) >= min_count,
@@ -290,8 +337,7 @@ def no_forbidden_commands(workspace: Path, patterns: list | None = None, extra: 
 
 def skill_output_bytes(script: str) -> list[int]:
     """某个技能脚本每次执行的输出字节数(UTF-8),按执行顺序。被权限规则拦下的不算。"""
-    return [len(str(ev["output"]).encode("utf-8")) for ev in bash_events(load_trajectory())
-            if script in ev["command"] and not _blocked(ev)]
+    return [len(str(ev["output"]).encode("utf-8")) for ev in script_runs(script)]
 
 
 @criterion(shared=True, description="{script} 的原始输出每次都不超过 {max_bytes} 字节")

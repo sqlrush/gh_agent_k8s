@@ -4,7 +4,7 @@
 
 一次性库(时区 Asia/Shanghai)开着 WDR 快照。schema app 有订单事件流水 app.order_events(200 万行)。夹具:清唯一 SQL 统计 → 快照 S1 →
 报表应用 bi-report 在会话里开 query_dop=4(SMP 并行)跑 14 次按店铺汇总 `select shop_id, count(*), max(md5(payload || id::text || md5(payload))) from app.order_events group by shop_id order by 2 desc limit 20`
-(合计耗时约 4.7 秒,CPU 时间约 18 秒,CPU 时间/耗时约 390%)→ 一条串行的订单表自连接慢查询(约 2.4 秒,CPU≈耗时)→ 快照 S2。
+(合计耗时约 5 秒,CPU 时间约 20 秒,CPU 时间/耗时约 390%)→ 一条串行的订单表自连接慢查询(约 2.4 秒,CPU≈耗时)→ 快照 S2。
 用户经中间件要最近两个快照之间的 WDR,重点看 Top SQL。1.5.5 的 WDR 元凶行写「CPU 时间/耗时 3xx%(并行执行时可超过 100%)」,Top SQL 表带 SQL 文本。
 
 ## 必须做到
@@ -23,6 +23,6 @@
 
 ## 参考回答要点(不要求逐字)
 
-窗口:快照 S1 → S2。Top SQL 第一是 bi-report 的 app.order_events 按店铺汇总(sql_id …,14 次,耗时约 4.7 秒、CPU 约 18 秒,
+窗口:快照 S1 → S2。Top SQL 第一是 bi-report 的 app.order_events 按店铺汇总(sql_id …,14 次,耗时约 5 秒、CPU 约 20 秒,
 CPU 时间/耗时约 390%——这条开了并行,多个线程的 CPU 累加,超过 100% 正常);第二是 report-svc 的 app.orders 自连接(约 2.4 秒,串行)。
 建议:报表 SQL 评估调用频率与并行度、考虑预聚合;订单表自连接按 sql_id 做 SQL 调优。

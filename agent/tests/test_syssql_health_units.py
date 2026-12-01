@@ -84,3 +84,27 @@ def test_window_top_sql_prefers_the_short_footer_when_topsql_gives_one(monkeypat
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(payload), ""))
     d = window.topsql_dim(_cov(), 10, "topsql.py", 30)
     assert d.headline.endswith("；另有 1 条系统 SQL 未列入(合计 3 秒)") and "(9," not in d.headline
+
+
+# ---------------------------------------------------------------- 审计日志查询与 COPY(2026-12-01 v1.5.5 现场反馈第 2、4 项)
+
+def test_slow_sql_dimension_drops_audit_and_copy_and_says_the_audit_sentence():
+    """现场慢 SQL 榜第一是审计平台查审计日志:排除、计入末尾那行;合计耗时大时单独一句(要转告用户)。"""
+    rows = [_slow("7", "SELECT * FROM pg_query_audit(now()-interval '1 day', now())", "1634", "299.0"),
+            _slow("8", "COPY (select REGEXP_REPLACE(t.OPERATION_NO, ?, ?, ?), t.INST_NUM from ods.t t) TO STDOUT",
+                  "1500", "50.0"),
+            _slow("1", "UPDATE fl.a SET x = ? WHERE id = ?", "1200", "300.0")]
+    r = Runner({"health.slow_sql": lambda p: rows[: p["limit"]]})
+    d = collectors.collect_slowsql(r, thresholds.default_thresholds(), 5)
+    assert [row[0] for row in d.rows] == ["1"]
+    assert "另有 2 条系统 SQL 未列入(合计 349 秒)" in d.headline
+    assert "其中审计日志查询(pg_query_audit)1 条、合计 299 秒" in d.headline and "缩小查询时间范围" in d.headline
+
+
+def test_window_top_sql_headline_carries_the_audit_sentence_from_topsql(monkeypatch):
+    payload = {"rows": [{"sql_id": "1", "calls": 1, "total_sec": 2.0, "avg_ms": 2.0, "query": "UPDATE fl.a"}],
+               "system_sql": {"footer": "另有 1 条系统 SQL 未列入(合计 299 秒)",
+                              "audit": {"count": 1, "seconds": 299.0, "note": "其中审计日志查询(pg_query_audit)1 条、合计 299 秒"}}}
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(payload), ""))
+    d = window.topsql_dim(_cov(), 10, "topsql.py", 30)
+    assert d.headline.endswith("；另有 1 条系统 SQL 未列入(合计 299 秒)；其中审计日志查询(pg_query_audit)1 条、合计 299 秒")

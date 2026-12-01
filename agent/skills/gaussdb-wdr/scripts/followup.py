@@ -58,10 +58,21 @@ _PLAN: Dict[str, Tuple[str, List[str], bool]] = {
         True),
     # 等待类倾斜是实例级指标,要追到业务(2026-11-05:站在应用 / 运维 DBA 角度)。原先发 waitevent,
     # 它同样只到等待事件、给不出 SQL 与会话,是死胡同:元凶请求在本报告的 Top SQL 里按等待类找。
-    # 2026-12-01 v1.5.5:原来锁类还发 `lockwait.py --from/--to` 回看这段时间谁持锁 —— 那条读的是 ASP 内存视图
-    # (dbe_perf.local_active_session),生产禁查,v1.5.5 起 lockwait 的时段回看不再取数、只回「回看不了」。
-    # 发出去只会多跑一次拿回一句限制说明,所以这两条(WDR_WAIT_CLASS_SKEW / WDR_DBTIME_WAIT_HEAVY)不再有命令;
-    # 改看哪里写在 _LOOK_INSTEAD,同样进「给智能体的下一步」区块。
+    # 锁类再回看同一时段谁持锁:`lockwait.py --from/--to`。2026-12-01 v1.5.5:那条原先连 ASP 内存视图一起读
+    # (生产禁查,概率触发内存耗尽与主备倒换),现在只读落表的 gs_asp(lockwait.hist_*)—— 最近还没落表的那段看不到,
+    # lockwait 会写明是哪一段并附限制说明。**命令必须带本次窗口的时间**:不带窗口跑出来是「现在」,
+    # 而报告分析的是另一段时间(第一版的实打实的 bug)。
+    "WDR_WAIT_CLASS_SKEW": (
+        "等待集中在某一类，这是实例级指标：先在本报告 Top SQL 里按等待类找元凶请求（IO → 物理读冠军；"
+        "LOCK → CPU 近零而耗时高的被阻塞语句），锁类再回看这段时间谁持锁"
+        "（只读已落表的活跃会话采样，最近还没落表的那段看不到，照脚本的说明写）",
+        ["python3 ../gaussdb-lockwait/scripts/lockwait.py --from '{begin_ts}' --to '{end_ts}'"],
+        False),
+    "WDR_DBTIME_WAIT_HEAVY": (
+        "时间主要花在等待上，不是 CPU 不够：先在本报告 Top SQL 里找 CPU 近零而耗时高的语句（它们在等），"
+        "锁类再回看这段时间谁挡着它们（只读已落表的活跃会话采样，最近还没落表的那段看不到，照脚本的说明写）",
+        ["python3 ../gaussdb-lockwait/scripts/lockwait.py --from '{begin_ts}' --to '{end_ts}'"],
+        False),
     # **死锁不发 lockwait 当"看死锁对"的手段。** lockwait 是在 Python 里对
     # pg_thread_wait_status 的边做环检测 —— 它只能抓**正在发生**的环,而 og5 的
     # deadlock_timeout 是 1 秒,内核 1 秒内就杀掉牺牲者解开环。等命令跑起来环早没了。
@@ -79,17 +90,10 @@ _PLAN: Dict[str, Tuple[str, List[str], bool]] = {
         False),
 }
 
-# 发现码 → 不发命令、改看哪里(2026-12-01 v1.5.5)。锁类「这段时间谁持锁」回看不了(生产禁查 ASP 内存视图),
-# 元凶在本报告的 Top SQL 里找,当时谁持锁要靠数据库日志。不发命令也要说出来 —— 不说,区块里这两条发现就没了下文。
-_LOOK_INSTEAD: Dict[str, str] = {
-    "WDR_WAIT_CLASS_SKEW": (
-        "等待集中在某一类，这是实例级指标；锁类这段时间谁持锁回看不了（生产环境禁查 ASP 内存视图）。"
-        "改看本报告 Top SQL：IO 类看物理读冠军，LOCK 类看 CPU 近零而耗时高的语句（它们在等）；"
-        "当时谁持锁，结合数据库日志与应用日志"),
-    "WDR_DBTIME_WAIT_HEAVY": (
-        "时间主要花在等待上，不是 CPU 不够；锁类回看不了（生产环境禁查 ASP 内存视图）。"
-        "改看本报告 Top SQL 里 CPU 近零而耗时高的语句（它们在等）；当时谁挡着它们，结合数据库日志"),
-}
+# 发现码 → 不发命令、改看哪里。不发命令也要说出来 —— 不说,区块里这条发现就没了下文。
+# 2026-12-01 v1.5.5 曾把锁类两条(WDR_WAIT_CLASS_SKEW / WDR_DBTIME_WAIT_HEAVY)放在这里(当时时段锁回看已移除);
+# 同日时段回看改为只读落表的 gs_asp 后,两条回到 _PLAN 发命令。机制留着,眼下没有这类发现码。
+_LOOK_INSTEAD: Dict[str, str] = {}
 
 # WDR 根本不覆盖的两件事，**每次都要查**：不查就等于让用户以为已经查全了。
 _ALWAYS: List[Tuple[str, str, bool]] = [
@@ -241,7 +245,7 @@ def manual_notes(findings) -> List[str]:
 
 
 def look_instead_notes(findings) -> List[str]:
-    """本次发现里,哪些不发命令、改看本报告别处(2026-12-01 v1.5.5:锁类时段回看随 ASP 移除)。"""
+    """本次发现里,哪些不发命令、改看本报告别处(见 _LOOK_INSTEAD)。"""
     return _notes_for(findings, _LOOK_INSTEAD)
 
 

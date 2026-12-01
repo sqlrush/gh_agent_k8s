@@ -7,8 +7,21 @@
 #
 # added: 新增脚本 → [标题, 读取什么, 用途]
 # changed: 已有脚本的正文变更 → 一段说明(给中间件团队的变更评审看)
+# removed: 本版不再使用的脚本 → 一句原因(增量里只写注释与注释掉的停用语句,不生成 DELETE)
 
 added:
+  lockwait.hist_status:
+    - 时段锁回溯的前提（只读落表的活跃会话采样 gs_asp）
+    - pg_settings（enable_asp、asp_sample_interval、asp_flush_rate、asp_retention_days、asp_flush_mode、asp_sample_num）、gs_asp（时段内样本数、最早与最新样本时间）
+    - 判断某段时间能不能回看谁挡了谁：采样是否开启、保留几天、gs_asp 覆盖到哪一刻；最新落表样本之后那一段还在内存里、看不到，据此如实说明。替代 v1.5.4 的 lockwait.asp_status（那条同时读 ASP 内存视图，生产环境禁止查询，现场不要再登记）。必须在 postgres 库执行。只读
+  lockwait.hist_pairs:
+    - 时段内的锁阻塞对（只读落表的活跃会话采样 gs_asp）
+    - gs_asp（sessionid、block_sessionid、event、lockmode、locktag、unique_query_id、unique_query 前 300 字、sample_time）、locktag_decode、pg_class / pg_namespace / pg_database（锁对象名）
+    - 某段时间谁在等谁、等在什么锁上、采到几次，用于拼阻塞链与找根。替代 v1.5.4 的 lockwait.asp_pairs（去掉了读 ASP 内存视图的那一段，其余不变）。必须在 postgres 库执行。只读
+  lockwait.hist_sessions:
+    - 时段内阻塞链涉及的会话（只读落表的活跃会话采样 gs_asp）
+    - gs_asp（sessionid、state、event、unique_query_id、unique_query 前 300 字、application_name、client_addr、xact_start_time、sample_time）
+    - 阻塞链上各会话最后一次被采到时的状态、应用、客户端与事务开始时间，用于说明根阻塞者是谁。替代 v1.5.4 的 lockwait.asp_sessions（去掉了读 ASP 内存视图的那一段，其余不变）。必须在 postgres 库执行。只读
   sqltune.plan_yaml:
     - 取一条只读 SQL 的执行计划（YAML 格式，M 兼容业务库上代价推演用）
     - EXPLAIN (ANALYZE false, BUFFERS false, FORMAT YAML) <用户 SQL>（不执行该 SQL，只出估算计划）
@@ -63,6 +76,11 @@ added:
     - 两个 WDR 快照之差：redo 物理写次数与写入块数，对应官方 WDR 报告的 Redo size。只读
 
 changed:
+  health.wal_slots: >-
+    **多取两列 restart_lsn 原值与当前 WAL 位置,落后量只在 restart_lsn 有效时计算**:restart_lsn 为空、0/0 或 FFFFFFFF/FFFFFFFF
+    (槽建了但还没保留过 WAL,备份软件的槽常见)时 lag_bytes 返回 NULL,不再算出「落后 -9223371932102290359B」「钉住约 196TB」
+    这类不可能的值(2026-12-01 现场反馈:备份软件建的复制槽被报成风险并给了删槽建议)。原先过滤掉 restart_lsn 为空的槽,
+    现在也列出(落后量为空,报告注明「保留位置无效、不是风险」);排序改为落后量从大到小、空值在后。只读。
   health.partitions: >-
     **名字类(name)列改为 ::text 输出**:业务库是 M 兼容模式时,现场中间件按 JDBC 类型映射取值再转成文字,类型不在 M 兼容 JDBC 映射表里的列可能取不到原值(2026-11-25 现场:布尔列取回来是 Java 字节数组 [B@…,健康检查报「无法识别的布尔取值」)。列名、筛选、排序与取值含义不变(布尔列由 true/false 变为 1/0,技能两种都认),A 兼容库上结果一致。只读。
   health.table_writes: >-
@@ -134,3 +152,11 @@ changed:
     **relkind("char" 类型)与名字类列改为 ::text 输出**:业务库是 M 兼容模式时,现场中间件按 JDBC 类型映射取值再转成文字,类型不在 M 兼容 JDBC 映射表里的列可能取不到原值(2026-11-25 现场:布尔列取回来是 Java 字节数组 [B@…,健康检查报「无法识别的布尔取值」)。列名、筛选、排序与取值含义不变(布尔列由 true/false 变为 1/0,技能两种都认),A 兼容库上结果一致。只读。
   sqltune.tables: >-
     **relkind("char" 类型)与名字类列改为 ::text 输出**:业务库是 M 兼容模式时,现场中间件按 JDBC 类型映射取值再转成文字,类型不在 M 兼容 JDBC 映射表里的列可能取不到原值(2026-11-25 现场:布尔列取回来是 Java 字节数组 [B@…,健康检查报「无法识别的布尔取值」)。列名、筛选、排序与取值含义不变(布尔列由 true/false 变为 1/0,技能两种都认),A 兼容库上结果一致。只读。
+
+removed:
+  lockwait.asp_pairs: >-
+    读 ASP 内存视图(dbe_perf.local_active_session)。生产环境禁止查询这类视图(概率触发内存持续上涨直至主备倒换),v1.5.5 起技能不再调用,时段锁回看改由只读落表 gs_asp 的 lockwait.hist_* 完成
+  lockwait.asp_sessions: >-
+    读 ASP 内存视图(dbe_perf.local_active_session)。生产环境禁止查询这类视图(概率触发内存持续上涨直至主备倒换),v1.5.5 起技能不再调用,时段锁回看改由只读落表 gs_asp 的 lockwait.hist_* 完成
+  lockwait.asp_status: >-
+    读 ASP 内存视图(dbe_perf.local_active_session)。生产环境禁止查询这类视图(概率触发内存持续上涨直至主备倒换),v1.5.5 起技能不再调用,时段锁回看改由只读落表 gs_asp 的 lockwait.hist_* 完成

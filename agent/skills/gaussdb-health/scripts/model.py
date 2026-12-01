@@ -77,6 +77,12 @@ class DimResult:
     # 环境类维度正常时文字输出的那一行(2026-12-01 v1.5.5 N10);空 = 用 headline。
     # 只给文字渲染用,**不进 to_dict** —— headline / rows 照旧进 JSON,大盘不受影响。
     brief: str = ""
+    # 「环境说明」里另起一行的环境事实(2026-12-01 v1.5.5,如「复制槽:…保留位置无效,不保留 WAL,不是风险」)。
+    # 不论这一维有没有发现都出;进 to_dict(env_notes,有才出,只增)。
+    env_notes: list = field(default_factory=list)
+    # 每个复制槽的判定明细(只有 Checkpoint / WAL / 归档维有):是否真的保留 WAL、不保留的原因。
+    # 进 to_dict(slots,有才出,只增),大盘与事后核对用。
+    slots: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = {"dimension": self.dimension, "available": self.available,
@@ -89,6 +95,10 @@ class DimResult:
             d["rows"] = self.rows
         if self.findings:
             d["findings"] = [f.to_dict() for f in self.findings]
+        if self.env_notes:
+            d["env_notes"] = list(self.env_notes)
+        if self.slots:
+            d["slots"] = [dict(s) for s in self.slots]
         return d
 
 

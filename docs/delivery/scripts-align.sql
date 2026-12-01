@@ -1,11 +1,11 @@
 -- =====================================================================
--- GRMP 诊断脚本白名单 · 对齐到本版(与同目录 scripts.sql 同一版,共 130 条)
+-- GRMP 诊断脚本白名单 · 对齐到本版(与同目录 scripts.sql 同一版,共 133 条)
 -- =====================================================================
 --
 -- 不管现在导到了哪一份增量,按下面做完就与本版一致,不用再按顺序导各份增量:
---   一、按脚本名更新(130 条 UPDATE)—— 整段执行。已登记的覆盖成本版的正文、执行库与参数定义;
+--   一、按脚本名更新(133 条 UPDATE)—— 整段执行。已登记的覆盖成本版的正文、执行库与参数定义;
 --       还没登记的那几条更新 0 行,无害。
---   二、补登记(130 条 INSERT,每条前面标了脚本名)—— **只执行部署自检报「缺」的那几条**,
+--   二、补登记(133 条 INSERT,每条前面标了脚本名)—— **只执行部署自检报「缺」的那几条**,
 --       不要整段执行(已登记的再插一遍会多出同名记录)。
 --   三、导入后自检。
 --
@@ -16,7 +16,7 @@
 -- id 用 `grmp.script_config_seq.nextval`,不硬编码。
 --
 -- =====================================================================
--- 一、按脚本名更新 130 条(整段执行)
+-- 一、按脚本名更新 133 条(整段执行)
 -- =====================================================================
 
 UPDATE grmp.script_config
@@ -608,13 +608,17 @@ LIMIT {{limit}};
 
 UPDATE grmp.script_config
    SET script_content   = 'SELECT slot_name,
-       COALESCE(slot_type,'''')  AS slot_type,
-       COALESCE(database,'''')   AS database,
-       active::text            AS active,
-       pg_xlog_location_diff(pg_current_xlog_location(), restart_lsn)::bigint AS lag_bytes
+       COALESCE(slot_type,'''')            AS slot_type,
+       COALESCE(database,'''')             AS database,
+       active::text                      AS active,
+       COALESCE(restart_lsn::text,'''')    AS restart_lsn,
+       pg_current_xlog_location()::text  AS current_lsn,
+       CASE WHEN restart_lsn::text LIKE ''%/%''
+             AND upper(restart_lsn::text) NOT IN (''0/0'', ''FFFFFFFF/FFFFFFFF'')
+            THEN pg_xlog_location_diff(pg_current_xlog_location(), restart_lsn)
+       END                               AS lag_bytes
   FROM pg_replication_slots
- WHERE restart_lsn IS NOT NULL
- ORDER BY lag_bytes DESC;
+ ORDER BY lag_bytes DESC NULLS LAST, slot_name;
 ',
        database_type    = 'postgres',
        parameter_config = '[]',
@@ -713,6 +717,119 @@ UPDATE grmp.script_config
        last_modify_user = '999999999',
        last_modify_time = now()
  WHERE script_name = 'lockwait.chain';
+
+UPDATE grmp.script_config
+   SET script_content   = 'WITH s AS (
+  SELECT a.sessionid, a.block_sessionid, a.event, a.lockmode, a.locktag,
+         a.unique_query_id, a.unique_query, a.sample_time
+    FROM gs_asp a
+   WHERE a.sample_time >= CAST(''{{begin_time}}'' AS TIMESTAMP)
+     AND a.sample_time <= CAST(''{{end_time}}'' AS TIMESTAMP)
+     AND a.block_sessionid IS NOT NULL AND a.block_sessionid <> 0
+), g AS (
+  SELECT sessionid, block_sessionid,
+         COALESCE(event, '''') AS event, COALESCE(lockmode, '''') AS lockmode,
+         COALESCE(locktag, '''') AS locktag, unique_query_id,
+         count(*) AS samples, min(sample_time) AS first_seen, max(sample_time) AS last_seen,
+         max(substr(COALESCE(unique_query, ''''), 1, 300)) AS query
+    FROM s
+   GROUP BY sessionid, block_sessionid, COALESCE(event, ''''), COALESCE(lockmode, ''''),
+            COALESCE(locktag, ''''), unique_query_id
+), d AS (
+  SELECT g.*, CASE WHEN g.locktag <> '''' THEN COALESCE(locktag_decode(g.locktag), '''') ELSE '''' END AS decoded
+    FROM g
+)
+SELECT d.sessionid AS waiter_sessionid,
+       d.block_sessionid AS holder_sessionid,
+       d.event AS wait_event,
+       d.lockmode AS waiter_mode,
+       d.locktag AS locktag,
+       d.decoded AS lock_decoded,
+       COALESCE((SELECT n.nspname || ''.'' || c.relname
+                   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                  WHERE c.oid = CAST(NULLIF(substring(d.decoded from ''relation:([0-9]+)''), '''') AS oid)
+                    AND substring(d.decoded from ''database:([0-9]+)'')
+                        = (SELECT CAST(oid AS text) FROM pg_database WHERE datname = current_database())), '''') AS lock_object,
+       d.unique_query_id AS waiter_sql_id,
+       d.query AS waiter_query,
+       d.samples AS samples,
+       to_char(d.first_seen, ''YYYY-MM-DD HH24:MI:SS'') AS first_seen,
+       to_char(d.last_seen, ''YYYY-MM-DD HH24:MI:SS'') AS last_seen
+  FROM d
+ ORDER BY d.samples DESC, d.sessionid
+ LIMIT {{limit}};
+',
+       database_type    = 'postgres',
+       parameter_config = '[{"key":"begin_time","value":"","type":"DATETIME","autoAcquire":false},{"key":"end_time","value":"","type":"DATETIME","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]',
+       last_modify_user = '999999999',
+       last_modify_time = now()
+ WHERE script_name = 'lockwait.hist_pairs';
+
+UPDATE grmp.script_config
+   SET script_content   = 'WITH s AS (
+  SELECT a.sessionid, a.block_sessionid, a.state, a.event, a.unique_query_id, a.unique_query,
+         a.application_name, a.client_addr, a.xact_start_time, a.sample_time
+    FROM gs_asp a
+   WHERE a.sample_time >= CAST(''{{begin_time}}'' AS TIMESTAMP)
+     AND a.sample_time <= CAST(''{{end_time}}'' AS TIMESTAMP)
+), w AS (
+  SELECT sessionid, block_sessionid FROM s
+   WHERE block_sessionid IS NOT NULL AND block_sessionid <> 0
+), ids AS (
+  SELECT sessionid AS sid FROM w UNION SELECT block_sessionid FROM w
+), r AS (
+  SELECT s.sessionid, s.state, s.event, s.unique_query_id, s.unique_query,
+         s.application_name, s.client_addr, s.xact_start_time, s.sample_time,
+         row_number() OVER (PARTITION BY s.sessionid ORDER BY s.sample_time DESC) AS rn,
+         count(*) OVER (PARTITION BY s.sessionid) AS samples
+    FROM s
+   WHERE s.sessionid IN (SELECT sid FROM ids)
+)
+SELECT r.sessionid AS sessionid,
+       COALESCE(r.state, '''') AS state,
+       COALESCE(r.event, '''') AS last_event,
+       r.unique_query_id AS sql_id,
+       substr(COALESCE(r.unique_query, ''''), 1, 300) AS query,
+       COALESCE(r.application_name, '''') AS application_name,
+       COALESCE(host(r.client_addr), '''') AS client_addr,
+       COALESCE(to_char(r.xact_start_time, ''YYYY-MM-DD HH24:MI:SS''), '''') AS xact_start,
+       r.samples AS samples
+  FROM r
+ WHERE r.rn = 1
+ ORDER BY r.sessionid
+ LIMIT {{limit}};
+',
+       database_type    = 'postgres',
+       parameter_config = '[{"key":"begin_time","value":"","type":"DATETIME","autoAcquire":false},{"key":"end_time","value":"","type":"DATETIME","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]',
+       last_modify_user = '999999999',
+       last_modify_time = now()
+ WHERE script_name = 'lockwait.hist_sessions';
+
+UPDATE grmp.script_config
+   SET script_content   = 'WITH r AS (
+  SELECT min(sample_time) AS lo, max(sample_time) AS hi FROM gs_asp
+)
+SELECT name AS item, setting AS value
+  FROM pg_settings
+ WHERE name IN (''enable_asp'', ''asp_sample_interval'', ''asp_flush_rate'', ''asp_retention_days'',
+                ''asp_flush_mode'', ''asp_sample_num'')
+UNION ALL
+SELECT ''samples_in_window'', CAST(count(*) AS text)
+  FROM gs_asp
+ WHERE sample_time >= CAST(''{{begin_time}}'' AS TIMESTAMP)
+   AND sample_time <= CAST(''{{end_time}}'' AS TIMESTAMP)
+UNION ALL
+SELECT ''table_first'', COALESCE(to_char(r.lo, ''YYYY-MM-DD HH24:MI:SS''), '''') FROM r
+UNION ALL
+SELECT ''table_last'', COALESCE(to_char(r.hi, ''YYYY-MM-DD HH24:MI:SS''), '''') FROM r
+UNION ALL
+SELECT ''now'', to_char(now(), ''YYYY-MM-DD HH24:MI:SS'');
+',
+       database_type    = 'postgres',
+       parameter_config = '[{"key":"begin_time","value":"","type":"DATETIME","autoAcquire":false},{"key":"end_time","value":"","type":"DATETIME","autoAcquire":false}]',
+       last_modify_user = '999999999',
+       last_modify_time = now()
+ WHERE script_name = 'lockwait.hist_status';
 
 UPDATE grmp.script_config
    SET script_content   = 'SELECT w.pid                         AS waiter_pid,
@@ -2573,13 +2690,17 @@ LIMIT {{limit}};
 
 -- [health.wal_slots]
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'health.wal_slots', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT slot_name,
-       COALESCE(slot_type,'''')  AS slot_type,
-       COALESCE(database,'''')   AS database,
-       active::text            AS active,
-       pg_xlog_location_diff(pg_current_xlog_location(), restart_lsn)::bigint AS lag_bytes
+       COALESCE(slot_type,'''')            AS slot_type,
+       COALESCE(database,'''')             AS database,
+       active::text                      AS active,
+       COALESCE(restart_lsn::text,'''')    AS restart_lsn,
+       pg_current_xlog_location()::text  AS current_lsn,
+       CASE WHEN restart_lsn::text LIKE ''%/%''
+             AND upper(restart_lsn::text) NOT IN (''0/0'', ''FFFFFFFF/FFFFFFFF'')
+            THEN pg_xlog_location_diff(pg_current_xlog_location(), restart_lsn)
+       END                               AS lag_bytes
   FROM pg_replication_slots
- WHERE restart_lsn IS NOT NULL
- ORDER BY lag_bytes DESC;
+ ORDER BY lag_bytes DESC NULLS LAST, slot_name;
 ', '[]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 
 -- [health.write_sessions]
@@ -2648,6 +2769,104 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
    AND w.block_sessionid <> 0
    AND w.block_sessionid <> w.sessionid;
 ', '[]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
+
+-- [lockwait.hist_pairs]
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'lockwait.hist_pairs', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'WITH s AS (
+  SELECT a.sessionid, a.block_sessionid, a.event, a.lockmode, a.locktag,
+         a.unique_query_id, a.unique_query, a.sample_time
+    FROM gs_asp a
+   WHERE a.sample_time >= CAST(''{{begin_time}}'' AS TIMESTAMP)
+     AND a.sample_time <= CAST(''{{end_time}}'' AS TIMESTAMP)
+     AND a.block_sessionid IS NOT NULL AND a.block_sessionid <> 0
+), g AS (
+  SELECT sessionid, block_sessionid,
+         COALESCE(event, '''') AS event, COALESCE(lockmode, '''') AS lockmode,
+         COALESCE(locktag, '''') AS locktag, unique_query_id,
+         count(*) AS samples, min(sample_time) AS first_seen, max(sample_time) AS last_seen,
+         max(substr(COALESCE(unique_query, ''''), 1, 300)) AS query
+    FROM s
+   GROUP BY sessionid, block_sessionid, COALESCE(event, ''''), COALESCE(lockmode, ''''),
+            COALESCE(locktag, ''''), unique_query_id
+), d AS (
+  SELECT g.*, CASE WHEN g.locktag <> '''' THEN COALESCE(locktag_decode(g.locktag), '''') ELSE '''' END AS decoded
+    FROM g
+)
+SELECT d.sessionid AS waiter_sessionid,
+       d.block_sessionid AS holder_sessionid,
+       d.event AS wait_event,
+       d.lockmode AS waiter_mode,
+       d.locktag AS locktag,
+       d.decoded AS lock_decoded,
+       COALESCE((SELECT n.nspname || ''.'' || c.relname
+                   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                  WHERE c.oid = CAST(NULLIF(substring(d.decoded from ''relation:([0-9]+)''), '''') AS oid)
+                    AND substring(d.decoded from ''database:([0-9]+)'')
+                        = (SELECT CAST(oid AS text) FROM pg_database WHERE datname = current_database())), '''') AS lock_object,
+       d.unique_query_id AS waiter_sql_id,
+       d.query AS waiter_query,
+       d.samples AS samples,
+       to_char(d.first_seen, ''YYYY-MM-DD HH24:MI:SS'') AS first_seen,
+       to_char(d.last_seen, ''YYYY-MM-DD HH24:MI:SS'') AS last_seen
+  FROM d
+ ORDER BY d.samples DESC, d.sessionid
+ LIMIT {{limit}};
+', '[{"key":"begin_time","value":"","type":"DATETIME","autoAcquire":false},{"key":"end_time","value":"","type":"DATETIME","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
+
+-- [lockwait.hist_sessions]
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'lockwait.hist_sessions', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'WITH s AS (
+  SELECT a.sessionid, a.block_sessionid, a.state, a.event, a.unique_query_id, a.unique_query,
+         a.application_name, a.client_addr, a.xact_start_time, a.sample_time
+    FROM gs_asp a
+   WHERE a.sample_time >= CAST(''{{begin_time}}'' AS TIMESTAMP)
+     AND a.sample_time <= CAST(''{{end_time}}'' AS TIMESTAMP)
+), w AS (
+  SELECT sessionid, block_sessionid FROM s
+   WHERE block_sessionid IS NOT NULL AND block_sessionid <> 0
+), ids AS (
+  SELECT sessionid AS sid FROM w UNION SELECT block_sessionid FROM w
+), r AS (
+  SELECT s.sessionid, s.state, s.event, s.unique_query_id, s.unique_query,
+         s.application_name, s.client_addr, s.xact_start_time, s.sample_time,
+         row_number() OVER (PARTITION BY s.sessionid ORDER BY s.sample_time DESC) AS rn,
+         count(*) OVER (PARTITION BY s.sessionid) AS samples
+    FROM s
+   WHERE s.sessionid IN (SELECT sid FROM ids)
+)
+SELECT r.sessionid AS sessionid,
+       COALESCE(r.state, '''') AS state,
+       COALESCE(r.event, '''') AS last_event,
+       r.unique_query_id AS sql_id,
+       substr(COALESCE(r.unique_query, ''''), 1, 300) AS query,
+       COALESCE(r.application_name, '''') AS application_name,
+       COALESCE(host(r.client_addr), '''') AS client_addr,
+       COALESCE(to_char(r.xact_start_time, ''YYYY-MM-DD HH24:MI:SS''), '''') AS xact_start,
+       r.samples AS samples
+  FROM r
+ WHERE r.rn = 1
+ ORDER BY r.sessionid
+ LIMIT {{limit}};
+', '[{"key":"begin_time","value":"","type":"DATETIME","autoAcquire":false},{"key":"end_time","value":"","type":"DATETIME","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
+
+-- [lockwait.hist_status]
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'lockwait.hist_status', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'WITH r AS (
+  SELECT min(sample_time) AS lo, max(sample_time) AS hi FROM gs_asp
+)
+SELECT name AS item, setting AS value
+  FROM pg_settings
+ WHERE name IN (''enable_asp'', ''asp_sample_interval'', ''asp_flush_rate'', ''asp_retention_days'',
+                ''asp_flush_mode'', ''asp_sample_num'')
+UNION ALL
+SELECT ''samples_in_window'', CAST(count(*) AS text)
+  FROM gs_asp
+ WHERE sample_time >= CAST(''{{begin_time}}'' AS TIMESTAMP)
+   AND sample_time <= CAST(''{{end_time}}'' AS TIMESTAMP)
+UNION ALL
+SELECT ''table_first'', COALESCE(to_char(r.lo, ''YYYY-MM-DD HH24:MI:SS''), '''') FROM r
+UNION ALL
+SELECT ''table_last'', COALESCE(to_char(r.hi, ''YYYY-MM-DD HH24:MI:SS''), '''') FROM r
+UNION ALL
+SELECT ''now'', to_char(now(), ''YYYY-MM-DD HH24:MI:SS'');
+', '[{"key":"begin_time","value":"","type":"DATETIME","autoAcquire":false},{"key":"end_time","value":"","type":"DATETIME","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 
 -- [lockwait.pairs]
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'lockwait.pairs', 'appbusiness', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT w.pid                         AS waiter_pid,
@@ -3688,12 +3907,15 @@ FROM (SELECT start_ts FROM snapshot.snapshot WHERE snapshot_id={{begin}}) b,
 --     ('health.table_writes', '15f23c63dcdb1cb0e4d080bb35999ab7'),
 --     ('health.thread_pool', '0a16251e16bb226019434210d4e4671b'),
 --     ('health.unused_index', '3462a0a36063251844d0239adc5be44e'),
---     ('health.wal_slots', 'cb46d95d733dee42ac92d93c0d6923ae'),
+--     ('health.wal_slots', 'a6d449a594e5e94ad25a34048b3b7c00'),
 --     ('health.write_sessions', '5847611e55f7600bb5989d4a0fed33f2'),
 --     ('health.write_sql', '12d155e36a227f9398ab1e615533e8a9'),
 --     ('health.xlog_by_session', '2d984b2c3a694e5f578e9ddad769c948'),
 --     ('health.xlog_position', '565c39e38ec6fc3ce25642cf5eefe29d'),
 --     ('lockwait.chain', 'bd40df3008e150d8935d6a5cc1b85651'),
+--     ('lockwait.hist_pairs', 'c6f7f43c3d2773f5643989df0e1f6ed3'),
+--     ('lockwait.hist_sessions', '2c3c9463ec50157011786a85f0569fa0'),
+--     ('lockwait.hist_status', '12b0cbe9c2ed4f619807a67352b56e0e'),
 --     ('lockwait.pairs', '52cfd536e1f5b7564039cb04bbf9c41f'),
 --     ('login.current_db', '365d9bd8f934527ff3a53503d9052fd4'),
 --     ('memanalyze.activity', '26709163f475e474abbff9ae64896494'),

@@ -198,7 +198,10 @@ def _dim_text(d) -> str:
 
 
 def _env_section(dims) -> str:
+    """正常的环境维度各一行;再加各维度带出的环境事实(如保留位置无效、不保留 WAL 的复制槽,
+    2026-12-01 v1.5.5)—— 后者不论那一维有没有发现都出,它们本身不是风险,不进发现表。"""
     lines = [f"- {dim_label(d.dimension)}：{d.brief or d.headline}" for d in dims if _quiet_env(d)]
+    lines += [f"- {n}" for d in dims if d.available for n in d.env_notes]
     return (ENV_TITLE + "\n\n" + "\n".join(lines) + "\n\n") if lines else ""
 
 

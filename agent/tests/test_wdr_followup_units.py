@@ -48,29 +48,27 @@ def _cmds(steps):
 
 # ---------------------------------------------------------------- 窗口要带对
 
-def test_wait_skew_no_longer_sends_a_lock_lookback():
-    """等待类倾斜追到业务(2026-11-05):原先发 waitevent,它同样只到等待事件,是死胡同;后来改为回看同一时段谁持锁。
-    2026-12-01 v1.5.5:lockwait 的时段回看读 ASP 内存视图,生产禁查,不再取数 —— 这条命令发出去只拿回一句限制说明,
-    不再发(等待类与「时间花在等待上」两条都是)。元凶在本报告 Top SQL 里按等待类找。"""
+def test_the_wait_findings_look_back_at_this_windows_time():
+    """等待类倾斜追到业务(2026-11-05):原先发 waitevent,它同样只到等待事件,是死胡同;改为回看同一时段谁持锁。
+    **命令必须带本次窗口的时间**:不带窗口的检查跑出来是「现在」,而报告分析的是另一段时间(第一版的实打实的 bug)。
+    2026-12-01 v1.5.5:时段回看改为只读落表的 gs_asp(生产禁查 ASP 内存视图),两条锁类发现照旧发命令,
+    说明里写明最近还没落表的那段看不到。"""
     for code in ("WDR_WAIT_CLASS_SKEW", "WDR_DBTIME_WAIT_HEAVY"):
-        cmds = _cmds(F.plan([_f(code)], _W))
-        assert not any("waitevent" in c for c in cmds)
-        assert not any("lockwait" in c for c in cmds), code
+        steps = F.plan([_f(code)], _W)
+        assert not any("waitevent" in c for c in _cmds(steps))
+        cmd = next(c for c in _cmds(steps) if "lockwait" in c)
+        assert "--from '2026-10-17 10:46'" in cmd and "--to '2026-10-17 11:06'" in cmd, code
+        why = next(s.why for s in steps if "lockwait" in s.cmd)
+        assert "CPU 近零而耗时高" in why and "还没落表的那段看不到" in why, code
+    assert F.look_instead_notes([_f("WDR_WAIT_CLASS_SKEW"), _f("WDR_DBTIME_WAIT_HEAVY")]) == []
 
 
-def test_wait_findings_say_where_to_look_instead_inside_the_block():
-    """不发命令也要有下文:锁类回看不了的原因、改看本报告 Top SQL 里 CPU 近零而耗时高的语句、当时谁持锁看数据库日志。
-    放在「给智能体的下一步」区块里,口吻是说明,不是「给你执行」。"""
-    findings = [_f("WDR_WAIT_CLASS_SKEW"), _f("WDR_DBTIME_WAIT_HEAVY"), _f("WDR_WAIT_CLASS_SKEW")]
-    look = F.look_instead_notes(findings)
-    assert len(look) == 2, "同一发现码只说一次"
-    for text in look:
-        assert "回看不了" in text and "ASP" in text and "CPU 近零而耗时高" in text and "数据库日志" in text
-    out = F.render_plan(F.plan(findings, _W), 10.0, look=look)
+def test_the_lock_lookback_block_reads_as_steps_for_the_agent():
+    out = F.render_plan(F.plan([_f("WDR_WAIT_CLASS_SKEW"), _f("WDR_DBTIME_WAIT_HEAVY")], _W), 10.0)
     assert out.startswith(F.BLOCK_TITLE + "\n")
-    assert out.index("不发命令，改看本报告与日志的：") < out.index("CPU 近零而耗时高")
-    assert "给你执行" not in out and "lockwait.py --from" not in out
-    assert F.render_plan([], 10.0, look=look).startswith(F.BLOCK_TITLE), "只有改看别处的说明时也要成块"
+    assert out.count("lockwait.py --from '2026-10-17 10:46' --to '2026-10-17 11:06'") == 1, "同一条命令只发一次"
+    assert "给你执行" not in out
+    assert "回看不了" not in out
 
 
 def test_a_window_without_times_drops_the_command_instead_of_guessing():

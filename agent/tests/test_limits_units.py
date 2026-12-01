@@ -10,7 +10,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from common import limits  # noqa: E402
 
 INFO = {"tables": "gmag.t1", "detail": "从未 ANALYZE", "name": "s.p", "compat": "M 兼容库", "limit": "20000",
-        "feature": "SQL 调优的取数", "script": "sqltune.plan_yaml"}
+        "feature": "SQL 调优的取数", "script": "sqltune.plan_yaml", "gap": "11-30 18:40 – 19:00"}
 
 
 @pytest.mark.parametrize("key", sorted(limits.LIMITS))
@@ -44,9 +44,13 @@ def test_the_index_limit_names_the_real_reason_and_who_can_open_it():
     assert "同一个数据库会话" in text and "多条语句" in text and "中间件团队" in text
 
 
-def test_the_asp_limit_says_it_is_not_opened_and_what_to_do_instead():
-    text = limits.note("asp_forbidden")
-    assert "主备倒换" in text and "不开放" in text and "日志" in text and "现在谁挡了谁" in text
+def test_the_asp_recent_gap_names_the_span_why_and_what_to_do_instead():
+    """2026-12-01 v1.5.5:时段锁回看只读落表的 gs_asp;最近还没落表的那段看不到,原因是生产禁查 ASP 内存视图。"""
+    text = limits.note("asp_recent_gap", gap="11-30 18:40 – 19:00")
+    assert "回看 11-30 18:40 – 19:00 这一段的锁阻塞" in text
+    assert "没有落进 gs_asp" in text and "主备倒换" in text and "不开放" in text
+    assert "已落表的部分照常回看" in text and "数据库运行日志与应用日志" in text and "现在谁挡了谁" in text
+    assert "asp_forbidden" not in limits.LIMITS, "「整项不开放」的旧说法已换掉"
 
 
 # ---- 无法查询的部分(同因合并,2026-12-01 现场噪音报告 N1) --------------------------------------------

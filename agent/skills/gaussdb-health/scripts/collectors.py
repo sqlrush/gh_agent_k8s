@@ -26,6 +26,7 @@ from model import (
 )
 import running_sql
 import wal
+import walslots
 from thresholds import Thresholds, go_duration
 from util import f2, human_bytes, i64, sev_by_duration, summarize_err, trunc
 
@@ -185,6 +186,9 @@ def _completed_slowsql(runner, th: Thresholds, top: int, fetched) -> DimResult:
     # 2026-12-01 v1.5.5 N5:排除口径只说条数与合计秒数(syssql.footer),不再列 sql_id(清单只进 JSON)
     if screening.footer():
         d.headline += "；" + screening.footer()
+    # 2026-12-01 v1.5.5(现场反馈第 2 项):被排除的审计日志查询合计耗时大时单独一句(要转告用户;syssql.audit_note)
+    if screening.audit_note():
+        d.headline += "；" + screening.audit_note()
     return d
 
 
@@ -379,66 +383,17 @@ def collect_logs(runner, th: Thresholds, _top: int) -> DimResult:
     except access.QueryError:
         pass
     slots = _wal_slots(runner, th, d)
+    void = sum(1 for s in d.slots if not s["retains_wal"])
     d.headline = (f"checkpoint req 占比 {req_pct:.0f}%、归档 {am}"
-                  + (f"、复制槽 {slots} 个" if slots else ""))
+                  + (f"、复制槽 {slots} 个" if slots else "")
+                  + (f"（{void} 个保留位置无效，不保留 WAL）" if void else ""))
     return d
 
 
 def _wal_slots(runner, th: Thresholds, d: DimResult) -> int:
-    """复制槽钉住了多少 WAL。返回槽数量(给 headline 用)。
-
-    **和 REPL_LAG 是两件事,两个都要有。** REPL_LAG 是「备库追不上」;
-    这里是「槽钉住了 WAL 回收」—— 槽不消费,WAL 只增不减,直到把盘填满。
-    一个 active 但消费很慢的槽会堆 WAL 却不一定挡 xmin;一个 inactive 的槽
-    两样都挡,而且没有任何东西会自动清掉它。
-
-    零行 = 没有槽(og5 这种单机库就是),不是取数失败 —— 不报任何东西。
-    """
-    try:
-        rows = runner.run("health.wal_slots")
-    except access.QueryError:
-        return 0        # 脚本未登记(现场还没重导白名单)时静默跳过,不污染这一维
-    for row in rows or []:
-        name = str(row.get("slot_name") or "?")
-        lag = row.get("lag_bytes")
-        active = str(row.get("active") or "").lower() in ("t", "true", "on", "1")
-        lag_n = as_int(lag) if not is_null(lag) else 0
-        d.rows.append(["复制槽 " + trunc(name, 20),
-                       "%s，落后 %s" % ("活跃" if active else "**未活跃**",
-                                        human_bytes(lag_n))])
-        # 未活跃的槽单独报:消费端已经没了,槽却还钉着回收下限。
-        # 这一条不看落后量 —— 一个刚建的 inactive 槽落后很少,但它会一直涨。
-        if not active:
-            d.findings.append(Finding(
-                DIM_LOGS, "WAL_SLOT_INACTIVE", Severity.WARN, "复制槽 %s" % name,
-                "未活跃，落后 " + human_bytes(lag_n), "应为活跃",
-                "pg_replication_slots.active=false —— 消费端已不在，但槽仍钉住 WAL 回收，"
-                "WAL 会一直堆积直到填满磁盘；确认下游不再需要后由 DBA 删除该槽" + _slot_owner(name)))
-            continue
-        sev, thr = None, 0
-        if lag_n > th.slot_lag_warn:
-            sev, thr = Severity.WARN, th.slot_lag_warn
-        elif lag_n > th.slot_lag_notice:
-            sev, thr = Severity.NOTICE, th.slot_lag_notice
-        if sev is not None:
-            d.findings.append(Finding(
-                DIM_LOGS, "WAL_SLOT_LAG", sev, "复制槽 %s 落后" % name,
-                human_bytes(lag_n), ">" + human_bytes(thr),
-                "pg_current_xlog_location() 与 restart_lsn 的差值 —— 这段 WAL 不能回收，"
-                "下游消费跟不上就会持续占盘（与备库 replay 延迟是两件事）" + _slot_owner(name)))
-    return len(rows or [])
-
-
-# 备份软件(Roach)建的复制槽名的前缀
-ROACH_SLOT_PREFIX = "gs_roach_"
-
-
-def _slot_owner(name: str) -> str:
-    """槽是谁建的,方便找负责人。只加说明、**不降级**:Roach 的槽不活跃照样钉住 WAL 回收,
-    现场就有落后 648G 的(2026-12-01 v1.5.5 N10)。"""
-    if str(name).startswith(ROACH_SLOT_PREFIX):
-        return "。这是备份软件(Roach)的复制槽,确认与处置请找备份软件的负责人"
-    return ""
+    """复制槽钉住了多少 WAL。返回槽数量(给 headline 用)。判定在 walslots.py(2026-12-01 v1.5.5 拆出:
+    先看保留位置 restart_lsn 是否有效,无效的不钉 WAL、不判风险)。"""
+    return walslots.collect_into(runner, th, d)
 
 
 # --- replication / standby ---------------------------------------------------

@@ -51,7 +51,6 @@ import aggregate  # noqa: E402
 import common  # noqa: E402
 from common import access  # noqa: E402
 from common import cli  # noqa: E402
-from common import limits  # noqa: E402
 from common import reports  # noqa: E402
 import collectors  # noqa: E402
 import counters as counters_mod  # noqa: E402
@@ -288,8 +287,9 @@ def _run_window(runner, args) -> int:
         ev.dims += [_as_current_value(d) for d in cur.dims]
         sub_findings = [f for r in subs if r.ok for f in r.findings]
     else:
-        # 终点在过去:锁阻塞与其余瞬时维度一样回看不了(2026-12-01 v1.5.5 移除 ASP 内存视图回溯,
-        # 生产禁查;lock_dim 不起子进程、不取数,直接给「回看不了」+ 原因,限制说明见下面的 d["limits"])
+        # 终点在过去:锁阻塞交给 gaussdb-lockwait --from/--to 读落表的活跃会话采样(gs_asp;2026-12-01 v1.5.5
+        # 起不碰 ASP 内存视图,生产禁查)。最近还没落表的那段看不到,限制说明由 window.span_limits 带出
+        # (文字顶部与 d["limits"] 同一份)。其余瞬时维度回看不了
         ev.dims.append(window_mod.lock_dim(cov, aggregate.script_path("gaussdb-lockwait"),
                                            timeout, args.conn))
         ev.dims += window_mod.dims_unavailable_instant()
@@ -302,9 +302,10 @@ def _run_window(runner, args) -> int:
     d = health_dict(ev, sub_results=subs)
     d["mode"] = "span"
     d["span_note"] = cov.note
-    # 2026-12-01 v1.5.5:限制说明(asp_forbidden)也进 JSON,与文字输出顶部那段同一份(只加字段)。
-    # 终点在过去才有这一条;终点是此刻时锁维给的是当前值,空串
-    d["limits"] = "" if cov.end.kind == "live" else limits.section(window_mod.LOCK_LIMITS)
+    # 2026-12-01 v1.5.5:限制说明(锁维回看碰到 gs_asp 还没落表的那段时才有)也进 JSON,与文字输出顶部那段
+    # 同一份(只加字段)。终点是此刻时锁维给的是当前值,空串
+    past = cov.end.kind != "live"
+    d["limits"] = window_mod.span_limits(ev.dims) if past else ""
     # 存档索引按它筛时间段(common/reports._window_summary)
     d["window"] = {"begin_ts": cov.start.at.strftime("%Y-%m-%d %H:%M:%S"),
                    "end_ts": cov.end.at.strftime("%Y-%m-%d %H:%M:%S")}
@@ -312,7 +313,7 @@ def _run_window(runner, args) -> int:
         print(json.dumps(d, ensure_ascii=False, indent=2))
     else:
         out = render_health(ev, sub_results=subs,
-                            no_sub_note="" if cov.end.kind == "live" else window_mod.PAST_SUB_NOTE)
+                            no_sub_note=window_mod.past_sub_note(ev.dims) if past else "")
         print(out.replace("# Health Evidence — ", "# 时段体检 — ", 1), end="")
     # latest=False:大盘默认显示的「最近一次巡检」仍是此刻巡检,时段报告经 run= 直达(见 reports.archive)
     saved = reports.archive("health", d, name="%s.span" % reports.utc_stamp(), instance=conn, latest=False)

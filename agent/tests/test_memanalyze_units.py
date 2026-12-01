@@ -415,6 +415,20 @@ def test_report_prints_the_capability_probe_section():
     assert "resource_track_level" in out            # why L5 is blind
 
 
+def test_blind_and_empty_layers_are_said_once_not_layer_by_layer():
+    """2026-12-01 现场噪音报告 N4:采不到的层在开头说一遍、各层明细里又各说一遍。现在只在开头合并说。"""
+    dims = [model.degraded(model.DIM_SESSION, "无会话内存数据"),
+            model.DimResult(dimension=model.DIM_SQL, available=True, note="近一天没有带内存用量的业务 SQL 记录"),
+            model.DimResult(dimension=model.DIM_INSTANCE, available=True, headers=["k", "v"], rows=[["a", "1"]])]
+    out = report.render_markdown(_evidence(dims=dims))
+    assert out.count("resource_track_level") == 1, "L5 采不到的原因只说一次"
+    assert "## 无法查询的部分" in out and "L3 会话级" in out.split("- 采不到：")[1].split("\n")[0]
+    assert "查到了但没有数据：" not in out or "近一天没有带内存用量的业务 SQL 记录" in out
+    assert out.count("不代表那一层没有问题") == 1
+    assert "## L3 会话" not in out and "## L4 SQL" not in out, "没数据 / 采不到的层不再单独成节"
+    assert "## L1 实例内存" in out, "有数据的层照常展开"
+
+
 def test_report_sorts_findings_worst_first():
     fs = [
         model.Finding("L1", "A", model.Severity.NOTICE, "m", "v", "t", "e"),

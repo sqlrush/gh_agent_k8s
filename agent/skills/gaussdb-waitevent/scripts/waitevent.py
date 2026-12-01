@@ -181,7 +181,11 @@ _NEXT = {
     "DBTIME_IO_HEAVY": "数据 IO 耗时高:看这段时间读得最多、自身耗时最长的 SQL —— `gaussdb-topsql --from '{b}' --to '{e}' --by self`",
     "DBTIME_CPU_HEAVY": "CPU 耗时高:看这段时间 CPU 花在哪些 SQL 上 —— `gaussdb-topsql --from '{b}' --to '{e}' --by self`",
     "DBTIME_NET_HEAVY": "发送耗时高:多是 SQL 返回结果集过大或客户端取数慢 —— `gaussdb-topsql --from '{b}' --to '{e}' --by rows` 看返回行数最多的 SQL",
-    "WAIT_LOCK_HEAVY": "锁等待耗时高:看这段时间谁堵了谁、阻塞链的根是哪个会话 —— `gaussdb-lockwait --from '{b}' --to '{e}'`",
+    # 2026-12-01 v1.5.5:不再指向 gaussdb-lockwait 的时段回看(生产环境禁止查询 ASP 内存视图,时段回看已移除)。
+    # 改指同一时段 Top SQL 的「等待占比」(topsql 的 waits.py)与数据库日志;锁还没解开时此刻模式照常可查
+    "WAIT_LOCK_HEAVY": "锁等待耗时高:过去时段谁堵了谁回看不了(生产环境禁止查询 ASP 内存视图);看这段时间主要在等的 SQL —— "
+                       "`gaussdb-topsql --from '{b}' --to '{e}'`(看「等待占比」高的那几条),再结合同一时段的数据库日志;"
+                       "锁还没解开就直接跑 `gaussdb-lockwait` 看此刻谁挡了谁",
     "WAIT_LWLOCK_HEAVY": "轻量锁耗时高:多是大量会话并发访问同一批数据、或写入量大(WAL 类) —— "
                          "`gaussdb-topsql --from '{b}' --to '{e}'` 看这段时间的热点 SQL;WAL 类等待看 `gaussdb-health` 的 WAL 维度(写入来源)",
 }

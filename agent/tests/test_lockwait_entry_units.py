@@ -150,7 +150,7 @@ def test_all_bystanders_leave_pairs_empty_and_report_says_so():
 
 def test_deadlock_with_no_pairs_does_not_claim_no_waiting():
     """pairs 和 chain 是两条独立查询，中间有时间差：理论上可能查到死锁环、
-    却拿不到对应的持有者/等待者明细。这时不能说"当前无锁等待"——
+    却拿不到对应的持有者/等待者明细。这时不能说"此刻没有锁等待"——
     那与死锁环矛盾，比留空更误导。"""
     edges = [{"sessionid": "1", "block_sessionid": "2"},
              {"sessionid": "2", "block_sessionid": "1"}]

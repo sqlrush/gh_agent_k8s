@@ -1,10 +1,10 @@
 """诊断 skill 脚本层接入「本行知识库参照」——接入不可静默(无库)。
 
-九个接入的脚本:health / sqltune / lockwait,以及走 common/kbsection.py 的 waitevent / vacuum / wdr /
+九个接入的脚本:health / sqltune,以及走 common/kbsection.py 的 lockwait / waitevent / vacuum / wdr /
 memanalyze / proctune / sqlreview。两条断言贯穿:① 知识库不存在时主报告照常;走 common/kbsection.py
 的与 health **整节不出**(2026-12-01 v1.5.5 现场噪音报告 N3:原先留「未接入(原因)」一行,没配知识库的环境
-每份报告都多这节样板;改由登录与部署自检说一次),JSON 照旧 status.attached=false;sqltune / lockwait 还是
-自己直连 section_for,暂时仍写「未接入(原因)」;
+每份报告都多这节样板;改由登录与部署自检说一次),JSON 照旧 status.attached=false;sqltune 还是
+自己直连 section_for,暂时仍写「未接入(原因)」(lockwait 同日改走 kbsection);
 ② 有命中时每条 finding 一段,且小节位置正确(health:两段固定小节之后、维度正文之前;
 sqltune:证据之后、结论性小节之前;其余见各用例)。另钉一条:被 health 当子进程拉起的 waitevent / vacuum
 走 --format json,JSON 里不检索 —— health 自己对汇总后的发现查一次,不能同一份发现查两遍。
@@ -144,23 +144,38 @@ def test_sqltune_report_places_kb_section_before_verified_indexes(monkeypatch, l
     assert "kb_refs" in sqltune._to_jsonable(_tr())
 
 
-def test_sqltune_report_unattached_is_explicit(monkeypatch, load):
+def test_sqltune_report_has_no_kb_section_when_unattached(monkeypatch, load):
+    """2026-12-01 v1.5.5(N3):未接入时整节不出,JSON 里照旧说清没接上。"""
     monkeypatch.setenv("GSDB_KB_DIR", "/nonexistent/kb")
     sqltune = load("gaussdb-sqltune", "sqltune")
     monkeypatch.setattr(sqltune, "evidence_report", lambda ev: "")
     out = sqltune.sqltune_report(_tr())
-    assert "> 知识库未接入(" in out
+    assert "知识库未接入" not in out and "本行知识库参照" not in out
+    _text, d = sqltune.kb_section(_tr())
+    assert d["status"]["attached"] is False and d["status"].get("reason")
 
 
 # ---------------------------------------------------------------- lockwait
 
-def test_lockwait_report_has_kb_section_even_when_empty(monkeypatch, load):
-    """锁等待为空时也要有小节——空白会被读成「这项没查」。"""
+def test_lockwait_report_has_no_kb_section_when_unattached(monkeypatch, load):
+    """2026-12-01 v1.5.5(N3):lockwait 改走 common/kbsection,未接入时整节不出;空结果照样有一句话结论。"""
     monkeypatch.setenv("GSDB_KB_DIR", "/nonexistent/kb")
     lockwait = load("gaussdb-lockwait", "lockwait")
-    rep = lockwait.LockReport(pairs=[], edges=[], deadlocks=[], findings=[])
-    out = lockwait.render_markdown(rep)
-    assert "此刻没有锁等待与阻塞链" in out and "## 本行知识库参照" in out and "> 知识库未接入(" in out
+    for rep in (lockwait.LockReport(pairs=[], edges=[], deadlocks=[], findings=[]),
+                lockwait.LockReport(pairs=[], edges=[(1, 2), (2, 1)], deadlocks=[[1, 2]],
+                                    findings=[_finding()])):
+        out = lockwait.render_markdown(rep)
+        assert "本行知识库参照" not in out and "知识库未接入" not in out
+    assert "此刻没有锁等待与阻塞链" in lockwait.render_markdown(lockwait.LockReport())
+
+
+def test_lockwait_goes_through_kbsection(monkeypatch, load):
+    """与 waitevent / vacuum 同一个入口:lockwait 自己不再直连 section_for。"""
+    lockwait = load("gaussdb-lockwait", "lockwait")
+    seen = []
+    monkeypatch.setattr(lockwait.kbsection, "markdown", lambda fs: seen.append(list(fs)) or "## 本行知识库参照\n桩\n")
+    f = _finding()
+    assert lockwait.kb_section([f]) == "## 本行知识库参照\n桩\n" and seen == [[f]]
 
 
 def test_lockwait_report_renders_hits_before_detail(monkeypatch, load):

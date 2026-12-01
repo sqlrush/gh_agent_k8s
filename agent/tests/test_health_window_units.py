@@ -250,8 +250,11 @@ def test_a_past_window_lists_what_cannot_be_looked_back(rdir, monkeypatch, capsy
     assert W.LOCK_UNAVAILABLE in out, "锁阻塞回看不了(2026-12-01 v1.5.5 移除 ASP 回溯),原因写在维度里"
     assert "## 限制说明" in out and "回看过去时段的锁阻塞" in out, "报告里带 asp_forbidden 的限制说明"
     assert "锁释放后不留痕迹" not in out
+    assert "- 锁与阻塞链(1 项):" + W.LOCK_UNAVAILABLE in out, "锁维在「无法查询的部分」用中文名"
     d = rdir / "health" / "og"
     assert len(list(d.glob("*.span.json"))) == 1
+    span = json.loads(next(d.glob("*.span.json")).read_text(encoding="utf-8"))
+    assert "## 限制说明" in span["limits"] and "回看过去时段的锁阻塞" in span["limits"], "限制说明也进 JSON"
     assert not (d / "latest.json").exists(), "时段报告不顶掉大盘上的此刻巡检"
     idx = json.loads((d / "index.json").read_text(encoding="utf-8"))
     assert idx[-1]["mode"] == "span" and idx[-1]["window"]["end_ts"] == "2026-10-17 11:06:55"
@@ -275,6 +278,8 @@ def test_a_window_ending_now_adds_current_values_marked_as_current(rdir, monkeyp
     assert ran == ["gaussdb-lockwait", "gaussdb-vacuum"] and asked == [["conn", "xact", "repl", "storage"]]
     assert "【当前值，不是时段内的】共 12" in out
     assert "快照 3020" in out and "此刻" in out
+    span = json.loads(next((rdir / "health" / "og").glob("*.span.json")).read_text(encoding="utf-8"))
+    assert span["limits"] == "", "终点是此刻:锁维给当前值,没有回看不了的限制说明"
 
 
 def test_window_mode_refuses_include_and_exclude(rdir, monkeypatch):

@@ -53,6 +53,7 @@ for _anc in _HERE.parents:                      # locate common/
 import common  # noqa: E402
 from common import access  # noqa: E402
 from common import cli  # noqa: E402
+from common import kbsection  # noqa: E402
 from common import limits  # noqa: E402
 from common.finding import Finding, Severity, findings_to_json  # noqa: E402
 from common.grmp.values import as_float, as_int, is_null  # noqa: E402
@@ -299,16 +300,13 @@ def _wait_display(p: dict) -> str:
 
 
 def kb_section(findings) -> str:
-    """「本行知识库参照」:按每条 finding 查本行知识库(脚本层接入,与 health 同款)。
+    """「本行知识库参照」:按每条 finding 查本行知识库,走公共入口 common/kbsection(与 waitevent / vacuum 等同一个)。
 
-    知识库不存在 / 没配 / 连不上,小节只剩「> 知识库未接入(原因)」——报告照常,不许静默省略。
+    2026-12-01 v1.5.5(降噪 N3):原先这里直连 section_for,知识库未接入时也留「> 知识库未接入(原因)」一行;
+    改走 kbsection 后未接入整节不出(返回空串),「未接入」由登录与部署自检说一次。永不抛、不影响主报告。
+    只在 markdown 里查:health 用 --format json 拉本脚本,会对汇总后的发现统一检索。
     """
-    try:
-        from common.kb import query as kbquery
-        from common.kbsection import current_alias
-    except ImportError as exc:                       # 旧安装没有 common/kb
-        return f"## 本行知识库参照\n> 知识库未接入(common/kb 未安装:{exc})\n\n"
-    return kbquery.section_for(list(findings), alias=current_alias())[0]
+    return kbsection.markdown(findings)
 
 
 def _hms(ts: str) -> str:
@@ -352,7 +350,7 @@ def render_markdown(rep: LockReport) -> str:
         if rep.deadlocks:
             # pairs 与 chain 是两条独立查询，中间有时间差：理论上可能查到
             # 死锁环、却拿不到对应的持有者/等待者明细（状态在两次查询之间
-            # 变了）。这时不能说"当前无锁等待"——那与死锁环矛盾。
+            # 变了）。这时不能说"此刻没有锁等待"——那与死锁环矛盾。
             return ("# 锁堵塞分析\n\n检测到死锁环，但未能取得对应的持有者/"
                     "等待者明细（两次查询之间状态发生了变化）。环上的会话："
                     + "；".join(" → ".join(str(s) for s in ring) + " → …回到起点"
@@ -379,7 +377,10 @@ def render_markdown(rep: LockReport) -> str:
             " → ".join(str(s) for s in ring) + " → …回到起点"
             for ring in rep.deadlocks) + "\n")
     # 本行知识库对这些锁发现怎么说——放在明细之前,处置建议(含下面的快速恢复操作)以它为首选依据。
-    out.append(kb_section(rep.findings))
+    # 未接入时 kb_section 是空串(整节不出),不留空行
+    kb = kb_section(rep.findings)
+    if kb:
+        out.append(kb)
 
     body = []
     for p in rep.pairs:

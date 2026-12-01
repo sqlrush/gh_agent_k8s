@@ -218,3 +218,28 @@ def test_an_idle_window_says_why_nothing_was_judged(monkeypatch, capsys):
     monkeypatch.setattr(waitevent.access, "for_conn", lambda *a, **k: _Runner(time_rows=idle))
     waitevent.main(["-c", "x", "--format", "json"])
     assert json.loads(capsys.readouterr().out)["findings"] == []
+
+
+# ---------------------------------------------------------------- 锁等待的下一步(2026-12-01 v1.5.5)
+# 生产环境禁止查询 ASP 内存视图,gaussdb-lockwait 的时段回看已移除:WAIT_LOCK_HEAVY 不再给 lockwait --from/--to。
+
+def _lock_finding():
+    from common.finding import Finding, Severity
+    return Finding("Wait Events", "WAIT_LOCK_HEAVY", Severity.WARN, "锁等待占比", "45%", ">30%", "e")
+
+
+def _win(label):
+    return waitevent.Window(begin=1, end=2, label=label, breakdown=None, events=[])
+
+
+def test_lock_heavy_next_step_does_not_point_at_lockwait_lookback():
+    text = "\n".join(waitevent._next_steps([_lock_finding()], _win("2026-11-30 18:30:05 → 2026-11-30 19:30:07")))
+    assert "lockwait --from" not in text and "lockwait.py --from" not in text
+    assert "回看不了" in text and "ASP" in text
+    assert "`gaussdb-topsql --from '2026-11-30 18:30' --to '2026-11-30 19:30'`" in text and "等待占比" in text
+    assert "数据库日志" in text and "`gaussdb-lockwait` 看此刻" in text
+
+
+def test_lock_heavy_next_step_without_window_drops_the_time_arguments():
+    text = "\n".join(waitevent._next_steps([_lock_finding()], None))
+    assert "{b}" not in text and "--from" not in text and "`gaussdb-topsql`" in text

@@ -57,7 +57,7 @@ metadata:
    python3 {baseDir}/scripts/wdr.py collect -c <conn> --begin <B> --end <E>
    ```
 
-   只读产固定小节证据包 + `## Deterministic Findings`（严重度/Code/指标/值/阈值/证据/sql_id）+ `## Collection Notes`。`--top N` 调列表条数；`--save-html <path>` 留底原生 WDR；`--format json` 取结构化。**不要**为单一维度多跑命令。
+   只读产固定小节证据包 + `## Deterministic Findings`（严重度/Code/指标/值/阈值/证据/sql_id）+ `## Collection Notes`。查不了的维度在「## 无法查询的部分」里同因合并说一次；一维都没取到时证据包只有一句实例级结论，照这句回答，不要逐维复述。`--top N` 调列表条数；`--save-html <path>` 留底原生 WDR；`--format json` 取结构化。**不要**为单一维度多跑命令。
 
 4. **加载方法论。** 阅读 `{baseDir}/references/wdr-methodology.md`，逐维度按检查清单解读，阈值口径查 `wdr-thresholds.md`。
 
@@ -80,7 +80,7 @@ metadata:
    `collect` 在输出最后（标准错误）给出「## 给智能体的下一步（不转述给用户）」区块，
    按本次的确定性发现列出要跑的检查（sql_id、快照号都已填好）。**逐条执行它们**，
    把拿到的结论写进 `interp.json` 的 `rootCause` / `suggestions`，执行计划写进 `plans`。
-   区块里「要请用户做的」几条用你自己的话告诉用户，其余内容不转述。
+   区块里「要请用户做的」几条用你自己的话告诉用户，其余内容不转述；「不发命令，改看本报告与日志的」几条是分析方向，不是要跑的命令。
 
    - **用户要的是执行计划本身，不是取执行计划的命令。** 报告里出现
      `python3 ../gaussdb-explain/scripts/explain.py --sql-id 4198238080` 这样一行，
@@ -193,7 +193,7 @@ metadata:
   除了 WDR 的结论，还要提示：膨胀与回收要用 `gaussdb-vacuum` 单独看、慢 SQL 明细要用
   `gaussdb-slowsql` / `gaussdb-topsql` 看。不提示就等于让用户以为已经查全了。
 - **优先级（P0/P1/P2）与严重度（🟢🟡🟠🔴）分开标**；绝不用 🔴 当 P0 图标。
-- 某维度 `## Collection Notes` 标降级时，如实说明不可用，不臆测其结论；其余维度照常出结论。
+- 某维度标了不可用时，原因看「## 无法查询的部分」（同因已合并），如实说明不可用，不臆测其结论；其余维度照常出结论。
 - 写入来源一节的标题以「快照里没有这段时间的…记录，实时累计（…，不是所选时间段）」开头时，那里的数是**自实例启动或统计重置以来的累计值**，
   不能当成所选时间段的写入量，回答里照这个口径说。
 - 绝不回显密码 / DSN。

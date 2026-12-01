@@ -48,13 +48,29 @@ def _cmds(steps):
 
 # ---------------------------------------------------------------- 窗口要带对
 
-def test_the_wait_skew_command_looks_back_at_this_windows_time():
-    """等待类倾斜追到业务(2026-11-05):原先发 waitevent,它同样只到等待事件,是死胡同;改为回看同一时段谁持锁。
-    **命令必须带本次窗口的时间**:不带窗口的检查跑出来是「现在」,而报告分析的是另一段时间(第一版的实打实的 bug)。"""
-    steps = F.plan([_f("WDR_WAIT_CLASS_SKEW")], _W)
-    assert not any("waitevent" in c for c in _cmds(steps))
-    cmd = next(c for c in _cmds(steps) if "lockwait" in c)
-    assert "--from '2026-10-17 10:46'" in cmd and "--to '" in cmd
+def test_wait_skew_no_longer_sends_a_lock_lookback():
+    """等待类倾斜追到业务(2026-11-05):原先发 waitevent,它同样只到等待事件,是死胡同;后来改为回看同一时段谁持锁。
+    2026-12-01 v1.5.5:lockwait 的时段回看读 ASP 内存视图,生产禁查,不再取数 —— 这条命令发出去只拿回一句限制说明,
+    不再发(等待类与「时间花在等待上」两条都是)。元凶在本报告 Top SQL 里按等待类找。"""
+    for code in ("WDR_WAIT_CLASS_SKEW", "WDR_DBTIME_WAIT_HEAVY"):
+        cmds = _cmds(F.plan([_f(code)], _W))
+        assert not any("waitevent" in c for c in cmds)
+        assert not any("lockwait" in c for c in cmds), code
+
+
+def test_wait_findings_say_where_to_look_instead_inside_the_block():
+    """不发命令也要有下文:锁类回看不了的原因、改看本报告 Top SQL 里 CPU 近零而耗时高的语句、当时谁持锁看数据库日志。
+    放在「给智能体的下一步」区块里,口吻是说明,不是「给你执行」。"""
+    findings = [_f("WDR_WAIT_CLASS_SKEW"), _f("WDR_DBTIME_WAIT_HEAVY"), _f("WDR_WAIT_CLASS_SKEW")]
+    look = F.look_instead_notes(findings)
+    assert len(look) == 2, "同一发现码只说一次"
+    for text in look:
+        assert "回看不了" in text and "ASP" in text and "CPU 近零而耗时高" in text and "数据库日志" in text
+    out = F.render_plan(F.plan(findings, _W), 10.0, look=look)
+    assert out.startswith(F.BLOCK_TITLE + "\n")
+    assert out.index("不发命令，改看本报告与日志的：") < out.index("CPU 近零而耗时高")
+    assert "给你执行" not in out and "lockwait.py --from" not in out
+    assert F.render_plan([], 10.0, look=look).startswith(F.BLOCK_TITLE), "只有改看别处的说明时也要成块"
 
 
 def test_a_window_without_times_drops_the_command_instead_of_guessing():
@@ -162,10 +178,22 @@ def test_a_future_timestamp_is_clamped_to_zero():
 
 # ---------------------------------------------------------------- 交给模型的文本
 
-def test_the_text_tells_the_model_not_to_paste_the_commands():
+def test_the_text_is_a_block_for_the_agent_not_for_the_user():
+    """2026-12-01 v1.5.5(噪音报告 N7):原来是一句「下一步（给你执行，不要把命令贴给用户）」混在输出里;
+    统一成「## 给智能体的下一步（不转述给用户）」区块,标题在第一行,提示词按这个标题引用。"""
     out = F.render_plan(F.plan([_f("WDR_TOPSQL_CPU_HEAVY", "s1")], _W), 10.0)
-    assert "不要把命令贴给用户" in out
-    assert "interp.json" in out
+    assert out.splitlines()[0] == "## 给智能体的下一步（不转述给用户）" == F.BLOCK_TITLE
+    assert "interp.json" in out and "explain.py --sql-id s1" in out
+    assert "给你执行" not in out and "不要把命令贴给用户" not in out
+
+
+def test_every_non_empty_block_carries_the_title():
+    """只有撤掉检查的说明、或只有要请用户做的事时,也要在同一个标题下 —— 不能又变回散落的一句话。"""
+    stale_only = F.render_plan([], 3 * 3600)
+    manual_only = F.render_plan([], 10.0, manual=F.manual_notes([_f("WDR_DEADLOCK")]))
+    for out in (stale_only, manual_only):
+        assert out.startswith(F.BLOCK_TITLE + "\n")
+    assert "用你自己的话告诉用户" in manual_only and "请把这段话转给用户" not in manual_only
 
 
 def test_a_stale_window_explains_why_fewer_checks_were_sent():

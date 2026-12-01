@@ -80,6 +80,9 @@ def _cmd_collect(args) -> int:
             print(render_evidence_json(ev))
         else:
             print(render_evidence(ev), end="")
+        # 2026-12-01 v1.5.5(N7):后面几行都走 stderr,「给智能体的下一步」区块要在输出最后。stdout 接到管道时
+        # 有缓冲、stderr 没有 —— 不先冲掉,合并输出里那个区块会跑到证据包前面去。
+        sys.stdout.flush()
         # 存档在输出之后:大盘读 latest.json 与上一份做窗口对比;失败只 warn
         saved = reports.archive("wdr", _archive_payload(ev, args.save_html), instance=ev.conn)
         # 链接直接筛在**本次分析的窗口**上:用户说「生成这段时间的报告」时,
@@ -152,12 +155,13 @@ def default_native_path(instance: str, now: Optional[str] = None) -> str:
 
 
 def _announce_followup(ev) -> None:
-    """在**标准错误**给出下一步要执行的检查。
+    """在**标准错误**给出「## 给智能体的下一步（不转述给用户）」区块,放在整个输出的最后(2026-12-01 v1.5.5 N7)。
 
     为什么走标准错误、而不是写进报告:见 `followup.py` 的模块说明。一句话是 ——
     报告是给用户看的最终输出,把 `python3 …/explain.py --sql-id 123` 写进去,
     用户拿到的是一行命令而不是执行计划,而模型渲染完报告就收工了,那条命令也不会被执行。
     这里在 collect 阶段就交代清楚,模型还没写 interp.json,正好拿去跑、把结论写进来。
+    `--format json` 时 stdout 是 render 要读回的证据包,区块也不能进 stdout。
     """
     stale = followup.staleness_s(getattr(ev.window, "end_ts", ""))
     fresh = stale is not None and stale <= followup.STALE_AFTER_S
@@ -167,7 +171,8 @@ def _announce_followup(ev) -> None:
                           top_sql_rows=getattr(top, "rows", []) if top else [],
                           fresh=fresh)
     text = followup.render_plan(steps, stale,
-                                manual=followup.manual_notes(ev.findings))
+                                manual=followup.manual_notes(ev.findings),
+                                look=followup.look_instead_notes(ev.findings))
     if text:
         print(text, end="", file=sys.stderr)
 

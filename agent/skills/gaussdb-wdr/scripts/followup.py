@@ -57,18 +57,11 @@ _PLAN: Dict[str, Tuple[str, List[str], bool]] = {
         ["python3 ../gaussdb-lockwait/scripts/lockwait.py"],
         True),
     # 等待类倾斜是实例级指标,要追到业务(2026-11-05:站在应用 / 运维 DBA 角度)。原先发 waitevent,
-    # 它同样只到等待事件、给不出 SQL 与会话,是死胡同:元凶请求在本报告的 Top SQL 里按等待类找,
-    # 锁类再回看同一时段谁持锁(lockwait 的时段回看读活跃会话采样,对历史窗口有效)。
-    "WDR_WAIT_CLASS_SKEW": (
-        "等待集中在某一类，这是实例级指标：先在本报告 Top SQL 里按等待类找元凶请求（IO → 物理读冠军；"
-        "LOCK → CPU 近零而耗时高的被阻塞语句），锁类再回看这段时间谁持锁",
-        ["python3 ../gaussdb-lockwait/scripts/lockwait.py --from '{begin_ts}' --to '{end_ts}'"],
-        False),
-    "WDR_DBTIME_WAIT_HEAVY": (
-        "时间主要花在等待上，不是 CPU 不够：先在本报告 Top SQL 里找 CPU 近零而耗时高的语句（它们在等），"
-        "锁类再回看这段时间谁挡着它们",
-        ["python3 ../gaussdb-lockwait/scripts/lockwait.py --from '{begin_ts}' --to '{end_ts}'"],
-        False),
+    # 它同样只到等待事件、给不出 SQL 与会话,是死胡同:元凶请求在本报告的 Top SQL 里按等待类找。
+    # 2026-12-01 v1.5.5:原来锁类还发 `lockwait.py --from/--to` 回看这段时间谁持锁 —— 那条读的是 ASP 内存视图
+    # (dbe_perf.local_active_session),生产禁查,v1.5.5 起 lockwait 的时段回看不再取数、只回「回看不了」。
+    # 发出去只会多跑一次拿回一句限制说明,所以这两条(WDR_WAIT_CLASS_SKEW / WDR_DBTIME_WAIT_HEAVY)不再有命令;
+    # 改看哪里写在 _LOOK_INSTEAD,同样进「给智能体的下一步」区块。
     # **死锁不发 lockwait 当"看死锁对"的手段。** lockwait 是在 Python 里对
     # pg_thread_wait_status 的边做环检测 —— 它只能抓**正在发生**的环,而 og5 的
     # deadlock_timeout 是 1 秒,内核 1 秒内就杀掉牺牲者解开环。等命令跑起来环早没了。
@@ -84,6 +77,18 @@ _PLAN: Dict[str, Tuple[str, List[str], bool]] = {
         "临时文件溢出，要定位落盘的语句：先改 SQL（加过滤、分页、用索引免大排序），确有必要时只对这条 SQL 的会话级调大 work_mem",
         ["python3 ../gaussdb-sqltune/scripts/sqltune.py {sql_id}"],
         False),
+}
+
+# 发现码 → 不发命令、改看哪里(2026-12-01 v1.5.5)。锁类「这段时间谁持锁」回看不了(生产禁查 ASP 内存视图),
+# 元凶在本报告的 Top SQL 里找,当时谁持锁要靠数据库日志。不发命令也要说出来 —— 不说,区块里这两条发现就没了下文。
+_LOOK_INSTEAD: Dict[str, str] = {
+    "WDR_WAIT_CLASS_SKEW": (
+        "等待集中在某一类，这是实例级指标；锁类这段时间谁持锁回看不了（生产环境禁查 ASP 内存视图）。"
+        "改看本报告 Top SQL：IO 类看物理读冠军，LOCK 类看 CPU 近零而耗时高的语句（它们在等）；"
+        "当时谁持锁，结合数据库日志与应用日志"),
+    "WDR_DBTIME_WAIT_HEAVY": (
+        "时间主要花在等待上，不是 CPU 不够；锁类回看不了（生产环境禁查 ASP 内存视图）。"
+        "改看本报告 Top SQL 里 CPU 近零而耗时高的语句（它们在等）；当时谁挡着它们，结合数据库日志"),
 }
 
 # WDR 根本不覆盖的两件事，**每次都要查**：不查就等于让用户以为已经查全了。
@@ -185,15 +190,24 @@ def plan(findings, window, top_sql_headers=(), top_sql_rows=(),
 
 
 # 给模型的交代。不是给用户的 —— 它走标准错误，而用户看到的是 render 的 stdout。
-_HEAD = ("下一步（给你执行，不要把命令贴给用户）：逐条跑完，把结论并进 interp.json 的"
-         "根因与建议；跑不动的在报告里说明原因。命令沿用本次登录的连接，api 模式记得带 --session。")
+# 2026-12-01 v1.5.5(噪音报告 N7):原来是一句「下一步（给你执行，不要把命令贴给用户）：…」混在输出里,
+# 人直接看很怪。统一成一个有标题的区块,放在输出最后(wdr.py 先冲掉 stdout 再打它);标题全技能同一个写法,
+# 提示词按标题引用(wdr SKILL.md 第 6.5 步)。
+BLOCK_TITLE = "## 给智能体的下一步（不转述给用户）"
+_HEAD = ("逐条跑完，把结论并进 interp.json 的根因与建议；跑不动的在报告里说明原因。"
+         "命令沿用本次登录的连接，api 模式记得带 --session。")
 
 _STALE_NOTE = ("窗口结束已过 %d 分钟，只反映「此刻」的检查（阻塞链、膨胀、正在执行的 SQL）"
-               "已不再对应这个窗口，本次不发 —— 在报告里说明这几项要现场复测才看得到，"
-               "**不要**拿现在的现场去解释当时的窗口。")
+               "已不再对应这个窗口，本次不发；报告里说明这几项要现场复测才看得到，"
+               "不拿现在的现场去解释当时的窗口。")
 
 _UNKNOWN_NOTE = ("算不出窗口距今多久（快照时间取不到），只反映「此刻」的检查本次不发 ——"
                  "宁可少一条，也不要拿可能无关的现场去解释这个窗口。")
+
+# 本工具做不到、要请用户在库外做的事(_MANUAL)单列一小节:整个区块不转述,唯独这几条要用你自己的话告诉用户
+_MANUAL_HEAD = "要请用户做的（这几条用你自己的话告诉用户）："
+# 不发命令、改看本报告别处的(_LOOK_INSTEAD)
+_LOOK_HEAD = "不发命令，改看本报告与日志的："
 
 
 # 本工具做不到、但要**明确告诉用户去哪看**的事。按发现码挂。
@@ -202,7 +216,7 @@ _MANUAL = {
     "WDR_DEADLOCK": (
         "死锁的完整明细（环上几个会话、各自持有/等待什么锁、完整语句、谁被选为牺牲者）"
         "只在**数据库日志**里。本工具读不到日志文件（需 initial account 权限）——"
-        "请把这段话转给用户：到 `$PGDATA/pg_log/` 下找本窗口时间段的日志，"
+        "告诉用户：到 `$PGDATA/pg_log/` 下找本窗口时间段的日志，"
         "`grep -A 12 'deadlock detected'`，紧随其后的 DETAIL 段就是完整的环，**把结果贴回对话里**。"
         "贴过来之后交给 `python3 ../gaussdb-lockwait/scripts/lockwait.py --deadlock-log -`"
         "（日志段从标准输入给，不连库），它会逐个解析出环、各自的语句与牺牲者，按模式归类并给出改法。"
@@ -210,33 +224,56 @@ _MANUAL = {
 }
 
 
-def manual_notes(findings) -> List[str]:
-    """本次发现里,有哪些事要让用户自己去库外看。去重,保持发现的顺序。"""
+def _notes_for(findings, table: Dict[str, str]) -> List[str]:
+    """按发现码从 table 里取说明。去重,保持发现的顺序。"""
     out, seen = [], set()
     for f in findings or []:
         code = getattr(f, "code", "")
-        if code in _MANUAL and code not in seen:
+        if code in table and code not in seen:
             seen.add(code)
-            out.append(_MANUAL[code])
+            out.append(table[code])
     return out
 
 
-def render_plan(steps: List[Step], stale_s: Optional[float],
-                manual: Optional[List[str]] = None) -> str:
-    """给标准错误的文本。没有任何要执行的就返回空串（不打空段落）。"""
-    note = ""
+def manual_notes(findings) -> List[str]:
+    """本次发现里,有哪些事要让用户自己去库外看。"""
+    return _notes_for(findings, _MANUAL)
+
+
+def look_instead_notes(findings) -> List[str]:
+    """本次发现里,哪些不发命令、改看本报告别处(2026-12-01 v1.5.5:锁类时段回看随 ASP 移除)。"""
+    return _notes_for(findings, _LOOK_INSTEAD)
+
+
+def _stale_note(stale_s: Optional[float]) -> str:
     if stale_s is None:
-        note = _UNKNOWN_NOTE
-    elif stale_s > STALE_AFTER_S:
-        note = _STALE_NOTE % int(stale_s // 60)
-    extra = ""
-    for m in manual or []:
-        extra += "  · " + m + "\n"
-    if not steps:
-        return (note + "\n" if note else "") + extra
-    out = _HEAD + "\n"
-    for i, s in enumerate(steps, 1):
-        out += "  %d) %s\n     %s\n" % (i, s.why, s.cmd)
+        return _UNKNOWN_NOTE
+    return _STALE_NOTE % int(stale_s // 60) if stale_s > STALE_AFTER_S else ""
+
+
+def render_plan(steps: List[Step], stale_s: Optional[float],
+                manual: Optional[List[str]] = None, look: Optional[List[str]] = None) -> str:
+    """给标准错误的文本:「## 给智能体的下一步（不转述给用户）」区块(2026-12-01 v1.5.5 N7)。
+
+    没有任何要说的(无检查、无撤掉检查的说明、无改看别处的、无要请用户做的)就返回空串(不打空区块)。
+    区块里依次是:要执行的检查(带说明与命令)→ 撤掉了哪些检查及原因 → 不发命令、改看本报告别处的
+    (look_instead_notes)→ 要请用户做的(manual_notes)。
+    """
+    note = _stale_note(stale_s)
+    manual, look = list(manual or []), list(look or [])
+    if not (steps or note or manual or look):
+        return ""
+    lines = [BLOCK_TITLE, ""]
+    if steps:
+        lines.append(_HEAD)
+        for i, s in enumerate(steps, 1):
+            lines += ["%d) %s" % (i, s.why), "   %s" % s.cmd]
     if note:
-        out += "  注：" + note + "\n"
-    return out + extra
+        lines.append("注：" + note)
+    if look:
+        lines.append(_LOOK_HEAD)
+        lines += ["- " + m for m in look]
+    if manual:
+        lines.append(_MANUAL_HEAD)
+        lines += ["- " + m for m in manual]
+    return "\n".join(lines) + "\n"

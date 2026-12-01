@@ -50,7 +50,8 @@ def test_slow_sql_dimension_skips_system_sql_and_says_so():
     r = Runner({"health.slow_sql": lambda p: rows[: p["limit"]]})
     d = collectors.collect_slowsql(r, thresholds.default_thresholds(), 5)
     assert [row[0] for row in d.rows] == ["1"]
-    assert d.headline.startswith("Top1 avg 3000ms") and "已排除 1 条非业务 SQL(9,合计 30.0 秒)" in d.headline
+    assert d.headline.startswith("Top1 avg 3000ms") and "另有 1 条系统 SQL 未列入(合计 30 秒)" in d.headline
+    assert "(9," not in d.headline, "2026-12-01 v1.5.5 N5:sql_id 清单只进 JSON"
     assert r.calls[0][1]["limit"] == 5 + collectors.syssql.SCREEN_MARGIN
 
 
@@ -73,3 +74,13 @@ def test_window_top_sql_headline_carries_what_topsql_excluded(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(payload), ""))
     d = window.topsql_dim(_cov(), 10, "topsql.py", 30)
     assert d.headline.endswith("；已排除 1 条非业务 SQL(9,合计 3.0 秒)")
+
+
+def test_window_top_sql_prefers_the_short_footer_when_topsql_gives_one(monkeypatch):
+    """2026-12-01 v1.5.5 N5:新版 topsql 的 system_sql 带 footer(不列 sql_id),优先用它;旧存档没有才退回 brief。"""
+    payload = {"rows": [{"sql_id": "1", "calls": 1, "total_sec": 2.0, "avg_ms": 2.0, "query": "UPDATE fl.a"}],
+               "system_sql": {"excluded": ["9"], "brief": "已排除 1 条非业务 SQL(9,合计 3.0 秒)",
+                              "footer": "另有 1 条系统 SQL 未列入(合计 3 秒)"}}
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(payload), ""))
+    d = window.topsql_dim(_cov(), 10, "topsql.py", 30)
+    assert d.headline.endswith("；另有 1 条系统 SQL 未列入(合计 3 秒)") and "(9," not in d.headline

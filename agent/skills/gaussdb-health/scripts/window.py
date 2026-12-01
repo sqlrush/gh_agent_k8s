@@ -336,7 +336,9 @@ def topsql_dim(cov: timewin.Coverage, top: int, script_path, timeout: int,
                        "新" if r.get("is_new") else "", str(r.get("query") or "")[:80]])
     d.headline = ("按耗时排的前 %d 条。要看全文、执行计划或调优，直接说「看 sql_id … 的执行计划」"
                   % len(d.rows)) if d.rows else "窗口内没有语句产生新的耗时"
-    brief = str((data.get("system_sql") or {}).get("brief") or "")     # topsql 已排除内核系统 SQL
+    # topsql 已排除内核系统 SQL;2026-12-01 v1.5.5 N5 起用末尾那一行(footer,不列 sql_id),旧存档没有就退回 brief
+    sysq = data.get("system_sql") or {}
+    brief = str(sysq.get("footer") or sysq.get("brief") or "")
     if brief:
         d.headline += "；" + brief
     return d

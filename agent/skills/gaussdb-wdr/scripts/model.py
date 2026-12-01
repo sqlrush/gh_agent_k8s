@@ -43,6 +43,11 @@ class DimResult:
     headers: list = field(default_factory=list)
     rows: list = field(default_factory=list)
     findings: list = field(default_factory=list)
+    # 2026-12-01 v1.5.5(噪音报告 N5 / N8),两个都是只增的字段(空时不进 JSON,老证据包照样读得回来):
+    #   footer —— 表格**之后**那一行说明(如「另有 N 条系统 SQL 未列入(合计 X 秒)」)。原来塞在 headline 里,排在榜首。
+    #   notes  —— 只给机器读的明细(排除的 sql_id 清单、补取次数、入榜门槛截掉几条…),文字输出里不出现。
+    footer: str = ""
+    notes: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         d = {"dimension": self.dimension, "available": self.available,
@@ -55,6 +60,10 @@ class DimResult:
             d["rows"] = self.rows
         if self.findings:
             d["findings"] = [f.to_dict() for f in self.findings]
+        if self.footer:
+            d["footer"] = self.footer
+        if self.notes:
+            d["notes"] = dict(self.notes)
         return d
 
     @staticmethod
@@ -63,7 +72,8 @@ class DimResult:
             dimension=d.get("dimension", ""), available=d.get("available", True),
             note=d.get("note", ""), headline=d.get("headline", ""),
             headers=d.get("headers", []) or [], rows=d.get("rows", []) or [],
-            findings=[_finding_from_dict(f) for f in d.get("findings", []) or []])
+            findings=[_finding_from_dict(f) for f in d.get("findings", []) or []],
+            footer=d.get("footer", "") or "", notes=dict(d.get("notes", {}) or {}))
 
 
 @dataclass
@@ -170,7 +180,18 @@ class Evidence:
                 "sql_plans": self.sql_plans,
                 "findings": [f.to_dict() for f in self.findings],
                 "overall": int(self.overall),
-                "native": self.native.to_dict()}
+                "native": self.native.to_dict(),
+                "unavailable": self.unavailable_dict()}
+
+    def unavailable_dict(self) -> dict:
+        """查不了的部分与原因(2026-12-01 v1.5.5,只增的字段;读回时由 dims / native 重算,from_dict 不读它)。
+        文字输出里同因合并成一句(wdr_degrade.unavailable_md),这里是那份明细。形状与健康检查的 unavailable 一致。"""
+        import wdr_degrade
+        parts = wdr_degrade.unavailable_parts(self.dims, self.native)
+        items = [{"part": p, "kind": "native_report" if p == wdr_degrade.NATIVE_PART else "dimension", "reason": r}
+                 for p, r in parts]
+        return {"count": len(items), "total": len(self.dims) + 1,
+                "nothing_collected": wdr_degrade.nothing_collected(self.dims), "items": items}
 
     @staticmethod
     def from_dict(d: dict) -> "Evidence":

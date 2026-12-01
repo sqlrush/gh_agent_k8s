@@ -27,6 +27,12 @@ pg_stat_activity 里),所以「按应用名认内核线程」在排行里用不�
     补不到时:看得到的部分**有系统对象、没有业务对象** → 按非业务排除(现场要求宁可不列);一个表都看不到 → 保留,
     并在说明里写明有几条是这样处理的。
   - WITH 子句的名字不是表;`extract(epoch from now())` 里的 now 是函数不是表。两者都不算用户对象。
+
+2026-12-01 v1.5.5(噪音报告 N5):排除说明从榜首挪到榜单末尾,压成一行「另有 N 条系统 SQL 未列入(合计 X 秒)」
+(Screening.footer);sql_id 清单只进 JSON(as_dict 的 excluded)。补取全文时不再往标准错误打进度提示,
+补取次数进 JSON(as_dict 的 lookups)。
+2026-12-01 v1.5.5(N6):榜单条目能不能直接取执行计划(plan_hint)—— 归一化文本(带占位符)走 SQL 调优,
+非查询语句(COPY / INSERT …)不取计划。慢 SQL、Top SQL 两张榜共用,放在这里。
 """
 from __future__ import annotations
 
@@ -34,11 +40,11 @@ import json
 import os
 import pathlib
 import re
-import sys
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 from common import sqlrefs, sysdict, sysobjects
+from common.grmp import statement as _stmt
 
 SYSTEM, USER, UNSURE = "system", "user", "unsure"
 # 非业务 SQL 的类别(报告按类说排除了几条)
@@ -102,19 +108,18 @@ _NOT_KERNEL_FUNCTIONS = frozenset({"pg_sleep", "pg_sleep_for", "pg_sleep_until"}
 # 采样宽度(delta.SAMPLE_WIDTH)一样,是中间件上已经在用的量。
 SCREEN_MARGIN = 500
 # 补取全文的上限:每条一次中间件往返。理由同上 —— 截断的系统 SQL 可能有上百条排在业务 SQL 前面。
-# 判过的进缓存(VerdictCache),所以只有第一次跑会补这么多次;补得多时会在 stderr 说一声,不让人以为卡住了。
+# 判过的进缓存(VerdictCache),所以只有第一次跑会补这么多次。
+# 2026-12-01 v1.5.5(N5):原先补到第 10 次时往 stderr 打一句「第一次会慢一些」—— 那句经常排在榜单前面
+# (stdout 有缓冲、stderr 没有),现场当噪音报。删掉,补了几次记进 Screening.lookups(JSON 里有)。
 MAX_LOOKUPS = 200
 # 脚本没带 user_name 时按 sql_id 补查执行账号的上限:只为排在前面的行查(榜单本身就这么长),不为 WDR 的 200 行宽榜逐条查
 MAX_ACCOUNT_LOOKUPS = 40
-_LOOKUP_NOTICE_AT = 10
 # 判定缓存:sql_id → system / user(只存靠全文判出来的)。sql_id 是归一化语句的哈希,同一个 id 就是同一条
 # 语句,判一次就够 —— 不然每次跑都要按 sql_id 一条条补全文。放在状态目录(容器里是持久卷 /nas/me/gdaa)。
 CACHE_NAME = "syssql-verdicts.json"
 CACHE_MAX = 5000
 # 补取全文用的白名单脚本,按顺序试。前者是统计视图(多数情况都在),后者是 SQL 历史(实例重启后统计清零时还有)
 FULL_TEXT_SCRIPTS = ("sqlfetch.from_statement", "sqlfetch.from_history")
-# 说明里列出的 sql_id 个数
-_NOTE_IDS = 5
 
 _COMMENT_RE = re.compile(r"/\*.*?\*/|--[^\n]*", re.S)
 _LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
@@ -280,25 +285,28 @@ class Screening:
     unresolved: int = 0          # 正文截断、全文补取不到、一个表都看不到 → 按业务 SQL 保留的条数
     kinds: Dict[str, int] = field(default_factory=dict)   # 排除的按类计数
     guessed: int = 0             # 正文截断、全文补取不到、看得到的只有系统对象 → 按非业务排除的条数
+    lookups: int = 0             # 按 sql_id 补取全文的次数(2026-12-01 v1.5.5:原先在 stderr 打进度,改为进 JSON)
 
-    def _kinds(self) -> str:
-        return "、".join("%s %d 条" % (k, self.kinds[k]) for k in KINDS if self.kinds.get(k))
+    def footer(self) -> str:
+        """榜单**末尾**的一行(2026-12-01 v1.5.5 N5)。什么都没排除、也没有判不了的 → 空串(不加噪音)。
 
-    def note(self) -> str:
-        """给报告用的一句话。什么都没排除、也没有判不了的 → 空串(不加噪音)。只说条数与类别,不列正文。"""
+        原先那句「榜上只列业务 SQL:已排除 N 条非业务 SQL(按类计数),合计耗时…,sql_id 一长串」放在榜首,
+        现场噪音报告 N5 点名。现在只说条数与合计秒数;sql_id 清单、按类计数、按非业务猜的条数只进 JSON(as_dict)。
+        判不了、按业务保留在榜上的那几条影响榜单本身的准确度,仍在同一行里带一句。
+        """
         parts = []
         if self.excluded_ids:
-            ids = "、".join(self.excluded_ids[:_NOTE_IDS]) + ("等" if len(self.excluded_ids) > _NOTE_IDS else "")
-            cost = ",合计耗时 %.1f 秒" % self.excluded_seconds if self.excluded_seconds > 0 else ""
-            kinds = "(%s)" % self._kinds() if self._kinds() else ""
-            parts.append("榜上只列业务 SQL:已排除 %d 条非业务 SQL%s%s,sql_id %s"
-                         % (len(self.excluded_ids), kinds, cost, ids))
-        if self.guessed:
-            parts.append("其中 %d 条正文被截断、补取全文没成功,看得到的部分只有系统对象,按非业务排除" % self.guessed)
+            cost = "(合计 %s 秒)" % _seconds(self.excluded_seconds) if self.excluded_seconds > 0 else ""
+            parts.append("另有 %d 条系统 SQL 未列入%s" % (len(self.excluded_ids), cost))
         if self.unresolved:
-            parts.append("另有 %d 条正文被截断、补取全文没成功,看不到访问的对象,按业务 SQL 保留在榜上"
-                         % self.unresolved)
-        return ";".join(parts) + ("。" if parts else "")
+            parts.append("%d 条正文被截断、看不到访问的对象,按业务 SQL 留在榜上" % self.unresolved)
+        return ";".join(parts)
+
+    def note(self) -> str:
+        """给报告用的一句话 = footer 加句号。只说条数与合计秒数,不列正文、不列 sql_id。
+        2026-12-01 v1.5.5 起与 footer 同口径(原先带类别与 sql_id 清单,见 footer 的说明)。"""
+        text = self.footer()
+        return text + "。" if text else ""
 
     def all_excluded(self) -> bool:
         """取回来的全是系统 SQL:榜为空不是因为没有慢 SQL / 没开统计,要这样说。"""
@@ -325,10 +333,16 @@ class Screening:
         return ";".join(parts)
 
     def as_dict(self) -> dict:
-        """存档用(大盘与健康检查读)。"""
+        """存档用(大盘与健康检查读)。字段只增不减:2026-12-01 v1.5.5 加 footer(榜单末尾那一行)与 lookups(补取次数)。"""
         return {"excluded": list(self.excluded_ids), "excluded_seconds": round(self.excluded_seconds, 3),
                 "unresolved": self.unresolved, "guessed": self.guessed, "kinds": dict(self.kinds),
-                "note": self.note(), "brief": self.brief()}
+                "note": self.note(), "brief": self.brief(), "footer": self.footer(), "lookups": self.lookups}
+
+
+def _seconds(value: float) -> str:
+    """合计秒数的写法:10 秒以上四舍五入取整(「合计 309 秒」),以下留一位小数(「合计 2.5 秒」)。
+    不用 %.0f:它是银行家舍入,52.5 会写成 52、11.5 却写成 12,读的人会以为算错了。"""
+    return "%d" % int(value + 0.5) if value >= 10 else "%.1f" % value
 
 
 def platform_accounts() -> frozenset:
@@ -374,10 +388,7 @@ def screen(rows: Iterable, *, sql_id: Callable, text: Callable, want: Optional[i
             if cached:
                 verdict, kind = (cached, kind or KIND_KERNEL) if cached == SYSTEM else (cached, "")
         if verdict == UNSURE and full_text is not None and lookups < max_lookups:
-            lookups += 1
-            if lookups == _LOOKUP_NOTICE_AT:
-                print("按 sql_id 补取全文、判断是不是内核系统 SQL(第一次会慢一些,判过的会记住)…",
-                      file=sys.stderr)
+            lookups += 1                        # 2026-12-01 v1.5.5:不再往 stderr 打进度,次数进 Screening.lookups
             whole = full_text(sid)
             if whole:
                 verdict, kind = judge(whole, not looks_cut(whole))
@@ -397,8 +408,8 @@ def screen(rows: Iterable, *, sql_id: Callable, text: Callable, want: Optional[i
         kept.append(row)
     if cache is not None:
         cache.save()
-    return Screening(kept=kept, excluded=excluded, excluded_ids=ids,
-                     excluded_seconds=cost, unresolved=unresolved, kinds=kinds, guessed=guessed)
+    return Screening(kept=kept, excluded=excluded, excluded_ids=ids, excluded_seconds=cost,
+                     unresolved=unresolved, kinds=kinds, guessed=guessed, lookups=lookups)
 
 
 def keep_all(rows: Sequence) -> Screening:
@@ -455,8 +466,6 @@ class _FullText:
 def full_text_lookup(runner) -> _FullText:
     return _FullText(runner)
 
-    return get
-
 
 class VerdictCache:
     """sql_id → system / user 的判定缓存,存在状态目录的一个 JSON 文件里。
@@ -504,3 +513,44 @@ def verdict_cache() -> VerdictCache:
     """状态目录(GSDB_HOME)下的判定缓存。没设 GSDB_HOME 且默认目录不可写时退化为进程内缓存。"""
     from common import config
     return VerdictCache(config.state_dir() / CACHE_NAME)
+
+
+# ---- 榜单条目能不能直接取执行计划(2026-12-01 v1.5.5 噪音报告 N6)------------------------------------------
+# 现场从慢 SQL 榜点进去取计划,最常见的失败是:榜上(dbe_perf.statement)的正文是归一化文本,带 ? / $1 占位符,
+# explain --sql-id 拿到的也是它,EXPLAIN 直接语法错;COPY / INSERT 这类非查询语句进了榜,explain 按设计拒绝。
+# 在榜单上先标出来,用户从榜单点进去就不会撞错。慢 SQL、Top SQL 两张榜共用。
+PLAN_HINT_SQLTUNE = "sqltune"        # 归一化文本:取计划与调优走 gaussdb-sqltune --sql-id(它按列类型合成占位符值)
+PLAN_HINT_NOT_QUERY = "not_query"    # 非查询语句:explain 只受理只读查询,不取计划
+PLAN_HINT_TEXT = {PLAN_HINT_SQLTUNE: "取计划请走 SQL 调优", PLAN_HINT_NOT_QUERY: "非查询语句,不取计划"}
+
+# 占位符:与 skills/*/scripts/sqlfetch.py 的 count_placeholders 同一个正则(?、$n、:name;`::type` 不算)。
+# sqlfetch 是各技能各带一份的同名模块,common 里引不到,所以照抄正则;单测核对两边判得一样。
+_PLACEHOLDER_RE = re.compile(r"\?|\$\d+|(?:^|[^:])(:[a-zA-Z_]\w*)")
+
+
+def has_placeholders(sql_text: str) -> bool:
+    """正文是不是归一化文本(带占位符)。先去掉注释与字符串常量 —— `'a?b'`、`-- 要不要?` 里的问号不算。"""
+    text = _scrub(sql_text)
+    return any(m.group(1) or m.group(0).startswith(("?", "$")) for m in _PLACEHOLDER_RE.finditer(text))
+
+
+def plan_hint(sql_text: str) -> str:
+    """榜单上这一条取计划该怎么走:PLAN_HINT_NOT_QUERY / PLAN_HINT_SQLTUNE / 空串(直接 explain 就行)。
+
+    非查询的判断复用 explain 的形态白名单(common/grmp/statement 的 READ_ONLY_STARTERS 与 is_dml):
+    首关键字不是只读起始词(COPY / INSERT / UPDATE / DELETE / MERGE / CALL / DO …),或 WITH 里藏着写操作。
+    认不出首关键字(正文空、以括号开头、开头的注释被截断)时不标 —— 宁可不标,也不把查询标成「非查询」。
+    """
+    body = str(sql_text or "").strip()
+    keyword = _stmt.leading_keyword(body) if body else ""
+    if not keyword:
+        return ""
+    if keyword not in _stmt.READ_ONLY_STARTERS or _stmt.is_dml(body):
+        return PLAN_HINT_NOT_QUERY
+    return PLAN_HINT_SQLTUNE if has_placeholders(body) else ""
+
+
+def plan_hint_fields(sql_text: str) -> dict:
+    """JSON 里每行追加的两个字段(只增不减):plan_hint(机器读的代码)与 plan_hint_text(给人看的那句)。"""
+    code = plan_hint(sql_text)
+    return {"plan_hint": code, "plan_hint_text": PLAN_HINT_TEXT.get(code, "")}

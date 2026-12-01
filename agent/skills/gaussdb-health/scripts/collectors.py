@@ -182,8 +182,9 @@ def _completed_slowsql(runner, th: Thresholds, top: int, fetched) -> DimResult:
         d.headline = f"Top1 avg {avg_ms:.0f}ms ×{calls}（共{len(stmts)}条超阈值）"
     else:
         d.headline = "无超阈值慢 SQL"
-    if screening.brief():
-        d.headline += "；" + screening.brief()
+    # 2026-12-01 v1.5.5 N5:排除口径只说条数与合计秒数(syssql.footer),不再列 sql_id(清单只进 JSON)
+    if screening.footer():
+        d.headline += "；" + screening.footer()
     return d
 
 

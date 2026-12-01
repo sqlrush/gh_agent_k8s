@@ -1,8 +1,8 @@
 ﻿---
 name: gaussdb-wdr
-version: 2.8.0
+version: 2.9.0
 description: "通过内置脚本对 OpenGauss/GaussDB 做 WDR 窗口诊断。用户要比较两个快照、查看某个时间窗口的 WDR、分析某段时间库为什么慢、查看负载概况/Top SQL/等待/Checkpoint/缓存/文件 IO，或寻找高风险负载变化时使用，包括“看下两个快照之间的 WDR”“这段时间库为什么慢”“分析这个时间窗口的 WDR”“有没有高风险 SQL 或等待事件”等请求。触发后运行 scripts/wdr.py，输出真实 WDR 证据和发现，不要只解释 WDR 报告怎么读。"
-allowed-tools: ["exec", "read", "write"]
+allowed-tools: ["exec", "read"]
 compatibility: opencode
 metadata:
   runtime: python3
@@ -42,7 +42,8 @@ metadata:
    python3 {baseDir}/scripts/wdr.py snaps -c <conn>
    ```
 
-   读 `enable_wdr_snapshot` 与快照列表，给出建议窗口。**若报"WDR 未开启"或"快照不足"**：如实转告用户需在 DB 侧 `ALTER SYSTEM SET enable_wdr_snapshot=on`（需 reload/重启）或 `SELECT create_wdr_snapshot();`，**绝不代为开启或创建**，然后停止等待用户。窗口怎么定：
+   读 `enable_wdr_snapshot` 与快照列表，给出建议窗口。**若报"WDR 未开启"或"快照不足"**：如实转告用户需在 DB 侧 `ALTER SYSTEM SET enable_wdr_snapshot=on`（需 reload/重启）或 `SELECT create_wdr_snapshot();`，**绝不代为开启或创建**，然后停止等待用户。
+   **若输出是「总体状态：无法判断（这次一项都没查到…）」**：整个实例这次都查不了，原因已合并成「## 无法查询的部分」里的一句（多半在中间件一侧，带详情编号）。照那一句回答用户——这次 WDR 出不了、原因、该找谁——**不复述报错原文**，不要再跑 `collect`、不要重试、不要去翻脚本源码，也不对这段时间的负载下任何结论。窗口怎么定：
    - 用户给了**快照号**：照用。
    - 用户说的是**时间段**（「15:16 到 15:26 那次故障」「昨天下午三点左右」）：不要自己数快照号，跑
      `python3 {baseDir}/scripts/wdr.py snaps -c <conn> --from 'YYYY-MM-DD HH:MM' --to 'YYYY-MM-DD HH:MM'`，
@@ -57,7 +58,8 @@ metadata:
    python3 {baseDir}/scripts/wdr.py collect -c <conn> --begin <B> --end <E>
    ```
 
-   只读产固定小节证据包 + `## Deterministic Findings`（严重度/Code/指标/值/阈值/证据/sql_id）+ `## Collection Notes`。查不了的维度在「## 无法查询的部分」里同因合并说一次；一维都没取到时证据包只有一句实例级结论，照这句回答，不要逐维复述。`--top N` 调列表条数；`--save-html <path>` 留底原生 WDR；`--format json` 取结构化。**不要**为单一维度多跑命令。
+   只读产固定小节证据包 + `## Deterministic Findings`（严重度/Code/指标/值/阈值/证据/sql_id）+ `## Collection Notes`。查不了的维度在「## 无法查询的部分」里同因合并说一次；一维都没取到时证据包只有一句实例级结论，照这句回答，不要逐维复述，也不要重试。`--top N` 调列表条数；`--save-html <path>` 留底原生 WDR；`--format json` 取结构化。**不要**为单一维度多跑命令。
+   **证据包由 `collect` 自动存盘**：存在哪、最后怎么渲染，写在输出最后「## 给智能体的下一步」区块的最后一项——一条带好证据包路径的 `render` 命令，第 7 步照抄它。**不要自己用 `>` 重定向存文件、不要写文件**：生产环境的诊断容器都不允许，也不需要。
 
 4. **加载方法论。** 阅读 `{baseDir}/references/wdr-methodology.md`，逐维度按检查清单解读，阈值口径查 `wdr-thresholds.md`。
 
@@ -79,14 +81,14 @@ metadata:
 
    `collect` 在输出最后（标准错误）给出「## 给智能体的下一步（不转述给用户）」区块，
    按本次的确定性发现列出要跑的检查（sql_id、快照号都已填好）。**逐条执行它们**，
-   把拿到的结论写进 `interp.json` 的 `rootCause` / `suggestions`，执行计划写进 `plans`。
+   把拿到的结论写进判断（interp JSON）的 `rootCause` / `suggestions`，执行计划写进 `plans`。
    区块里「要请用户做的」几条用你自己的话告诉用户，其余内容不转述；「不发命令，改看本报告与日志的」几条是分析方向，不是要跑的命令。
 
    - **用户要的是执行计划本身，不是取执行计划的命令。** 报告里出现
      `python3 ../gaussdb-explain/scripts/explain.py --sql-id 4198238080` 这样一行，
      对用户毫无用处——他在聊天窗口里跑不了，而你本来就能跑。
    - 带 `sql_id` 的发现：先 `explain` 取计划，再（要给索引/改写建议时）`sqltune` 实证；
-     把**计划正文**放进 `interp.json` 的 `plans`，附录会直接展示它。
+     把**计划正文**放进判断（interp JSON）的 `plans`，附录会直接展示它。
      `collect` 已经从 SQL 历史里取了窗口内的**真实执行计划**（证据里的 `sql_plans`），附录优先展示它并标明
      是哪次执行；取到了的 sql_id 不必再为附录去取计划，`explain` 只在要分析根因时跑。
    - **`--sql-id` 报「查不到」时不要就此放弃，也不要往配置方向带。** 最常见的原因是
@@ -108,13 +110,18 @@ metadata:
      脚本**不会**发给你，并会说明原因——这时不要自己去跑，更不要拿现在的现场
      解释当时的窗口。
 
-7. **写判断 → 渲染报告。** 把交叉验证过的判断写成 `interp.json`（schema 见下），再让脚本确定性渲染：
+7. **写判断 → 渲染报告。** 把交叉验证过的判断写成 interp JSON（schema 见下），**直接放进 heredoc，从标准输入传给 render**，让脚本确定性渲染。
+   证据包第 3 步的 `collect` 已经存好了，路径就在它输出最后「## 给智能体的下一步」区块那条 `render` 命令里——照抄那条命令（下面这段顶格写，是因为 heredoc 的收尾行必须顶格）：
 
-   ```bash
-   python3 {baseDir}/scripts/wdr.py collect -c <conn> --begin <B> --end <E> --format json > /tmp/wdr_ev.json   # 若 step4 未存则补存
-   # 写 /tmp/wdr_interp.json（你的判断，见下）
-   python3 {baseDir}/scripts/wdr.py render --evidence /tmp/wdr_ev.json --interp /tmp/wdr_interp.json --format md
-   ```
+```bash
+python3 {baseDir}/scripts/wdr.py render --evidence <collect 给的证据包路径> --interp - <<'JSON'
+{ …你的判断(interp JSON)，schema 见下… }
+JSON
+```
+
+   - 用加引号的 `<<'JSON'`（正文里的 `$`、反引号都原样传）；最后一行 `JSON` 单独顶格，前面不能有空格。
+   - **不写文件、不用 `>` 重定向、不要再跑一遍 `collect --format json`**——生产环境的诊断容器都不允许，也不需要。
+   - render 报「interp 是空的 / 解析 interp JSON 失败」时，检查 heredoc 的收尾行与 JSON 括号，改好重跑这一条即可。
 
    **最终报告必须是 `wdr.py render` 的完整 stdout，逐字呈现给用户——这是硬性要求，不是可选。** render 按「## 回答模板」的 WDR 版式出报告：
    评估窗口 → 抬头状态带 → 短结论(`summary`)→ **① 负载画像**(维度概览、等待类占比图、Load Profile / 库级 Stat / 等待,加 `loadView` 两小段)
@@ -122,11 +129,11 @@ metadata:
    引发它的语句、知识引用)→ **③ 解决方案**(按 P0 / P1 / P2 分组的已验证建议)→ **④ 总结和结论**(`conclusion`、收尾一句、`followups`)
    → **附录**(Checkpoint / Cache / File IO 等其余全景表、本报告没覆盖的、SQL 附录、校验区)。
 
-   **🚫 绝不允许：用你自己的话另写一份叙事报告替换 render 的输出、或浓缩/省略「全景分析」。** 尤其 **Top SQL 的多维表与「各维度元凶」行必须原样出现在最终报告里**——用户要看的就是"各维度的 Top SQL"，不是 prose 里点几个 sql_id。你的全部判断(短结论、两种视角、根因、引发请求、优化、优先级、总结)只写进 `interp.json`,由 render 排版;**正文一律是 render 的原样输出,不再在前面另加摘要**(短结论写进 `summary`)。原生 WDR 报告与大盘的链接照下文的说明附在报告后面。终端用户要富文本可另跑 `--format ansi`。
+   **🚫 绝不允许：用你自己的话另写一份叙事报告替换 render 的输出、或浓缩/省略「全景分析」。** 尤其 **Top SQL 的多维表与「各维度元凶」行必须原样出现在最终报告里**——用户要看的就是"各维度的 Top SQL"，不是 prose 里点几个 sql_id。你的全部判断(短结论、两种视角、根因、引发请求、优化、优先级、总结)只写进判断(interp JSON),由 render 排版;**正文一律是 render 的原样输出,不再在前面另加摘要**(短结论写进 `summary`)。原生 WDR 报告与大盘的链接照下文的说明附在报告后面。终端用户要富文本可另跑 `--format ansi`。
 
    **render 会机械复核**：interp 里引用的 Code 必须在证据包确定性发现中、实证类建议必须 `status=verified`，否则落入「⚠ 未锚定 / ⚠ 未验证 / ⚠ 模型遗漏」区，不作正式发现/建议——这是最后一道确定性闸。
 
-   `interp.json` schema：
+   interp JSON schema（heredoc 里放的就是这样一个对象）：
 
    ```jsonc
    {
@@ -156,10 +163,11 @@ metadata:
 
 ## 规则
 
-- **最终报告 = `wdr.py render` 的完整输出，逐字呈现，绝不自述替换。** 不得用 prose 浓缩/省略「全景分析」；**Top SQL 多维表与「各维度元凶」行必须原样保留**。判断只进 interp.json，正文一律 render 原样输出（短结论写进 `summary`，不另加摘要）。
+- **最终报告 = `wdr.py render` 的完整输出，逐字呈现，绝不自述替换。** 不得用 prose 浓缩/省略「全景分析」；**Top SQL 多维表与「各维度元凶」行必须原样保留**。判断只进 interp JSON（`--interp -` 从标准输入给），正文一律 render 原样输出（短结论写进 `summary`，不另加摘要）。
+- **不写文件、不用 `>` 重定向。** 证据包 `collect` 自己存，判断用 heredoc 从标准输入给 render；生产环境的诊断容器禁止重定向写文件、也没有写文件的工具——撞了拦截不要去翻脚本源码找绕法，照第 7 步的写法来。
 - **报告只呈现结论，不呈现待办。** 自我纠正不进报告；改了判断回头同步矩阵严重度。
   **绝不把 `python3 …` 这类命令行写进给用户的回答**——那些命令是给你执行的（`collect`
-  在标准错误里给出），执行完写进 `interp.json`，用户看到的应该是结论和执行计划本身。
+  在标准错误里给出），执行完写进判断（interp JSON），用户看到的应该是结论和执行计划本身。
   用户要「自己也能查」时，告诉他在对话里怎么问（例如「看 sql_id 4198238080 的执行计划」），
   而不是给他一行 shell。
 - **只读、绝不执行变更。** wdr 不创建快照、不 kill / VACUUM / DDL / DML；处置一律给带风险级建议，注明 `[需人工执行]`。
@@ -210,6 +218,8 @@ metadata:
    **级别一律以脚本判定为准**:不下调、不补报脚本没报的问题。
 3. **短结论**:2–4 句,先说结论再说原因,开发人员也看得懂;不能出现比总体状态更轻的定性。
 4. **正文**:按下面「本技能的正文」分段,段标题照写(① ② ③ ④)。
+   「本技能的正文」写了**简短作答**的情形(例如健康检查:库是健康的、一项都没查到)时照简短作答:几行说完,
+   不分段、不写「两种读者」小段、不画大表格 —— 没有问题时回答就该短。
 5. **展开提议**:最后用 1–3 个**问句**收尾,每句一个深入方向,句式固定:「需要就 xxx 展开说明吗?」
    (或「需要我 xxx 吗?」)。不要写成「需要的话可以继续:① … ② …」这种陈述句 —— 用户要的是一眼能回答「要 / 不要」的问题。
    需要用户配合的事(提供日志、确认业务情况、到测试环境实测)单独写在总结里,不和展开提议混在一起。
@@ -235,10 +245,14 @@ metadata:
 - 问的是过去的时间段时,事后看不到的现象(例如当时的内存上下文分布)写「这一项回看不了」,不拿现在的状态冒充当时;
   过去时段的锁阻塞(谁挡了谁)从落表的活跃会话采样回看(见 gaussdb-lockwait 的时段回看);最近还没落表的那段看不到,照脚本的限制说明转述。
 - 脚本按原因合并好的「无法查询的部分」照着说:同一原因只说一次(哪几部分、原因、找谁),整个实例查不了时只说这一句。
+  列在里面的部分这次没有数据,不进结论,也不能说成正常 / 健康。
+- 知识库没接入时(登录输出写「知识库：未接入」、诊断报告里没有「本行知识库参照」),回答里**不提知识库**:
+  不写「本环境未接入知识库」「以上不含规范 / 历史案例依据」,也不写「知识库中未找到相关内容」——
+  那句标注只在知识库接上了、查过却没有命中时用。用户问起知识库时再如实说没接入、原因与找谁。
 
 ### 本技能的正文:WDR 解读(由脚本渲染)
 
-最终回答 = `wdr.py render` 的完整输出,原样呈现。版式由脚本固定,你只按 interp.json 的字段写判断(字段说明见工作流第 7 步):
+最终回答 = `wdr.py render` 的完整输出,原样呈现。版式由脚本固定,你只按 interp JSON 的字段写判断(用 heredoc 从标准输入交给 render,不写文件;字段说明见工作流第 7 步):
 
 - 开头:评估窗口 → 总体状态带 → 短结论(`summary`,2–3 句)。
 - **① 负载画像**:这段时间库忙不忙、时间花在哪 —— 数字由脚本出;`loadView` 写「应用视角」「数据库机制」两小段。

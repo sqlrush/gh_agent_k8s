@@ -17,7 +17,7 @@
   GET  /v1/state              本人状态(tar.gz 流);同时打 dirty 标记
   PUT  /v1/state              增量回写(tar,含 .gsdb-meta/sync.json:keep、may_delete)
   POST /v1/state/finish       收尾:清 dirty 标记;{"release": true} 时同时放开独占
-  GET  /v1/kb/manifest        知识库清单 {version, files: {相对路径: [大小, 修改时间纳秒]}}
+  GET  /v1/kb/manifest        知识库清单 {version, files: {相对路径: [大小, 修改时间纳秒]}, published_at: 最近一次发布的时刻}
   POST /v1/kb/files           {"paths": [...]} → 这些文件(tar.gz)
   POST /v1/kb/publish         导入环境发布(请求头 X-Gsdb-Kb-Base 带手上那份的版本;tar 含 .gsdb-meta/publish.json:keep)
   POST /v1/hello              报到:只记本沙箱的来源地址与自报地址,不碰 NAS(沙箱每 5 秒一次)
@@ -325,9 +325,17 @@ class Service:
         kfd = self.kb_fd()
         try:
             files = treetar.manifest(kfd, skip=self._kb_skip, skip_dir=self._kb_skip_dir(c.kind))
-            return {"version": self.kb_version(kfd), "files": files}
+            return {"version": self.kb_version(kfd), "files": files, "published_at": self.kb_published_at(kfd)}
         finally:
             os.close(kfd)
+
+    @staticmethod
+    def kb_published_at(kfd: int) -> float:
+        """最近一次发布的时刻(版本号文件的修改时间);从没发布过返回 0。诊断沙箱与大盘据此显示「知识库最近发布」。"""
+        try:
+            return os.stat(KB_VERSION, dir_fd=kfd, follow_symlinks=False).st_mtime
+        except OSError:
+            return 0.0
 
     def kb_files(self, c: sbxtoken.Claims, paths, out) -> None:
         wanted = set(p for p in paths if isinstance(p, str))

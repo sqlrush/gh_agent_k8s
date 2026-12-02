@@ -7,11 +7,13 @@
   4. 向状态服务取得本人目录的独占(上一台沙箱的标记要过期才能接管,最多等 60 秒)→ 载入状态 → 拉知识库;
   5. 用虚拟机里的 systemd 起三个服务(envd 会等子进程结束,后台服务不能用 &):
      gsdb-credrelay(root)  credproxy.sock + 模型端口,加令牌转给集群凭据代理服务;
-     gsdb-statesync(root)  每 30 秒续独占、每 60 秒回写、诊断环境拉知识库 / 导入环境发布知识库;
+     gsdb-statesync(root)  每 30 秒续独占、每 60 秒回写、诊断环境拉知识库 / 导入环境发布知识库
+                           (Restart=always;每一步各自兜住异常,结果写进 agent 读得到的状态文件,见 syncstatus.py);
      gsdb-agent(agent)     entrypoint.sh(FUYAO=1):opencode、报告端口(带报告令牌)、导入环境的剪藏接收;
   6. 等 opencode 用本人口令探活通过才返回(网关据此认为就绪)。
 `podctl fuyao-stop [--release]`(网关在暂停 / 删除之前调用;删除时带 --release 放开独占):
   导入环境先发布知识库 → 以 agent 身份备份对话库 → 完整回写并清 dirty 标记。
+  知识库没发布成(本地还有没发出去的改动)时照常收尾,但退出码非 0:网关据此不删这台沙箱(下一轮再试)。
 """
 from __future__ import annotations
 
@@ -24,10 +26,11 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Dict, List, Mapping, Optional
+from typing import Callable, Dict, List, Mapping, Optional
 
 import remotesync as rs
 import sbxtoken
+import syncstatus
 
 DATA = "/data"
 ME, KB = DATA + "/me", DATA + "/kb"                 # 按需模式的 $NAS_ME / $NAS_KB 在沙箱里的替身(本地盘)
@@ -39,7 +42,8 @@ UNIT_AGENT, UNIT_RELAY, UNIT_SYNC = "gsdb-agent", "gsdb-credrelay", "gsdb-states
 PODCTL = ["python3", "-u", "/opt/agent/podctl.py"]
 OPENCODE_PORT = 4096
 LEASE_WAIT_S, READY_WAIT_S = 60, 90
-SYNC_S, LEASE_S, KB_S = 60, 30, 60
+SYNC_S, LEASE_S, KB_S, TICK_S = 60, 30, 60, 5
+STOP_PUBLISH_WAIT_S = 120                            # 收尾时等后台同步手上那次发布做完
 # 给 agent 的环境变量:agent-config 的键(GRMP_*、MODEL_*、KB_*)与网关给的 GSDB_* / OPENCODE_*;
 # 沙箱令牌与两个集群服务的地址只给 root(agent 用不着,也不该拿到)
 _AGENT_PREFIXES = ("GRMP_", "MODEL_", "KB_", "GSDB_", "OPENCODE_")
@@ -123,6 +127,7 @@ def agent_env(env: Mapping[str, str], kind: str) -> Dict[str, str]:
         "MODEL_PROXY_URL": "http://127.0.0.1:4099/model",          # 与按需模式的 Pod 模板相同
         "GRMP_PROXY_SOCKET": "/run/credproxy/credproxy.sock",
         "REPORTS_TOKEN": env.get("GSDB_REPORTS_TOKEN", ""),
+        syncstatus.ENV: syncstatus.path(),                       # kb.py health 与大盘读知识库同步的状态
     })
     if kind == "kb-import":
         out.update({"KB_CLIP_RECEIVER": "1", "AGENT_ROLE": "kb-import", "GSDB_KB_INBOX": KB + "/inbox/uploads"})
@@ -231,11 +236,12 @@ def start(env: Mapping[str, str] = os.environ) -> int:
         if not os.path.exists(os.path.join(ME, rs.statesync.MARK_LOADED)):
             n = rs.load(client, ME, owner=(uid, gid))
             log("已载入本人状态(%d 个文件)" % n)
+        # 导入环境重启时这一步是「合并」:不盖掉、不吞掉本地还没发布出去的改动(remotesync.kb_pull → kbsync)
         kb = rs.kb_pull(client, KB, KB_STATE, writable_by=(uid, gid) if kind == "kb-import" else None)
-        log("知识库 v%s(新取 %d、删除 %d)" % (kb["version"], kb["fetched"], kb["removed"]))
     except rs.StateError as exc:
         log("载入失败:%s" % exc)
         return 4
+    _note_start_pull(kind, kb)
     for name in ("home", "config", "cache", "oc"):
         d = os.path.join(DATA, name)
         os.makedirs(d, exist_ok=True)
@@ -243,7 +249,8 @@ def start(env: Mapping[str, str] = os.environ) -> int:
             os.chown(d, uid, gid)
     _write(AGENT_ENV, env_file(agent_env(env, kind)), 0o640, gid=gid)
     run_unit(UNIT_RELAY, PODCTL + ["serve-credrelay"], env_path=ROOT_ENV, restart="always")
-    run_unit(UNIT_SYNC, PODCTL + ["fuyao-syncloop"], env_path=ROOT_ENV, restart="on-failure")
+    # always:同步进程不论以什么退出码退出都要被拉起(以前是 on-failure,以 0 退出就再也不同步了)
+    run_unit(UNIT_SYNC, PODCTL + ["fuyao-syncloop"], env_path=ROOT_ENV, restart="always")
     run_unit(UNIT_AGENT, ["/opt/agent/entrypoint.sh"], env_path=AGENT_ENV, uid=uid, gid=gid, workdir=DATA)
     deadline = time.time() + READY_WAIT_S
     while time.time() < deadline:
@@ -259,48 +266,150 @@ def start(env: Mapping[str, str] = os.environ) -> int:
 
 # -- 后台同步 -----------------------------------------------------------------------------------------
 
-def syncloop(env: Mapping[str, str] = os.environ, once: bool = False) -> int:
-    token = pathlib.Path(env.get("GSDB_SANDBOX_TOKEN_FILE") or TOKEN_FILE).read_text().strip()
-    client = rs.Client(env["GSDB_STATE_URL"], token)
-    kind = env.get("GSDB_KIND", "runtime")
-    uid, gid = _ids(env)
-    last = {"lease": 0.0, "sync": 0.0, "kb": 0.0}
-    while True:
-        now = time.time()
+def _note_start_pull(kind: str, kb: Mapping[str, object]) -> None:
+    """启动时那次拉取(导入环境重启时是合并)的结果:记日志、写状态文件(后台同步接着往里写)。"""
+    if kb.get("skipped"):
+        log("知识库正被导入命令占着,这次不合并服务端的新内容;后台同步发布时会再合并")
+    else:
+        log("知识库 v%s(新取 %d、删除 %d%s)" % (kb.get("version"), kb.get("fetched", 0), kb.get("removed", 0),
+                                          ";本地还没发布的改动 %d 个,已保留" % kb["kept_local"] if kb.get("kept_local") else ""))
+        if kb.get("conflicts"):
+            log("知识库有 %d 个文件两边都改过:用本环境的版本,服务端那份另存在 %s"
+                % (len(kb["conflicts"]), kb.get("conflict_dir")))
+    status = syncstatus.Status(kind, log=log)
+    status.kb_done("pull", kb if not kb.get("skipped") else {})
+    status.write()
+
+
+_LABELS = {"lease": "续独占 / 报到", "sync": "回写本人目录", "kb": "知识库同步"}
+
+
+class _Loop:
+    """syncloop 的一拍。每一步各自兜住异常:记日志(同样的错误只记一次)、写状态文件、下一轮再试 ——
+    一处出错不停掉别的步骤,更不让进程退出(2026-12-02 现场:以前独占丢了就以 0 退出、单元又是 Restart=on-failure,
+    之后再也不发布、不拉取;别的异常则让进程每 3 秒崩溃重启一次,界面上什么都看不到)。"""
+
+    def __init__(self, client: rs.Client, kind: str, owner, status: syncstatus.Status):
+        self.client, self.kind, self.owner, self.status = client, kind, owner, status
+        self.last = {"lease": 0.0, "sync": 0.0, "kb": 0.0}
+        self.lease_lost = False
+        self.said: Dict[str, str] = {}
+
+    def tick(self, now: float) -> None:
+        self._step("lease", lambda: self._lease(now))
+        if not self.lease_lost and now - self.last["sync"] >= SYNC_S:
+            self._step("sync", lambda: self._writeback(now))
+        if now - self.last["kb"] >= KB_S:
+            self.last["kb"] = now                    # 失败了也等下一个周期再来,不每 5 秒重试一次大操作
+            self._step("kb", self._kb)
+        self.status.touch()                          # 状态文件的更新时间 = 同步进程还活着
+        self.status.write()
+
+    def _step(self, name: str, fn: Callable[[], None]) -> None:
         try:
-            if now - last["lease"] >= LEASE_S:
-                rs.lease(client, "refresh")
-                last["lease"] = now
-            else:
-                # 每一拍(5 秒)报到一次:平台恢复暂停的沙箱后不回新地址,网关从状态服务取 —— 报得勤,恢复后几秒就能连上
-                rs.hello(client)
-            if now - last["sync"] >= SYNC_S:
-                out = rs.sync(client, ME)
-                last["sync"] = now
-                if not out.get("skipped"):
-                    log("回写:%s" % json.dumps({k: out.get(k) for k in ("uploaded", "deleted", "errors")},
-                                              ensure_ascii=False))
-            if now - last["kb"] >= KB_S:
-                last["kb"] = now
-                if kind == "kb-import":
-                    out = rs.kb_publish(client, KB, KB_STATE)
-                    if out.get("stale"):
-                        log("知识库发布被拒:另一位管理员先发布了 v%s,请先刷新再导入" % out.get("server_version"))
-                    elif out.get("version"):
-                        log("知识库已发布 v%s(写入 %d、删除 %d)" % (out["version"], out["published"], out["removed"]))
-                else:
-                    rs.kb_pull(client, KB, KB_STATE)
+            fn()
+            if self.said.pop(name, None) is not None:
+                log("%s 恢复正常" % _LABELS[name])
         except rs.LeaseLost as exc:
-            log("独占已不在本沙箱手里,停止回写(不能拿旧副本盖掉别人的):%s" % exc)
-            return 0
-        except rs.StateError as exc:
-            log("这一轮同步失败,稍后重试:%s" % exc)
+            if not self.lease_lost:
+                self.lease_lost = True
+                self.status.lease_lost()
+                log("独占已不在本沙箱手里:停止回写本人目录(不能拿旧副本盖掉另一台沙箱写的),知识库照常同步:%s" % exc)
+        except Exception as exc:                     # noqa: BLE001 —— 任何意外都只算这一轮失败
+            msg = "%s: %s" % (type(exc).__name__, exc)
+            if self.said.get(name) != msg:
+                log("%s 这一轮失败,下一轮再试:%s" % (_LABELS[name], msg))
+                self.said[name] = msg
+            if name == "kb":
+                self.status.kb_failed("publish" if self.kind == "kb-import" else "pull", exc)
+            elif name == "sync":
+                self.status.writeback_failed(exc)
+
+    def _lease(self, now: float) -> None:
+        if self.lease_lost or now - self.last["lease"] < LEASE_S:
+            # 每一拍(5 秒)报到一次:平台恢复暂停的沙箱后不回新地址,网关从状态服务取 —— 报得勤,恢复后几秒就能连上
+            rs.hello(self.client)
+            return
+        rs.lease(self.client, "refresh")
+        self.last["lease"] = now
+
+    def _writeback(self, now: float) -> None:
+        out = rs.sync(self.client, ME)
+        self.last["sync"] = now
+        self.status.writeback_done()
+        if not out.get("skipped"):
+            log("回写:%s" % json.dumps({k: out.get(k) for k in ("uploaded", "deleted", "errors")}, ensure_ascii=False))
+
+    def _kb(self) -> None:
+        if self.kind != "kb-import":
+            out = rs.kb_pull(self.client, KB, KB_STATE)
+            self.status.kb_done("pull", out)
+            if out.get("fetched") or out.get("removed") or out.get("failed"):
+                log("知识库已同步到 v%s(新取 %d、删除 %d%s)" % (out.get("version"), out.get("fetched", 0), out.get("removed", 0),
+                                                       ";%d 个文件没写成,下一轮再试:%s" % (out["failed"], "; ".join(out.get("errors") or []))
+                                                       if out.get("failed") else ""))
+            return
+        out = rs.kb_publish(self.client, KB, KB_STATE, owner=self.owner)
+        self.status.kb_done("publish", out)
+        if out.get("skipped") == "unchanged":
+            # 本地没有要发的:顺带把别的管理员发布的新内容并进来,每位管理员看到的知识库不越走越远(1.5.7)
+            got = rs.kb_refresh(self.client, KB, KB_STATE, owner=self.owner)
+            if not got.get("skipped"):
+                self.status.kb_done("refresh", got)
+                log("已取到别的管理员发布的知识库 v%s(新取 %d、删除 %d)%s" % (got.get("version"), got.get("fetched", 0),
+                                                              got.get("removed", 0), ";本地检索索引要重建" if got.get("reindex") else ""))
+        merged = ""
+        if out.get("merged"):
+            merged = "(先合并了服务端的新内容 %d 轮%s)" % (out["merged"], ";%d 个文件两边都改过,用本环境的版本,服务端那份另存在 %s"
+                                                     % (len(out["conflicts"]), out.get("conflict_dir")) if out.get("conflicts") else "")
+        if out.get("reindex"):
+            merged += ";合并进来别人的内容后,本地检索索引要重建(kb.py index)"
+        if out.get("stale"):
+            log("知识库发布晚了一步:别的管理员正在连续发布(服务端 v%s),已合并%s,下一轮再发" % (out.get("server_version"), merged))
+        elif out.get("version") is not None:
+            log("知识库已发布 v%s(写入 %d、删除 %d)%s" % (out["version"], out.get("published", 0), out.get("removed", 0), merged))
+        bad = int(out.get("skipped_names") or 0)
+        if bad and self.said.get("names") != str(bad):
+            log("知识库里有 %d 个文件名不是 UTF-8,发布时跳过了:请改成正常的文件名" % bad)
+            self.said["names"] = str(bad)
+
+
+def syncloop(env: Mapping[str, str] = os.environ, once: bool = False) -> int:
+    """后台同步(root,systemd 单元 gsdb-statesync,Restart=always)。每一拍 5 秒:续独占(30 秒)或报到;
+    回写本人目录(60 秒);知识库 —— 导入环境发布、诊断环境拉取(60 秒)。独占丢了只停本人目录的回写,
+    知识库与本人目录的独占无关,照常同步。只有缺沙箱令牌 / 状态服务地址这种起不来的情况才以非 0 退出(systemd 再拉起)。"""
+    try:
+        token = pathlib.Path(env.get("GSDB_SANDBOX_TOKEN_FILE") or TOKEN_FILE).read_text().strip()
+        client = rs.Client(env["GSDB_STATE_URL"], token)
+    except (OSError, KeyError, ValueError) as exc:
+        log("后台同步起不来(缺沙箱令牌或状态服务地址):%s" % exc)
+        return 2
+    kind = env.get("GSDB_KIND", "runtime")
+    status = syncstatus.Status(kind, clock=lambda: time.time(), log=log)
+    status.resume()
+    loop = _Loop(client, kind, _ids(env), status)
+    while True:
+        loop.tick(time.time())
         if once:
             return 0
-        time.sleep(5)
+        time.sleep(TICK_S)
 
 
 # -- 收尾 ---------------------------------------------------------------------------------------------
+
+def _publish_before_stop(client: rs.Client, env: Mapping[str, str]) -> bool:
+    """导入环境收尾前发布知识库(等后台同步手上那次发完再发)。发出去了、或本来就没有要发的 → True;
+    否则 False —— 本地还有没发出去的改动,这台沙箱先别删(下一轮收尾再试)。"""
+    try:
+        out = rs.kb_publish(client, KB, KB_STATE, owner=_ids(env), wait_s=STOP_PUBLISH_WAIT_S)
+    except Exception as exc:                         # noqa: BLE001 —— 收尾不能因为它中断,本人目录照样回写
+        log("收尾前发布知识库失败:%s" % exc)
+        return False
+    log("收尾前发布知识库:%s" % json.dumps(out, ensure_ascii=False))
+    if out.get("version") is not None and not out.get("stale"):
+        return True
+    return out.get("skipped") == "unchanged" or (out.get("skipped") == "locked" and not out.get("pending"))
+
 
 def stop(release: bool = False) -> int:
     env = read_env_file(ROOT_ENV)
@@ -310,9 +419,7 @@ def stop(release: bool = False) -> int:
     client = rs.Client(env["GSDB_STATE_URL"], pathlib.Path(TOKEN_FILE).read_text().strip())
     uid = str(_ids(env)[0])
     try:
-        if env.get("GSDB_KIND") == "kb-import":
-            out = rs.kb_publish(client, KB, KB_STATE)
-            log("收尾前发布知识库:%s" % json.dumps(out, ensure_ascii=False))
+        kb_ok = env.get("GSDB_KIND") != "kb-import" or _publish_before_stop(client, env)
         db = os.path.join(ME, "xdg-data", "opencode", "opencode.db")
         if os.path.exists(db):
             try:                                     # 以 agent 身份备份(root 来做会留下 agent 动不了的文件)
@@ -324,6 +431,9 @@ def stop(release: bool = False) -> int:
         out = rs.finish(client, ME, release=release)
         log("收尾同步完成:%s" % json.dumps({k: out.get(k) for k in ("uploaded", "deleted", "finished")},
                                           ensure_ascii=False))
+        if not kb_ok:
+            log("知识库还有没发布出去的改动:收尾记为失败,网关不会删这台沙箱,下一轮再试")
+            return 1
         return 0
     except rs.LeaseLost as exc:
         log("收尾时独占已不在本沙箱手里,不回写:%s" % exc)
@@ -331,6 +441,28 @@ def stop(release: bool = False) -> int:
     except rs.StateError as exc:
         log("收尾同步失败:%s" % exc)
         return 1
+
+
+def kb_restore(bundle: str) -> int:
+    """`podctl fuyao-kb-restore --bundle <包>`:在本人的**新**导入沙箱里(root)把旧沙箱救出来的改动并进来
+    (包由 scripts/fuyao-kb-rescue-save.py 在旧沙箱里存;规则见 kbsync.restore_bundle)。后台同步随后照常发布。"""
+    import kbsync
+    env = read_env_file(ROOT_ENV)
+    if env.get("GSDB_KIND") != "kb-import":
+        log("只在知识库导入沙箱里用(这台是 %s)" % (env.get("GSDB_KIND") or "还没启动过的沙箱"))
+        return 2
+    try:
+        out = kbsync.restore_bundle(KB, KB_STATE, bundle, owner=_ids(env))
+    except (rs.StateError, OSError, ValueError) as exc:
+        log("恢复没做成,知识库没有改动:%s" % exc)
+        return 1
+    log("已并进旧沙箱 v%s 之后的改动:写回 %d 个文件、删掉 %d 个;索引产物 %d 个没恢复(内容并齐后重建)"
+        % (out["version"], out["applied"], out["deleted"], out["skipped_derived"]))
+    if out["conflicts"]:
+        log("其中 %d 个文件别人后来也改过:用旧沙箱的版本,服务端那份另存在 %s/%s"
+            % (len(out["conflicts"]), KB, out["conflict_dir"]))
+    log("后台同步一分钟内发布;之后请知识库管理员在导入环境执行 kb.py index 重建检索索引")
+    return 0
 
 
 def _user(uid: str) -> str:

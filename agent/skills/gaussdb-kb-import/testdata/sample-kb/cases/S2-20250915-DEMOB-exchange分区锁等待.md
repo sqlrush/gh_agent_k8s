@@ -1,7 +1,7 @@
 ---
-id: S2-20250915-CBMS-exchange分区锁等待
+id: S2-20250915-DEMOB-exchange分区锁等待
 title: exchange分区锁等待
-system: CBMS
+system: DEMOB
 instance: 未知
 occurred_at: '2025-09-15'
 engine: gaussdb
@@ -9,11 +9,11 @@ severity: S2
 primary_factor: exchange partition 与查询会话争锁
 secondary_factors: []
 conclusion: 已确认
-source: sources/CBMS-问题分析报告-2025-09-15.docx#前言
+source: sources/DEMOB-问题分析报告-2025-09-15.docx#前言
 entered_by: sample
 entered_at: '2026-09-02'
 objects:
-- cbms.trans_part
+- demob.trans_part
 - LOCK_WAIT
 signals:
 - LOCK_WAIT

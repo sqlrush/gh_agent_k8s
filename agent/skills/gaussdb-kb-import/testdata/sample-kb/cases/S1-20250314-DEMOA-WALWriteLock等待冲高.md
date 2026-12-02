@@ -1,7 +1,7 @@
 ---
-id: S1-20250314-CBST-WALWriteLock等待冲高
+id: S1-20250314-DEMOA-WALWriteLock等待冲高
 title: WALWriteLock等待冲高
-system: CBST
+system: DEMOA
 instance: 未知
 occurred_at: '2025-03-14'
 engine: gaussdb
@@ -9,11 +9,11 @@ severity: S1
 primary_factor: 批量单事务提交 20 万行且 synchronous_commit=on,WAL 刷盘串行化
 secondary_factors: []
 conclusion: 已确认
-source: sources/CBST-问题分析报告-2025-03-14.docx#前言
+source: sources/DEMOA-问题分析报告-2025-03-14.docx#前言
 entered_by: sample
 entered_at: '2026-09-02'
 objects:
-- cbst.core_acct
+- demoa.core_acct
 - wal_buffers
 - synchronous_commit
 - LWLock:WALWriteLock

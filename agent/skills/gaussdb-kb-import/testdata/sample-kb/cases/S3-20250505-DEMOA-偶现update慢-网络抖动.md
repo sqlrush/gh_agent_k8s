@@ -1,7 +1,7 @@
 ---
-id: S3-20250505-CBST-偶现update慢-网络抖动
+id: S3-20250505-DEMOA-偶现update慢-网络抖动
 title: 偶现update慢-网络抖动
-system: CBST
+system: DEMOA
 instance: 未知
 occurred_at: '2025-05-05'
 engine: gaussdb
@@ -9,11 +9,11 @@ severity: S3
 primary_factor: 网络抖动
 secondary_factors: []
 conclusion: 已确认
-source: sources/CBST-问题分析报告-2025-05-05.docx#前言
+source: sources/DEMOA-问题分析报告-2025-05-05.docx#前言
 entered_by: sample
 entered_at: '2026-09-02'
 objects:
-- cbst.cosp_asyn_task_dtl
+- demoa.async_task_dtl
 signals:
 - 单条 update 偶发秒级
 - 网络重传

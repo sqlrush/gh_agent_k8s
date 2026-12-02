@@ -1,7 +1,7 @@
 ---
-id: S3-20250717-CBST-大表autoanalyze未触发
+id: S3-20250717-DEMOA-大表autoanalyze未触发
 title: 大表autoanalyze未触发
-system: CBST
+system: DEMOA
 instance: 未知
 occurred_at: '2025-07-17'
 engine: gaussdb
@@ -9,11 +9,11 @@ severity: S3
 primary_factor: 大表更新比例未达 autovacuum_analyze_scale_factor
 secondary_factors: []
 conclusion: 已确认
-source: sources/CBST-问题分析报告-2025-07-17.docx#前言
+source: sources/DEMOA-问题分析报告-2025-07-17.docx#前言
 entered_by: sample
 entered_at: '2026-09-02'
 objects:
-- cbst.trans_journal
+- demoa.trans_journal
 - autovacuum_analyze_scale_factor
 signals:
 - STALE_STATS

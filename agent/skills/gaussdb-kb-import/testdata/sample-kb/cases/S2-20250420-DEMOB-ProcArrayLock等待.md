@@ -1,7 +1,7 @@
 ---
-id: S2-20250420-CBMS-ProcArrayLock等待
+id: S2-20250420-DEMOB-ProcArrayLock等待
 title: ProcArrayLock等待
-system: CBMS
+system: DEMOB
 instance: 未知
 occurred_at: '2025-04-20'
 engine: gaussdb
@@ -9,7 +9,7 @@ severity: S2
 primary_factor: 短连接风暴
 secondary_factors: []
 conclusion: 已确认
-source: sources/CBMS-问题分析报告-2025-04-20.docx#前言
+source: sources/DEMOB-问题分析报告-2025-04-20.docx#前言
 entered_by: sample
 entered_at: '2026-09-02'
 objects:

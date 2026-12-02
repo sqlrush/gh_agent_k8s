@@ -1,9 +1,9 @@
 window.KB = {
  "cases": [
   {
-   "id": "S1-20250314-CBST-批量大事务致WALWriteLock等待冲高TP",
+   "id": "S1-20250314-DEMOA-批量大事务致WALWriteLock等待冲高TP",
    "title": "批量大事务致 WALWriteLock 等待冲高 TPS 跌六成",
-   "system": "CBST",
+   "system": "DEMOA",
    "severity": "S1",
    "occurred_at": "2025-03-14",
    "conclusion": "已确认",
@@ -30,16 +30,16 @@ window.KB = {
    }
   },
   {
-   "id": "S2-20241105-CBMS-exchange分区后未ANALYZE致存过计划",
+   "id": "S2-20241105-DEMOB-exchange分区后未ANALYZE致存过计划",
    "title": "exchange 分区后未 ANALYZE 致存过计划跳变",
-   "system": "CBMS",
+   "system": "DEMOB",
    "severity": "S2",
    "occurred_at": "2024-11-05",
    "conclusion": "已确认",
    "primary_factor": "gs_loader 灌临时表后 alter table exchange 同步到分区表,exchange 不更新统计信息,分区表长期无有效统计",
    "source": "工单导出-2025Q1.csv#row=7",
    "objects": [
-    "msc.cbms_custpckg_cust_idx"
+    "app.demob_pkg_part_idx"
    ],
    "signals": [
     "STALE_STATS",
@@ -50,22 +50,22 @@ window.KB = {
    ],
    "sections": {
     "现场": "业务反馈存过执行时间长,怀疑一张表长时间未做 analyze 导致执行计划跳变",
-    "判断": "业务通过 gs_loader 批量导入临时表,再 alter table exchange 同步到分区表 msc.cbms_custpckg_cust_idx;exchange 操作不更新统计信息,分区表长期无有效统计",
-    "处置": "exchange 操作后在代码中增加 analyze 分区表逻辑(analyze msc.cbms_custpckg_cust_idx),不依赖 autoanalyze",
+    "判断": "业务通过 gs_loader 批量导入临时表,再 alter table exchange 同步到分区表 app.demob_pkg_part_idx;exchange 操作不更新统计信息,分区表长期无有效统计",
+    "处置": "exchange 操作后在代码中增加 analyze 分区表逻辑(analyze app.demob_pkg_part_idx),不依赖 autoanalyze",
     "复发标志": "STALE_STATS 命中分区表且该表有 exchange 作业"
    }
   },
   {
-   "id": "S2-20250120-CBST-空闲事务持锁阻塞60余会话",
+   "id": "S2-20250120-DEMOA-空闲事务持锁阻塞60余会话",
    "title": "空闲事务持锁阻塞 60 余会话",
-   "system": "CBST",
+   "system": "DEMOA",
    "severity": "S2",
    "occurred_at": "2025-01-20",
    "conclusion": "已确认",
    "primary_factor": "根会话所在应用实例的连接池 removeAbandoned 未开,异常分支漏 commit/rollback,空闲事务持锁",
    "source": "工单导出-2025Q1.csv#row=9",
    "objects": [
-    "cbst.trans_journal"
+    "demoa.trans_journal"
    ],
    "signals": [
     "LOCK_ROOT_IDLE_XACT",
@@ -75,23 +75,23 @@ window.KB = {
     "GS-OPS-002"
    ],
    "sections": {
-    "现场": "锁等待链的根会话 state=idle in transaction 持续 40 分钟,后面挂了 60 多个会话,涉及 cbst.trans_journal",
+    "现场": "锁等待链的根会话 state=idle in transaction 持续 40 分钟,后面挂了 60 多个会话,涉及 demoa.trans_journal",
     "判断": "根会话所在应用实例的连接池 removeAbandoned 未开,异常分支漏 commit/rollback",
     "处置": "数据库侧不 kill 业务会话;通过应用运维平台按 application_name 与 client_addr 定位实例,由应用方重启连接池,并补 removeAbandoned 配置",
     "复发标志": "LOCK_ROOT_IDLE_XACT 且同一 application_name 反复出现"
    }
   },
   {
-   "id": "S2-20250224-CBST-小热表autovacuum过频致单条update",
+   "id": "S2-20250224-DEMOA-小热表autovacuum过频致单条update",
    "title": "小热表 autovacuum 过频致单条 update 偶发 3s",
-   "system": "CBST",
+   "system": "DEMOA",
    "severity": "S2",
    "occurred_at": "2025-02-24",
    "conclusion": "已确认",
-   "primary_factor": "cbst.cosp_asyn_task_dtl 小表更新极频繁,默认阈值下 autovacuum 每几分钟触发,尾部 page 回收持 8 级锁,DML cancel autovacuum 与重试之间卡住 update",
+   "primary_factor": "demoa.async_task_dtl 小表更新极频繁,默认阈值下 autovacuum 每几分钟触发,尾部 page 回收持 8 级锁,DML cancel autovacuum 与重试之间卡住 update",
    "source": "工单导出-2025Q1.csv#row=2",
    "objects": [
-    "cbst.cosp_asyn_task_dtl",
+    "demoa.async_task_dtl",
     "autovacuum_vacuum_threshold"
    ],
    "signals": [
@@ -103,22 +103,22 @@ window.KB = {
    ],
    "sections": {
     "现场": "业务偶现单条 update 走索引执行耗时 3s,平时 10ms 以内,无规律",
-    "判断": "autovacuum 检测到表尾部 1000 page 或尾部空页占比达 1/16 时触发 page 回收,持有 8 级锁;正常 DML 进来会 cancel 掉 autovacuum,cancel 与重试之间正好卡住这条 update;cbst.cosp_asyn_task_dtl 是小表但更新极频繁,阈值按默认值算每几分钟就触发一次",
+    "判断": "autovacuum 检测到表尾部 1000 page 或尾部空页占比达 1/16 时触发 page 回收,持有 8 级锁;正常 DML 进来会 cancel 掉 autovacuum,cancel 与重试之间正好卡住这条 update;demoa.async_task_dtl 是小表但更新极频繁,阈值按默认值算每几分钟就触发一次",
     "处置": "表级调大 autovacuum_vacuum_threshold(本行口径 5 万),减少 vacuum 频率;不按通用做法调小阈值",
     "复发标志": "单条 update 偶发 3s 且该表 autovacuum_count 增速异常高"
    }
   },
   {
-   "id": "S2-20250405-CBST-报表全表扫描挤缓存致命中率低",
+   "id": "S2-20250405-DEMOA-报表全表扫描挤缓存致命中率低",
    "title": "报表全表扫描挤缓存致命中率低",
-   "system": "CBST",
+   "system": "DEMOA",
    "severity": "S2",
    "occurred_at": "2025-04-05",
    "conclusion": "已确认",
-   "primary_factor": "报表 SQL 对 cbst.trans_journal 全表扫描,把联机热点页挤出缓存",
+   "primary_factor": "报表 SQL 对 demoa.trans_journal 全表扫描,把联机热点页挤出缓存",
    "source": "工单导出-2025Q1.csv#row=4",
    "objects": [
-    "cbst.trans_journal",
+    "demoa.trans_journal",
     "shared_buffers",
     "CACHE_LOW"
    ],
@@ -131,23 +131,23 @@ window.KB = {
    ],
    "sections": {
     "现场": "健康检查 CACHE_LOW,缓存命中率 96%,白天报表时段 blks_read 冲高",
-    "判断": "报表 SQL 对 cbst.trans_journal 全表扫描,把联机热点页挤出缓存;生产实例 shared_buffers 已按 NUMA 绑核方案固定",
+    "判断": "报表 SQL 对 demoa.trans_journal 全表扫描,把联机热点页挤出缓存;生产实例 shared_buffers 已按 NUMA 绑核方案固定",
     "处置": "shared_buffers 由 NUMA 绑核方案固定,不因命中率调整;把报表 SQL 迁到只读实例",
     "复发标志": "CACHE_LOW 与报表时段重合"
    }
   },
   {
-   "id": "S2-20250812-CBMS-两过程更新顺序相反致死锁频发",
+   "id": "S2-20250812-DEMOB-两过程更新顺序相反致死锁频发",
    "title": "两过程更新顺序相反致死锁频发",
-   "system": "CBMS",
+   "system": "DEMOB",
    "severity": "S2",
    "occurred_at": "2025-08-12",
    "conclusion": "已确认",
-   "primary_factor": "proc_a 先更新 cbms.customer 再更新 cbms.credit_limit,proc_b 相反,并发时必然死锁",
+   "primary_factor": "proc_a 先更新 demob.customer 再更新 demob.credit_limit,proc_b 相反,并发时必然死锁",
    "source": "工单导出-2025Q1.csv#row=8",
    "objects": [
-    "cbms.customer",
-    "cbms.credit_limit"
+    "demob.customer",
+    "demob.credit_limit"
    ],
    "signals": [
     "DEADLOCKS",
@@ -158,23 +158,23 @@ window.KB = {
    ],
    "sections": {
     "现场": "pg_stat_database.deadlocks 每天增加十几次,应用日志有 deadlock detected 后重试成功",
-    "判断": "proc_a 先更新 cbms.customer 再更新 cbms.credit_limit,proc_b 相反;并发时必然死锁,重试能过只是掩盖",
-    "处置": "改 proc_b 的更新顺序与 proc_a 一致(客户表→额度表),这是本行固定的多表更新顺序;不采用通用的加重试方案",
+    "判断": "proc_a 先更新 demob.customer 再更新 demob.credit_limit,proc_b 相反;并发时必然死锁,重试能过只是掩盖",
+    "处置": "改 proc_b 的更新顺序与 proc_a 一致(顾客表→额度表),这是本行固定的多表更新顺序;不采用通用的加重试方案",
     "复发标志": "DEADLOCKS 计数上升且死锁的两条语句涉及 customer/credit_limit"
    }
   },
   {
-   "id": "S2-20250908-CBST-灌数未ANALYZE计划跳变致CPU打满",
+   "id": "S2-20250908-DEMOA-灌数未ANALYZE计划跳变致CPU打满",
    "title": "灌数未 ANALYZE 计划跳变致 CPU 打满",
-   "system": "CBST",
+   "system": "DEMOA",
    "severity": "S2",
    "occurred_at": "2025-09-08",
    "conclusion": "已确认",
-   "primary_factor": "cbst.trans_journal 前一晚灌了 3000 万行未 analyze,Top SQL 计划从 hash join 变成 nested loop,行数估算差三个数量级",
+   "primary_factor": "demoa.trans_journal 前一晚灌了 3000 万行未 analyze,Top SQL 计划从 hash join 变成 nested loop,行数估算差三个数量级",
    "source": "工单导出-2025Q1.csv#row=6",
    "objects": [
-    "cbst.trans_journal",
-    "cbst.acct_balance",
+    "demoa.trans_journal",
+    "demoa.acct_balance",
     "DBTIME_CPU_HEAVY"
    ],
    "signals": [
@@ -187,22 +187,22 @@ window.KB = {
    ],
    "sections": {
     "现场": "DBTIME_CPU_HEAVY 连续 5 个快照 CPU 占 DB_TIME 84% 以上,主机 CPU 打满,运维想申请扩容",
-    "判断": "Top SQL 计划从 hash join 变成 nested loop,行数估算差三个数量级;cbst.trans_journal 前一晚灌了 3000 万行未 analyze",
-    "处置": "CPU 高先查统计信息与计划,ANALYZE cbst.trans_journal 与 cbst.acct_balance 后计划回到 hash join,CPU 回落到 30%;不先扩 CPU、不调 work_mem",
+    "判断": "Top SQL 计划从 hash join 变成 nested loop,行数估算差三个数量级;demoa.trans_journal 前一晚灌了 3000 万行未 analyze",
+    "处置": "CPU 高先查统计信息与计划,ANALYZE demoa.trans_journal 与 demoa.acct_balance 后计划回到 hash join,CPU 回落到 30%;不先扩 CPU、不调 work_mem",
     "复发标志": "DBTIME_CPU_HEAVY 伴随 Top SQL 计划形状变化或大表 last_analyze 早于最近一次批量"
    }
   },
   {
-   "id": "S3-20250210-CBST-未使用索引按台账流程观察后再删",
+   "id": "S3-20250210-DEMOA-未使用索引按台账流程观察后再删",
    "title": "未使用索引按台账流程观察后再删",
-   "system": "CBST",
+   "system": "DEMOA",
    "severity": "S3",
    "occurred_at": "2025-02-10",
    "conclusion": "已确认",
    "primary_factor": "该索引为已下线报表建,但月末批量有一条 SQL 仍可能用到,不能直接删除",
    "source": "工单导出-2025Q1.csv#row=3",
    "objects": [
-    "cbst.trans_journal_rpt_idx",
+    "demoa.trans_journal_rpt_idx",
     "INDEX_UNUSED"
    ],
    "signals": [
@@ -214,7 +214,7 @@ window.KB = {
     "GS-OPS-003"
    ],
    "sections": {
-    "现场": "健康检查报 INDEX_UNUSED:cbst.trans_journal_rpt_idx 14 天 idx_scan=0,占 800MB",
+    "现场": "健康检查报 INDEX_UNUSED:demoa.trans_journal_rpt_idx 14 天 idx_scan=0,占 800MB",
     "判断": "该索引为已下线报表建,但月末批量有一条 SQL 仍可能用到",
     "处置": "先在索引台账登记、观察满 30 天(覆盖一次月末批量)、确认 idx_scan 仍为 0,再提变更单在 23:00–06:00 窗口 DROP,双人复核",
     "复发标志": "INDEX_UNUSED 且窗口不足 30 天或未覆盖月末"
@@ -230,9 +230,9 @@ window.KB = {
      "id": "GS-DML-001",
      "severity": "error",
      "check": "advisory",
-     "rule": "对账户类表的更新必须按主键升序、每 5000 行一个事务;涉及多表时固定顺序:客户表 → 额度表 → 账户表",
+     "rule": "对账户类表的更新必须按主键升序、每 5000 行一个事务;涉及多表时固定顺序:顾客表 → 额度表 → 账户表",
      "rationale": "固定加锁顺序与拆批更新,避免账户类核心表死锁与长事务",
-     "criteria": "看到账户类表批量更新时,核对是否按主键升序、是否每 5000 行一个事务、多表是否按客户表→额度表→账户表顺序;任一不满足即违规",
+     "criteria": "看到账户类表批量更新时,核对是否按主键升序、是否每 5000 行一个事务、多表是否按顾客表→额度表→账户表顺序;任一不满足即违规",
      "keywords": [
       "账户表",
       "主键升序",
@@ -461,7 +461,7 @@ window.KB = {
   {
    "src": {
     "kind": "case",
-    "id": "case:S2-20241105-CBMS-exchange分区后未ANALYZE致存过计划",
+    "id": "case:S2-20241105-DEMOB-exchange分区后未ANALYZE致存过计划",
     "label": "exchange 分区后未 ANALYZE 致存过计划跳变"
    },
    "dst": {
@@ -470,8 +470,8 @@ window.KB = {
     "label": "存过执行时间长,执行计划跳变"
    },
    "rel": "exhibits",
-   "source": "cases/S2-20241105-CBMS-exchange分区后未ANALYZE致存过计划.md#现场",
-   "case": "S2-20241105-CBMS-exchange分区后未ANALYZE致存过计划"
+   "source": "cases/S2-20241105-DEMOB-exchange分区后未ANALYZE致存过计划.md#现场",
+   "case": "S2-20241105-DEMOB-exchange分区后未ANALYZE致存过计划"
   },
   {
    "src": {
@@ -485,8 +485,8 @@ window.KB = {
     "label": "exchange 不更新统计信息,分区表长期无有效统计"
    },
    "rel": "caused_by",
-   "source": "cases/S2-20241105-CBMS-exchange分区后未ANALYZE致存过计划.md#判断",
-   "case": "S2-20241105-CBMS-exchange分区后未ANALYZE致存过计划"
+   "source": "cases/S2-20241105-DEMOB-exchange分区后未ANALYZE致存过计划.md#判断",
+   "case": "S2-20241105-DEMOB-exchange分区后未ANALYZE致存过计划"
   },
   {
    "src": {
@@ -500,13 +500,13 @@ window.KB = {
     "label": "exchange 后在作业代码中显式 ANALYZE 分区表"
    },
    "rel": "handled_by",
-   "source": "cases/S2-20241105-CBMS-exchange分区后未ANALYZE致存过计划.md#处置",
-   "case": "S2-20241105-CBMS-exchange分区后未ANALYZE致存过计划"
+   "source": "cases/S2-20241105-DEMOB-exchange分区后未ANALYZE致存过计划.md#处置",
+   "case": "S2-20241105-DEMOB-exchange分区后未ANALYZE致存过计划"
   },
   {
    "src": {
     "kind": "case",
-    "id": "case:S2-20250120-CBST-空闲事务持锁阻塞60余会话",
+    "id": "case:S2-20250120-DEMOA-空闲事务持锁阻塞60余会话",
     "label": "空闲事务持锁阻塞 60 余会话"
    },
    "dst": {
@@ -515,8 +515,8 @@ window.KB = {
     "label": "空闲事务持锁,60 余会话被阻塞"
    },
    "rel": "exhibits",
-   "source": "cases/S2-20250120-CBST-空闲事务持锁阻塞60余会话.md#现场",
-   "case": "S2-20250120-CBST-空闲事务持锁阻塞60余会话"
+   "source": "cases/S2-20250120-DEMOA-空闲事务持锁阻塞60余会话.md#现场",
+   "case": "S2-20250120-DEMOA-空闲事务持锁阻塞60余会话"
   },
   {
    "src": {
@@ -530,8 +530,8 @@ window.KB = {
     "label": "连接池 removeAbandoned 未开,异常分支漏 commit/rollback"
    },
    "rel": "caused_by",
-   "source": "cases/S2-20250120-CBST-空闲事务持锁阻塞60余会话.md#判断",
-   "case": "S2-20250120-CBST-空闲事务持锁阻塞60余会话"
+   "source": "cases/S2-20250120-DEMOA-空闲事务持锁阻塞60余会话.md#判断",
+   "case": "S2-20250120-DEMOA-空闲事务持锁阻塞60余会话"
   },
   {
    "src": {
@@ -545,13 +545,13 @@ window.KB = {
     "label": "应用运维平台定位实例,应用方重启连接池并补 removeAbandoned 配置"
    },
    "rel": "handled_by",
-   "source": "cases/S2-20250120-CBST-空闲事务持锁阻塞60余会话.md#处置",
-   "case": "S2-20250120-CBST-空闲事务持锁阻塞60余会话"
+   "source": "cases/S2-20250120-DEMOA-空闲事务持锁阻塞60余会话.md#处置",
+   "case": "S2-20250120-DEMOA-空闲事务持锁阻塞60余会话"
   },
   {
    "src": {
     "kind": "case",
-    "id": "case:S3-20250210-CBST-未使用索引按台账流程观察后再删",
+    "id": "case:S3-20250210-DEMOA-未使用索引按台账流程观察后再删",
     "label": "未使用索引按台账流程观察后再删"
    },
    "dst": {
@@ -560,8 +560,8 @@ window.KB = {
     "label": "索引 14 天 idx_scan=0 占 800MB"
    },
    "rel": "exhibits",
-   "source": "cases/S3-20250210-CBST-未使用索引按台账流程观察后再删.md#现场",
-   "case": "S3-20250210-CBST-未使用索引按台账流程观察后再删"
+   "source": "cases/S3-20250210-DEMOA-未使用索引按台账流程观察后再删.md#现场",
+   "case": "S3-20250210-DEMOA-未使用索引按台账流程观察后再删"
   },
   {
    "src": {
@@ -575,8 +575,8 @@ window.KB = {
     "label": "索引为已下线报表所建,月末批量 SQL 仍可能用到"
    },
    "rel": "caused_by",
-   "source": "cases/S3-20250210-CBST-未使用索引按台账流程观察后再删.md#判断",
-   "case": "S3-20250210-CBST-未使用索引按台账流程观察后再删"
+   "source": "cases/S3-20250210-DEMOA-未使用索引按台账流程观察后再删.md#判断",
+   "case": "S3-20250210-DEMOA-未使用索引按台账流程观察后再删"
   },
   {
    "src": {
@@ -590,13 +590,13 @@ window.KB = {
     "label": "台账登记观察满 30 天覆盖月末批量后提变更单删除"
    },
    "rel": "handled_by",
-   "source": "cases/S3-20250210-CBST-未使用索引按台账流程观察后再删.md#处置",
-   "case": "S3-20250210-CBST-未使用索引按台账流程观察后再删"
+   "source": "cases/S3-20250210-DEMOA-未使用索引按台账流程观察后再删.md#处置",
+   "case": "S3-20250210-DEMOA-未使用索引按台账流程观察后再删"
   },
   {
    "src": {
     "kind": "case",
-    "id": "case:S2-20250224-CBST-小热表autovacuum过频致单条update",
+    "id": "case:S2-20250224-DEMOA-小热表autovacuum过频致单条update",
     "label": "小热表 autovacuum 过频致单条 update 偶发 3s"
    },
    "dst": {
@@ -605,8 +605,8 @@ window.KB = {
     "label": "单条 update 偶发秒级耗时"
    },
    "rel": "exhibits",
-   "source": "cases/S2-20250224-CBST-小热表autovacuum过频致单条update.md#现场",
-   "case": "S2-20250224-CBST-小热表autovacuum过频致单条update"
+   "source": "cases/S2-20250224-DEMOA-小热表autovacuum过频致单条update.md#现场",
+   "case": "S2-20250224-DEMOA-小热表autovacuum过频致单条update"
   },
   {
    "src": {
@@ -620,8 +620,8 @@ window.KB = {
     "label": "小热表默认阈值下 autovacuum 过频,cancel 与重试卡住 DML"
    },
    "rel": "caused_by",
-   "source": "cases/S2-20250224-CBST-小热表autovacuum过频致单条update.md#判断",
-   "case": "S2-20250224-CBST-小热表autovacuum过频致单条update"
+   "source": "cases/S2-20250224-DEMOA-小热表autovacuum过频致单条update.md#判断",
+   "case": "S2-20250224-DEMOA-小热表autovacuum过频致单条update"
   },
   {
    "src": {
@@ -635,13 +635,13 @@ window.KB = {
     "label": "表级调大 autovacuum_vacuum_threshold 至 5 万"
    },
    "rel": "handled_by",
-   "source": "cases/S2-20250224-CBST-小热表autovacuum过频致单条update.md#处置",
-   "case": "S2-20250224-CBST-小热表autovacuum过频致单条update"
+   "source": "cases/S2-20250224-DEMOA-小热表autovacuum过频致单条update.md#处置",
+   "case": "S2-20250224-DEMOA-小热表autovacuum过频致单条update"
   },
   {
    "src": {
     "kind": "case",
-    "id": "case:S1-20250314-CBST-批量大事务致WALWriteLock等待冲高TP",
+    "id": "case:S1-20250314-DEMOA-批量大事务致WALWriteLock等待冲高TP",
     "label": "批量大事务致 WALWriteLock 等待冲高 TPS 跌六成"
    },
    "dst": {
@@ -650,8 +650,8 @@ window.KB = {
     "label": "WALWriteLock 等待冲高,联机 TPS 跌六成"
    },
    "rel": "exhibits",
-   "source": "cases/S1-20250314-CBST-批量大事务致WALWriteLock等待冲高TP.md#现场",
-   "case": "S1-20250314-CBST-批量大事务致WALWriteLock等待冲高TP"
+   "source": "cases/S1-20250314-DEMOA-批量大事务致WALWriteLock等待冲高TP.md#现场",
+   "case": "S1-20250314-DEMOA-批量大事务致WALWriteLock等待冲高TP"
   },
   {
    "src": {
@@ -665,8 +665,8 @@ window.KB = {
     "label": "批量单事务 20 万行提交时 WAL 刷盘串行,synchronous_commit=on 每次提交等 fsync"
    },
    "rel": "caused_by",
-   "source": "cases/S1-20250314-CBST-批量大事务致WALWriteLock等待冲高TP.md#判断",
-   "case": "S1-20250314-CBST-批量大事务致WALWriteLock等待冲高TP"
+   "source": "cases/S1-20250314-DEMOA-批量大事务致WALWriteLock等待冲高TP.md#判断",
+   "case": "S1-20250314-DEMOA-批量大事务致WALWriteLock等待冲高TP"
   },
   {
    "src": {
@@ -680,13 +680,13 @@ window.KB = {
     "label": "拆批到 5000 行/事务,变更窗口内 synchronous_commit 临时设为 local"
    },
    "rel": "handled_by",
-   "source": "cases/S1-20250314-CBST-批量大事务致WALWriteLock等待冲高TP.md#处置",
-   "case": "S1-20250314-CBST-批量大事务致WALWriteLock等待冲高TP"
+   "source": "cases/S1-20250314-DEMOA-批量大事务致WALWriteLock等待冲高TP.md#处置",
+   "case": "S1-20250314-DEMOA-批量大事务致WALWriteLock等待冲高TP"
   },
   {
    "src": {
     "kind": "case",
-    "id": "case:S2-20250405-CBST-报表全表扫描挤缓存致命中率低",
+    "id": "case:S2-20250405-DEMOA-报表全表扫描挤缓存致命中率低",
     "label": "报表全表扫描挤缓存致命中率低"
    },
    "dst": {
@@ -695,8 +695,8 @@ window.KB = {
     "label": "缓存命中率低,报表时段 blks_read 冲高"
    },
    "rel": "exhibits",
-   "source": "cases/S2-20250405-CBST-报表全表扫描挤缓存致命中率低.md#现场",
-   "case": "S2-20250405-CBST-报表全表扫描挤缓存致命中率低"
+   "source": "cases/S2-20250405-DEMOA-报表全表扫描挤缓存致命中率低.md#现场",
+   "case": "S2-20250405-DEMOA-报表全表扫描挤缓存致命中率低"
   },
   {
    "src": {
@@ -710,8 +710,8 @@ window.KB = {
     "label": "报表 SQL 全表扫描把联机热点页挤出缓存"
    },
    "rel": "caused_by",
-   "source": "cases/S2-20250405-CBST-报表全表扫描挤缓存致命中率低.md#判断",
-   "case": "S2-20250405-CBST-报表全表扫描挤缓存致命中率低"
+   "source": "cases/S2-20250405-DEMOA-报表全表扫描挤缓存致命中率低.md#判断",
+   "case": "S2-20250405-DEMOA-报表全表扫描挤缓存致命中率低"
   },
   {
    "src": {
@@ -725,13 +725,13 @@ window.KB = {
     "label": "报表 SQL 迁到只读实例,shared_buffers 不因命中率调整"
    },
    "rel": "handled_by",
-   "source": "cases/S2-20250405-CBST-报表全表扫描挤缓存致命中率低.md#处置",
-   "case": "S2-20250405-CBST-报表全表扫描挤缓存致命中率低"
+   "source": "cases/S2-20250405-DEMOA-报表全表扫描挤缓存致命中率低.md#处置",
+   "case": "S2-20250405-DEMOA-报表全表扫描挤缓存致命中率低"
   },
   {
    "src": {
     "kind": "case",
-    "id": "case:S2-20250812-CBMS-两过程更新顺序相反致死锁频发",
+    "id": "case:S2-20250812-DEMOB-两过程更新顺序相反致死锁频发",
     "label": "两过程更新顺序相反致死锁频发"
    },
    "dst": {
@@ -740,8 +740,8 @@ window.KB = {
     "label": "死锁频发,deadlocks 每天增加十几次"
    },
    "rel": "exhibits",
-   "source": "cases/S2-20250812-CBMS-两过程更新顺序相反致死锁频发.md#现场",
-   "case": "S2-20250812-CBMS-两过程更新顺序相反致死锁频发"
+   "source": "cases/S2-20250812-DEMOB-两过程更新顺序相反致死锁频发.md#现场",
+   "case": "S2-20250812-DEMOB-两过程更新顺序相反致死锁频发"
   },
   {
    "src": {
@@ -755,8 +755,8 @@ window.KB = {
     "label": "两个存储过程更新 customer/credit_limit 顺序相反"
    },
    "rel": "caused_by",
-   "source": "cases/S2-20250812-CBMS-两过程更新顺序相反致死锁频发.md#判断",
-   "case": "S2-20250812-CBMS-两过程更新顺序相反致死锁频发"
+   "source": "cases/S2-20250812-DEMOB-两过程更新顺序相反致死锁频发.md#判断",
+   "case": "S2-20250812-DEMOB-两过程更新顺序相反致死锁频发"
   },
   {
    "src": {
@@ -766,17 +766,17 @@ window.KB = {
    },
    "dst": {
     "kind": "action",
-    "id": "action:统一多表更新顺序为客户表额度表",
-    "label": "统一多表更新顺序为客户表→额度表"
+    "id": "action:统一多表更新顺序为顾客表额度表",
+    "label": "统一多表更新顺序为顾客表→额度表"
    },
    "rel": "handled_by",
-   "source": "cases/S2-20250812-CBMS-两过程更新顺序相反致死锁频发.md#处置",
-   "case": "S2-20250812-CBMS-两过程更新顺序相反致死锁频发"
+   "source": "cases/S2-20250812-DEMOB-两过程更新顺序相反致死锁频发.md#处置",
+   "case": "S2-20250812-DEMOB-两过程更新顺序相反致死锁频发"
   },
   {
    "src": {
     "kind": "case",
-    "id": "case:S2-20250908-CBST-灌数未ANALYZE计划跳变致CPU打满",
+    "id": "case:S2-20250908-DEMOA-灌数未ANALYZE计划跳变致CPU打满",
     "label": "灌数未 ANALYZE 计划跳变致 CPU 打满"
    },
    "dst": {
@@ -785,8 +785,8 @@ window.KB = {
     "label": "CPU 占 DB time 84% 以上,主机 CPU 打满"
    },
    "rel": "exhibits",
-   "source": "cases/S2-20250908-CBST-灌数未ANALYZE计划跳变致CPU打满.md#现场",
-   "case": "S2-20250908-CBST-灌数未ANALYZE计划跳变致CPU打满"
+   "source": "cases/S2-20250908-DEMOA-灌数未ANALYZE计划跳变致CPU打满.md#现场",
+   "case": "S2-20250908-DEMOA-灌数未ANALYZE计划跳变致CPU打满"
   },
   {
    "src": {
@@ -800,8 +800,8 @@ window.KB = {
     "label": "灌数后未 analyze,计划从 hash join 跳变为 nested loop"
    },
    "rel": "caused_by",
-   "source": "cases/S2-20250908-CBST-灌数未ANALYZE计划跳变致CPU打满.md#判断",
-   "case": "S2-20250908-CBST-灌数未ANALYZE计划跳变致CPU打满"
+   "source": "cases/S2-20250908-DEMOA-灌数未ANALYZE计划跳变致CPU打满.md#判断",
+   "case": "S2-20250908-DEMOA-灌数未ANALYZE计划跳变致CPU打满"
   },
   {
    "src": {
@@ -815,8 +815,8 @@ window.KB = {
     "label": "ANALYZE 相关表使计划回到 hash join,不扩 CPU 不调 work_mem"
    },
    "rel": "handled_by",
-   "source": "cases/S2-20250908-CBST-灌数未ANALYZE计划跳变致CPU打满.md#处置",
-   "case": "S2-20250908-CBST-灌数未ANALYZE计划跳变致CPU打满"
+   "source": "cases/S2-20250908-DEMOA-灌数未ANALYZE计划跳变致CPU打满.md#处置",
+   "case": "S2-20250908-DEMOA-灌数未ANALYZE计划跳变致CPU打满"
   }
  ]
 };

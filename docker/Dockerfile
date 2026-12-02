@@ -8,6 +8,11 @@ FROM python:3.12-slim-bookworm AS base
 ARG OPENCODE_VERSION
 ARG TARGETARCH
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 TZ=Asia/Shanghai LANG=C.UTF-8
+# 关闭 opencode 运行时联网安装插件依赖(2026-12-02,v1.5.7):opencode 1.18.27 每次建项目实例都会在后台用进程内的
+# npm 安装 @opencode-ai/plugin 并做依赖审计;能连上 npm 仓库时内存冲高数百 MB、事件循环卡住数十秒(槽位被 OOM /
+# 健康检查重启)。我们不用 opencode 插件:只用本地缓存(没有缓存就立即放弃,日志里一条 WARN),不审计。
+# 鲲鹏沙箱的 systemd 服务拿不到镜像 ENV,启动器 docker/fuyao.py 的 _IMAGE_ENV 补同一份(守卫测试核对)。
+ENV npm_config_offline=true npm_config_audit=false npm_config_fund=false npm_config_update_notifier=false
 # upgrade:基础镜像里 libpcre2 / liblzma 等有 deb12u 安全更新,构建时一并拿到(trivy 记录见 docs/security/)
 RUN apt-get update && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates curl ripgrep git tzdata \

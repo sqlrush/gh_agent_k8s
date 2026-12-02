@@ -123,6 +123,11 @@ opencode 的 bash 规则是「最后一条匹配的生效」，管道、`&&`、`
 令牌、密钥、客户地址、`auth.json`、任何会话数据。`share` 在渲染的配置里固定为 `disabled`。
 
 ## 两个镜像的差异
+**关闭 opencode 运行时联网安装插件依赖**（v1.5.7 起）：镜像 ENV 带 `npm_config_offline=true`、`npm_config_audit=false`
+（另有 `npm_config_fund=false`、`npm_config_update_notifier=false`），鲲鹏沙箱由启动器补给 systemd 服务。opencode 每次启动时
+原本会在后台从 npm 仓库下载并安装插件依赖，能连上仓库时内存明显冲高、对话短暂无响应；我们不使用 opencode 插件，所以只用本地缓存、
+不联网，日志里每次启动会有一条 `background dependency install failed`，属正常。平台不要覆盖这几个变量。
+
 
 | | runtime | kb-import |
 |---|---|---|

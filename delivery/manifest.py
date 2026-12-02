@@ -88,7 +88,7 @@ COMMON = {
     "diag": (
         "access.py", "catalog_scope.py", "cli.py", "exec_db.py", "explain_actual.py", "guc_policy.py", "kbsection.py",
         "kernel_funcs.py",
-        "limits.py", "lockmodes.py", "plantree.py", "proc_locate.py", "proc_source.py", "proccall.py", "procname.py",
+        "limits.py", "lockmodes.py", "plankind.py", "plantree.py", "proc_locate.py", "proc_source.py", "proccall.py", "procname.py",
         "rewrite_cost.py", "rewritediff.py",
         "schema_infer.py", "search_path.py", "sqlpair.py",
         "spillnote.py", "sqlnotfound.py", "sqlqualify.py", "sqlrefs.py", "sysdict.py", "sysobjects.py",

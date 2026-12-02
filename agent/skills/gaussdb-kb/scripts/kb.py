@@ -186,11 +186,14 @@ def _pending(kb: pathlib.Path) -> list[str]:
 def health_dict(kb: pathlib.Path, status, file_warnings: list, readonly: bool) -> dict:
     """大盘知识库页的数据形状。文本输出与它同源,一份定义。"""
     from common.kb import inbox as kbinbox
+    from common.kb import syncstatus as kbsync
     return {
         "status": dict(status.__dict__),
         "readonly": readonly,
         "inbox": str(kbinbox.inbox_dir(kb)),
         "upload": kbinbox.upload_hint(),            # 网关管理的部署才有(GSDB_KB_UPLOAD_PAGE);只装技能包的环境为空
+        # 鲲鹏沙箱(Fuyao)里知识库经后台同步进出 NAS:导入环境说发布、诊断环境说同步(1.5.7);别的部署为空
+        "sync": kbsync.health_lines(kbsync.load(), kb),
         "file_warnings": list(file_warnings),
         "index_state": indexer.read_state(kb) or {},
         "pending": _pending(kb),
@@ -248,6 +251,8 @@ def cmd_health(args: argparse.Namespace) -> int:
         print(f"收件目录  : {d['inbox']}(用户要导入自己电脑上的文件时,先上传到这里再 ingest)")
         if d.get("upload"):
             print(f"上传入口  : {d['upload']}")
+        for line in d["sync"]:
+            print(line)
         try:
             legacy = kbconfig.load(kb).store.legacy_pg
         except kbconfig.KbConfigError:

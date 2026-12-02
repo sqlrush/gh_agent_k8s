@@ -3,6 +3,8 @@
 
 opencode 1.18.27 每次建项目实例(第一个请求时)都会在后台用进程内的 npm 安装 @opencode-ai/plugin 并做依赖审计;
 能连上 npm 仓库时内存冲高数百 MB、事件循环卡住数十秒。镜像用 npm_config_offline=true / npm_config_audit=false 关掉。
+网络策略挡不住:npm 仓库走 443,模型服务在公网时出站要放行 443 到公网(演练环境的 pool-policy 就是 0.0.0.0/0:443),
+按域名放行 443 或配了出公网的代理也一样能连上 —— 所以以镜像里的 ENV 为准,这个脚本核对它在镜像里确实生效。
 
 做法:在镜像里起真的 opencode(配置用 podctl 渲染,模型地址指向不存在的端口 —— 不调模型、不花钱),发一次
 GET /session 建项目实例,然后每秒记一次内存与 /global/health 耗时。核对五件事:

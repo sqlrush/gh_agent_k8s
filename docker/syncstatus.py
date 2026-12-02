@@ -15,7 +15,10 @@
    "kb": {"op": "publish" | "pull", "at", "ok", "result", "version", "published_at", "last_ok_at", "pending",
           "error", "fails", "since", "skipped_names", "file_errors", "reindex_since",
           "conflicts": {"count", "dir", "at"}},
-   "lease": "held" | "lost", "writeback": {"at", "ok", "error"}}
+   "lease": "held" | "lost", "writeback": {"at", "ok", "error"},
+   "history": [{"at", "op", "result", "version", "error", "server_version"}, ...最近 HISTORY 条]}
+kb 里另有:server(已发布那份的摘要:version、published_at、counts 各目录文件数、recent 最近几次发布的工号与版本)、
+pending_files(没发布出去的文件,最多 50 个)、requested_at / served_at(kb.py sync-now 的请求与受理时刻)。
 result:published / merged(合并后发布)/ unchanged / refreshed(没有要发的,取到了别人发布的)/
        locked(正在导入,暂缓)/ busy(收尾正在发)/ stale(合并了几轮仍晚一步)/ pulled / failed。
 reindex_since:合并进来别人内容的时刻;本地检索索引(index/state.json)比它旧就提示重建。
@@ -34,6 +37,9 @@ DIR = "/run/gsdb-status"
 NAME = "kb-sync.json"
 ENV = "GSDB_KB_SYNC_STATUS"
 SCHEMA = 1
+HISTORY = 12
+REQUEST = ".kb-sync-now"          # kb.py sync-now 的请求文件,放在 agent 能写的数据目录下(见 fuyao._Loop._requested)
+REQUEST_ENV = "GSDB_KB_SYNC_REQUEST"
 
 
 def path() -> str:
@@ -71,7 +77,7 @@ class Status:
 
     def __init__(self, kind: str, clock: Callable[[], float] = time.time, log: Callable[[str], None] = print):
         self.clock, self.log = clock, log
-        self.data = {"v": SCHEMA, "kind": kind, "updated_at": 0.0, "kb": {}, "lease": "held", "writeback": {}}
+        self.data = {"v": SCHEMA, "kind": kind, "updated_at": 0.0, "kb": {}, "lease": "held", "writeback": {}, "history": []}
         self._warned = False
 
     def resume(self, where: Optional[str] = None) -> None:
@@ -82,10 +88,16 @@ class Status:
         except (OSError, ValueError):
             return
         if isinstance(old, dict) and old.get("v") == SCHEMA and old.get("kind") == self.data["kind"]:
-            self.data = dict(self.data, kb=dict(old.get("kb") or {}), writeback=dict(old.get("writeback") or {}))
+            self.data = dict(self.data, kb=dict(old.get("kb") or {}), writeback=dict(old.get("writeback") or {}),
+                             history=list(old.get("history") or [])[-HISTORY:])
 
     def _with(self, **kw) -> None:
         self.data = dict(self.data, updated_at=self.clock(), **kw)
+
+    def _event(self, kb: dict) -> list:
+        ev = {k: kb.get(k) for k in ("at", "op", "result", "version", "error")}
+        ev["server_version"] = (kb.get("server") or {}).get("version")
+        return (list(self.data.get("history") or []) + [ev])[-HISTORY:]
 
     def kb_done(self, op: str, out: Mapping[str, object]) -> None:
         now, prev = self.clock(), self.data["kb"]
@@ -97,6 +109,8 @@ class Status:
                   file_errors=int(out.get("failed") or 0) if op == "pull" else 0)
         if out.get("version") is not None:
             kb["version"] = out["version"]
+        elif out.get("at_version") is not None:
+            kb["version"] = out["at_version"]           # 没发新版本(没改动 / 合并后已一致):手上就是这一版
         if out.get("published_at"):
             kb["published_at"] = out["published_at"]
         elif result in ("published", "merged"):
@@ -110,13 +124,27 @@ class Status:
             kb["conflicts"] = {"count": len(out["conflicts"]), "dir": str(out.get("conflict_dir") or ""), "at": now}
         if out.get("reindex_since"):
             kb["reindex_since"] = out["reindex_since"]
-        self._with(kb=kb)
+        if out.get("server"):
+            kb["server"] = out["server"]
+        if "pending_files" in out:
+            kb["pending_files"] = list(out["pending_files"])
+        self._with(kb=kb, history=self._event(kb))
 
-    def kb_failed(self, op: str, exc: BaseException) -> None:
+    def kb_failed(self, op: str, exc: BaseException, pending: Optional[tuple] = None) -> None:
         now, prev = self.clock(), self.data["kb"]
         kb = dict(prev, op=op, at=now, result="failed", ok=False, error=brief(exc),
                   fails=int(prev.get("fails") or 0) + 1, since=prev.get("since") or now)
-        self._with(kb=kb)
+        if pending is not None:
+            kb.update(pending=pending[0], pending_files=list(pending[1]))
+        self._with(kb=kb, history=self._event(kb))
+
+    def server_seen(self, summary: Mapping[str, object]) -> None:
+        """没有发布 / 合并、只看了一眼服务端清单(导入环境本地没改动时):记下已发布那份的样子,不进历史。"""
+        self._with(kb=dict(self.data["kb"], server=dict(summary)))
+
+    def request_served(self) -> None:
+        """kb.py sync-now 的请求被受理了(这一拍马上同步);kb.py sync-now 等 kb.at 晚于它就是做完了。"""
+        self._with(kb=dict(self.data["kb"], served_at=self.clock()))
 
     def lease_lost(self) -> None:
         self._with(lease="lost")

@@ -21,6 +21,7 @@ import base64
 import json
 import os
 import pathlib
+import stat
 import subprocess
 import sys
 import time
@@ -28,6 +29,7 @@ import urllib.error
 import urllib.request
 from typing import Callable, Dict, List, Mapping, Optional
 
+import fdtree
 import remotesync as rs
 import sbxtoken
 import syncstatus
@@ -127,7 +129,8 @@ def agent_env(env: Mapping[str, str], kind: str) -> Dict[str, str]:
         "MODEL_PROXY_URL": "http://127.0.0.1:4099/model",          # 与按需模式的 Pod 模板相同
         "GRMP_PROXY_SOCKET": "/run/credproxy/credproxy.sock",
         "REPORTS_TOKEN": env.get("GSDB_REPORTS_TOKEN", ""),
-        syncstatus.ENV: syncstatus.path(),                       # kb.py health 与大盘读知识库同步的状态
+        syncstatus.ENV: syncstatus.path(),                       # kb.py health / sync-check 与大盘读知识库同步的状态
+        syncstatus.REQUEST_ENV: os.path.join(DATA, syncstatus.REQUEST),   # kb.py sync-now:请后台同步马上做一轮
     })
     if kind == "kb-import":
         out.update({"KB_CLIP_RECEIVER": "1", "AGENT_ROLE": "kb-import", "GSDB_KB_INBOX": KB + "/inbox/uploads"})
@@ -295,7 +298,29 @@ class _Loop:
         self.lease_lost = False
         self.said: Dict[str, str] = {}
 
+    def _requested(self) -> bool:
+        """kb.py sync-now 留下的请求文件(agent 能写的数据目录下一个固定名字)。只认「立即同步一次」这一个动作:
+        不读内容、不带参数;按目录描述符 lstat 一下、删掉,不跟随链接;不是普通文件(目录、链接)一律不认。"""
+        try:
+            dfd = fdtree.open_root(DATA)
+        except OSError:
+            return False
+        try:
+            st = os.stat(syncstatus.REQUEST, dir_fd=dfd, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            os.unlink(syncstatus.REQUEST, dir_fd=dfd)
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(dfd)
+
     def tick(self, now: float) -> None:
+        if self._requested():
+            self.last["kb"] = 0.0                    # 这一拍马上做知识库那一步
+            self.status.request_served()
+            log("收到 kb.py sync-now 的请求:马上同步一轮")
         self._step("lease", lambda: self._lease(now))
         if not self.lease_lost and now - self.last["sync"] >= SYNC_S:
             self._step("sync", lambda: self._writeback(now))
@@ -321,7 +346,13 @@ class _Loop:
                 log("%s 这一轮失败,下一轮再试:%s" % (_LABELS[name], msg))
                 self.said[name] = msg
             if name == "kb":
-                self.status.kb_failed("publish" if self.kind == "kb-import" else "pull", exc)
+                pending = None
+                if self.kind == "kb-import":
+                    try:
+                        pending = rs.kb_pending_list(KB, KB_STATE)
+                    except Exception:                # noqa: BLE001 —— 列不出来就不列
+                        pending = None
+                self.status.kb_failed("publish" if self.kind == "kb-import" else "pull", exc, pending)
             elif name == "sync":
                 self.status.writeback_failed(exc)
 
@@ -354,6 +385,8 @@ class _Loop:
         if out.get("skipped") == "unchanged":
             # 本地没有要发的:顺带把别的管理员发布的新内容并进来,每位管理员看到的知识库不越走越远(1.5.7)
             got = rs.kb_refresh(self.client, KB, KB_STATE, owner=self.owner)
+            if got.get("server") and got.get("skipped"):
+                self.status.server_seen(got["server"])
             if not got.get("skipped"):
                 self.status.kb_done("refresh", got)
                 log("已取到别的管理员发布的知识库 v%s(新取 %d、删除 %d)%s" % (got.get("version"), got.get("fetched", 0),

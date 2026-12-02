@@ -296,6 +296,52 @@ def cmd_health(args: argparse.Namespace) -> int:
     return 2 if d["pending"] else 0
 
 
+# ---------------------------------------------------------------- sync-check / sync-now(1.5.7)
+
+def cmd_sync_check(args: argparse.Namespace) -> int:
+    """「导入成功了,大盘 / 诊断环境里却看不到」:一条命令查到问题出在哪一步、原因、怎么修(只读)。"""
+    from common.kb import synccheck
+    kb = kbconfig.resolve_kb_dir(args.kb)
+    if not kb.is_dir():
+        raise KbError(f"KB 目录不存在:{kb}")
+    code, lines = synccheck.run(kb, readonly=not os.access(kb, os.W_OK))
+    print("\n".join(lines))
+    return code
+
+
+def cmd_sync_now(args: argparse.Namespace) -> int:
+    """鲲鹏沙箱:请后台同步马上做一轮(导入环境发布或合并,诊断环境拉取),做完报结果。"""
+    from common.kb import synccheck
+    code, lines = synccheck.sync_now()
+    print("\n".join(lines))
+    return code
+
+
+def cmd_sync_log(args: argparse.Namespace) -> int:
+    """导入环境(鲲鹏沙箱):同步服务最近的日志(令牌、口令已打码)。"""
+    from common.kb import syncadmin
+    code, lines = syncadmin.log_cmd()
+    print("\n".join(lines))
+    return code
+
+
+def cmd_sync_restart(args: argparse.Namespace) -> int:
+    """导入环境(鲲鹏沙箱):重启后台同步服务。"""
+    from common.kb import syncadmin
+    code, lines = syncadmin.restart_cmd()
+    print("\n".join(lines))
+    return code
+
+
+def cmd_sync_restore(args: argparse.Namespace) -> int:
+    """从冲突备份(inbox/sync-conflicts/)里把一个文件或整批换回原位置;现版本另存。"""
+    from common.kb import syncadmin
+    kb = kbconfig.resolve_kb_dir(args.kb)
+    code, lines = syncadmin.restore(kb, args.target)
+    print("\n".join(lines))
+    return code
+
+
 # ---------------------------------------------------------------- main
 
 def build_parser() -> argparse.ArgumentParser:
@@ -318,6 +364,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kb")
     p.add_argument("--json", action="store_true", help="按大盘的数据形状输出 JSON")
     p.set_defaults(func=cmd_health)
+
+    p = sub.add_parser("sync-check", help="自查:导入的内容为什么在大盘 / 诊断环境里看不到 —— 出在哪一步、原因、怎么修(只读)")
+    p.add_argument("--kb")
+    p.set_defaults(func=cmd_sync_check)
+
+    p = sub.add_parser("sync-now", help="鲲鹏沙箱:请后台同步马上做一轮(导入环境发布,诊断环境拉取),做完报结果")
+    p.set_defaults(func=cmd_sync_now)
+
+    p = sub.add_parser("sync-log", help="导入环境(鲲鹏沙箱):同步服务最近的日志(令牌、口令已打码)")
+    p.set_defaults(func=cmd_sync_log)
+
+    p = sub.add_parser("sync-restart", help="导入环境(鲲鹏沙箱):重启后台同步服务")
+    p.set_defaults(func=cmd_sync_restart)
+
+    p = sub.add_parser("sync-restore", help="从冲突备份 inbox/sync-conflicts/ 里把一个文件或整批换回原位置(现版本另存)")
+    p.add_argument("target", help="冲突备份里的批次目录或文件(kb.py sync-check 的「同步冲突」行里有路径)")
+    p.add_argument("--kb")
+    p.set_defaults(func=cmd_sync_restore)
 
     p = sub.add_parser("search", help="检索知识库(errata 优先;不含已废止条款)")
     p.add_argument("keyword")

@@ -44,7 +44,7 @@ GENERATED_MARK = "> 由 `kb.py index` 生成,勿手工编辑"
 #   "reindex_since": 合并 / 恢复进来别人内容的时刻(本地检索索引比它旧就该重建)}。本地相对基线的差 = 还没发布的改动。
 
 def _kb_skip(rel: str) -> bool:
-    return rel in (KB_LOCK, ".kb-version")
+    return rel in (KB_LOCK, ".kb-version", ".kb-publish-log")
 
 
 def _kb_skip_dir(rel: str) -> bool:
@@ -67,6 +67,24 @@ def _local(kfd: int) -> Tuple[Dict[str, List[int]], List[str]]:
     return {rel: v for rel, v in m.items() if _utf8(rel)}, bad
 
 
+PENDING_LIST = 50                         # 状态文件里最多列这么多个没发布的文件(kb.py sync-check 照列,其余只给个数)
+
+
+def _server_summary(man: dict) -> dict:
+    """服务端那份(已发布的)摘要:版本、发布时刻、各顶层目录的文件数、最近几次发布(工号、版本;只有导入环境拿得到)。"""
+    counts: Dict[str, int] = {}
+    for rel in man.get("files") or {}:
+        top = rel.split("/", 1)[0] if "/" in rel else "."
+        counts[top] = counts.get(top, 0) + 1
+    recent = [{"v": d.get("v"), "user": d.get("user"), "at": d.get("at")} for d in (man.get("recent") or [])
+              if isinstance(d, dict)]
+    return {"version": man.get("version", 0), "published_at": man.get("published_at"), "counts": counts, "recent": recent}
+
+
+def _pending_list(changed: List[str], removed: List[str]) -> List[str]:
+    return (changed + ["%s(删除)" % r for r in removed])[:PENDING_LIST]
+
+
 def _diff(cur: Dict[str, List[int]], base: Dict[str, List[int]]) -> Tuple[List[str], List[str]]:
     changed = sorted(rel for rel, m in cur.items() if base.get(rel) != m)
     removed = sorted(rel for rel in base if rel not in cur and not rel.startswith(KB_DOCSETS + "/") and _utf8(rel))
@@ -83,16 +101,21 @@ def kb_locked(kb_dir: str, now: Optional[float] = None) -> bool:
 
 def kb_pending(kb_dir: str, state_path: str) -> int:
     """本地还没发布出去的改动(改过 / 新加 / 删掉的文件数)。没有同步记录时返回 0。"""
+    return kb_pending_list(kb_dir, state_path)[0]
+
+
+def kb_pending_list(kb_dir: str, state_path: str) -> Tuple[int, List[str]]:
+    """(没发布的改动数, 前 PENDING_LIST 个文件)。没有同步记录时 (0, [])。"""
     state = _read_json(state_path)
     if "local" not in state or not os.path.isdir(kb_dir):
-        return 0
+        return 0, []
     kfd = fdtree.open_root(kb_dir)
     try:
         cur, _bad = _local(kfd)
     finally:
         os.close(kfd)
     changed, removed = _diff(cur, state.get("local") or {})
-    return len(changed) + len(removed)
+    return len(changed) + len(removed), _pending_list(changed, removed)
 
 
 @contextlib.contextmanager
@@ -235,7 +258,8 @@ def kb_pull(client: Client, kb_dir: str, state_path: str, writable_by: Optional[
     _write_json(state_path, {"version": man.get("version", 0), "server": record, "local": local,
                              "published_at": man.get("published_at")})
     return {"version": man.get("version", 0), "fetched": len(got), "removed": len(gone) - len(left),
-            "failed": len(need) - len(got) + len(left), "errors": errors[:5], "published_at": man.get("published_at")}
+            "failed": len(need) - len(got) + len(left), "errors": errors[:5], "published_at": man.get("published_at"),
+            "server": _server_summary(man)}
 
 
 def _publish_once(client: Client, kfd: int, state_path: str) -> dict:
@@ -244,7 +268,7 @@ def _publish_once(client: Client, kfd: int, state_path: str) -> dict:
     changed, removed = _diff(cur, state.get("local") or {})
     extra = {"skipped_names": len(bad)} if bad else {}
     if not changed and not removed:
-        return dict(extra, skipped="unchanged", pending=0)
+        return dict(extra, skipped="unchanged", pending=0, pending_files=[])
     tmpdir = os.path.join(os.path.dirname(state_path), TMP_DIR)
     os.makedirs(tmpdir, mode=0o700, exist_ok=True)
     fd, tar_path = tempfile.mkstemp(dir=tmpdir, suffix=".tar.gz")
@@ -258,14 +282,16 @@ def _publish_once(client: Client, kfd: int, state_path: str) -> dict:
     finally:
         os.unlink(tar_path)
     if code == 409:
-        return dict(extra, stale=True, server_version=out.get("version"), pending=len(changed) + len(removed))
+        return dict(extra, stale=True, server_version=out.get("version"), pending=len(changed) + len(removed),
+                    pending_files=_pending_list(changed, removed))
     if code != 200:
         raise StateError("状态服务发布知识库回了 %d:%s" % (code, out.get("error")), brief="状态服务返回 %d" % code)
     c2, man = client.get_json("/v1/kb/manifest")
     _write_json(state_path, {"version": out["version"], "server": (man.get("files") or {}) if c2 == 200 else {},
                              "local": cur, "published_at": man.get("published_at") if c2 == 200 else time.time(),
                              "reindex_since": state.get("reindex_since")})
-    return dict(extra, version=out["version"], published=len(changed), removed=len(removed), pending=0)
+    done = dict(extra, version=out["version"], published=len(changed), removed=len(removed), pending=0, pending_files=[])
+    return dict(done, server=_server_summary(man)) if c2 == 200 else done
 
 
 def kb_publish(client: Client, kb_dir: str, state_path: str, owner: Optional[Tuple[int, int]] = None,
@@ -279,7 +305,8 @@ def kb_publish(client: Client, kb_dir: str, state_path: str, owner: Optional[Tup
         if not got:
             return {"skipped": "busy"}
         if kb_locked(kb_dir):
-            return {"skipped": "locked", "pending": kb_pending(kb_dir, state_path)}
+            n, files = kb_pending_list(kb_dir, state_path)
+            return {"skipped": "locked", "pending": n, "pending_files": files}
         merges: List[dict] = []
         out: dict = {}
         for _ in range(PUBLISH_TRIES):
@@ -292,7 +319,7 @@ def kb_publish(client: Client, kb_dir: str, state_path: str, owner: Optional[Tup
                 break
             m = _merge(client, kb_dir, state_path, owner)
             if m.get("skipped"):                      # 导入命令刚占住了库:不合并,下一轮再说
-                out = {"skipped": "locked", "pending": out.get("pending", 0)}
+                out = {"skipped": "locked", "pending": out.get("pending", 0), "pending_files": out.get("pending_files", [])}
                 break
             merges.append(m)
         if merges:
@@ -300,12 +327,23 @@ def kb_publish(client: Client, kb_dir: str, state_path: str, owner: Optional[Tup
                        conflict_dir=next((m["conflict_dir"] for m in merges if m["conflict_dir"]), ""),
                        errors=[e for m in merges for e in m["errors"]][:5],
                        reindex=any(m.get("reindex") for m in merges))
+            if "server" not in out:
+                out = dict(out, server=merges[-1]["server"])     # 合并时看到的服务端那份(谁先发布到了 vN)
+        if out.get("stale"):
+            try:                                          # 仍晚一步:再看一眼服务端,说得出是谁发布到了第几版
+                out = dict(out, server=_server_summary(_manifest(client)))
+            except StateError:
+                pass
         return _with_reindex(out, state_path)
 
 
 def _with_reindex(out: dict, state_path: str) -> dict:
-    since = _read_json(state_path).get("reindex_since")
-    return dict(out, reindex_since=since) if since else out
+    """结果里带上这一轮之后手上的版本(at_version)与要重建索引的时刻(有的话)。"""
+    state = _read_json(state_path)
+    extra = {"at_version": state.get("version", 0)}
+    if state.get("reindex_since"):
+        extra["reindex_since"] = state["reindex_since"]
+    return dict(out, **extra)
 
 
 def kb_refresh(client: Client, kb_dir: str, state_path: str, owner: Optional[Tuple[int, int]] = None) -> dict:
@@ -318,7 +356,7 @@ def kb_refresh(client: Client, kb_dir: str, state_path: str, owner: Optional[Tup
             return {"skipped": "locked"}
         man = _manifest(client)
         if int(man.get("version") or 0) == int(_read_json(state_path).get("version") or 0):
-            return {"skipped": "current", "version": man.get("version", 0)}
+            return {"skipped": "current", "version": man.get("version", 0), "server": _server_summary(man)}
         return _with_reindex(_merge(client, kb_dir, state_path, owner, man=man), state_path)
 
 
@@ -501,7 +539,7 @@ def _merge_locked(client: Client, kfd: int, state_path: str, man: dict) -> dict:
     # 别人发布的内容文件进来(或删掉)了、或两边都重建过索引:本地的索引不再覆盖全部内容,要重建一次(reindex)
     return {"version": ver, "fetched": len(got), "removed": len(drop) - len(left), "kept_local": len(mine | mine_gone),
             "conflicts": conflicts, "conflict_dir": cdir, "errors": errors[:5],
-            "reindex": reindex}
+            "reindex": reindex, "server": _server_summary(man)}
 
 
 # -- 救回旧沙箱里没发布的改动(scripts/fuyao-kb-rescue-save.py 存的包)-------------------------------------------

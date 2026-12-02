@@ -773,6 +773,14 @@ curl -s -o /dev/null -w "HTTP %{http_code} %{time_total}s\n" \
    诊断环境的 `kb.py health` 有「知识库同步：… 已同步到 v<N>」，大盘知识库页顶部显示「最近发布」「本环境最近同步」。
    发布或同步断了，这两处会写明从什么时候起、原因（如「连不上状态服务」）、本地还有几个改动没发出去；
    两位管理员改了同一个文件时，以后发布的那位的版本为准，另一份存在导入环境知识库的 `inbox/sync-conflicts/<时间>-v<版本>/` 下（也会发布到 NAS），核对后删掉即可。
+7. 「导入成功了，大盘 / 诊断环境里却看不到」时，在导入环境或诊断环境里执行 `kb.py sync-check`（只读）：列出本环境知识库的数量、
+   按大盘规则不显示的条目及原因、已发布那份的版本与谁发布的（导入环境）、本地没发布出去的文件、最近几轮的结果、同步进程还在不在，
+   最后给出「问题出在哪一步、原因、能不能自己恢复、怎么修」。`kb.py sync-now` 请后台同步马上同步一轮并报结果。
+   导入环境(只给知识库管理员)另有 `kb.py sync-log`(同步服务日志)、`kb.py sync-restart`(重启同步服务)、`kb.py sync-restore`
+   (从 `inbox/sync-conflicts/` 换回文件),sync-check 也多一段同步服务详情(内部地址、目录照常显示,令牌、口令、密钥打码)。
+   要 root 的那几样经 sudo 调导入镜像里的 `/usr/local/sbin/gsdb-kb-admin`,`/etc/sudoers.d/gsdb-kb-admin` 只放行
+   `status`、`log`、`sync`、`restart-sync` 四条完整命令;诊断模板没有这个程序与规则。验收时在导入沙箱里 `sudo -l -U agent`
+   应只列出这四条(若平台模板另给了 agent 别的 sudo 权限,要去掉)。
 
 ### 8.6 报告页与剪藏
 

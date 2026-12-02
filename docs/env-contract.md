@@ -27,6 +27,7 @@
 | `KB_CLIP_RECEIVER` | 模板内置 | 导入容器 `1` | 模板 | entrypoint 据此在 4095 拉起剪藏接收（`podctl serve-clip`，`docker/clipd.py`）；诊断容器没有这个端口。v1.5.6 起同一个端口还收界面上传（与剪藏开没开无关） |
 | `KB_UPLOAD_MAX_MB` | 否 | 界面上传单个文件的上限，默认 `512`，范围 1–4096 | ConfigMap（agent-config，可不配） | 导入环境的上传接收（`docker/kbupload.py`）按它校验；写完磁盘还要剩 1 GB |
 | `GSDB_KB_UPLOAD_PAGE` | 模板内置 / 网关下发 | 导入环境 `/kb-import/upload` | 模板（K8s）、网关（Fuyao） | 有它 `kb.py health` 才在「收件目录」下写出「上传入口」；只装技能包、没有网关的环境不设 |
+| `GSDB_KB_SYNC_REQUEST` | 启动器设置 | 鲲鹏沙箱（Fuyao）里 `/data/.kb-sync-now` | 沙箱启动器 | `kb.py sync-now` 写这个请求文件，后台同步下一拍（5 秒内）马上同步一轮；只认「立即同步一次」，不读内容、不跟随链接。K8s 部署没有这一项 |
 | `GSDB_KB_SYNC_STATUS` | 启动器设置 | 鲲鹏沙箱（Fuyao）里 `/run/gsdb-status/kb-sync.json` | 沙箱启动器 | 知识库同步的状态文件（root 写、agent 只读）；`kb.py health` 与大盘知识库页据此显示发布 / 同步状态。K8s 部署没有这一项 |
 | `MODEL_PROXY_URL` | 模板内置 | `http://127.0.0.1:4099/model` | 模板 | opencode 经它访问模型（凭据代理）。不设时退回旧做法：`MODEL_BASE_URL` + `MODEL_API_KEY` 直接写进 `opencode.json`（只给不用 K8s 的单机演示） |
 | `GRMP_PROXY_SOCKET` | 模板内置 | `/run/credproxy/credproxy.sock` | 模板 | 技能脚本经这个套接字调中间件，不再要求本容器有 `GRMP_AUTH_TOKEN` |

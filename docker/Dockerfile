@@ -105,6 +105,13 @@ USER root
 RUN cd /opt/agent/config/opencode/skills && for d in gaussdb-*; do case "$d" in gaussdb-kb|gaussdb-kb-import|gaussdb-kb-init) ;; *) rm -rf "$d" ;; esac; done \
     && test "$(ls -d gaussdb-* | wc -l)" = "3"
 COPY --from=imgdeps /opt/imgdeps/ /usr/local/lib/python3.12/site-packages/
+# 鲲鹏沙箱导入环境给知识库管理员的四个固定运维动作(1.5.7,kb.py sync-* 经 sudo 调用;sudoers 只列四条完整命令)。
+# 诊断镜像没有;K8s 的导入容器没装 sudo、也禁止提权,用不上
+COPY docker/kbadmin.py /usr/local/sbin/gsdb-kb-admin
+COPY docker/sudoers-gsdb-kb-admin /etc/sudoers.d/gsdb-kb-admin
+RUN chown root:root /usr/local/sbin/gsdb-kb-admin /etc/sudoers.d/gsdb-kb-admin \
+    && chmod 0755 /usr/local/sbin/gsdb-kb-admin && chmod 0440 /etc/sudoers.d/gsdb-kb-admin \
+    && head -1 /usr/local/sbin/gsdb-kb-admin | grep -qx "#!/usr/local/bin/python3 -I"
 # 导入环境有自己的根提示词(角色、能力边界、写知识库的约束与诊断环境不同)
 COPY agent/AGENTS-kb-import.md /opt/agent/config/opencode/AGENTS.md
 RUN chmod 0644 /opt/agent/config/opencode/AGENTS.md && grep -q "知识库导入环境" /opt/agent/config/opencode/AGENTS.md

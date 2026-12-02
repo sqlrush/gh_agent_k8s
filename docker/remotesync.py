@@ -371,5 +371,10 @@ def kb_pending(kb_dir: str, state_path: str) -> int:
     return kbsync.kb_pending(kb_dir, state_path)
 
 
+def kb_pending_list(kb_dir: str, state_path: str) -> Tuple[int, List[str]]:
+    import kbsync
+    return kbsync.kb_pending_list(kb_dir, state_path)
+
+
 def cleanup_tmp(local_root: str) -> None:
     shutil.rmtree(os.path.join(local_root, TMP_DIR), ignore_errors=True)

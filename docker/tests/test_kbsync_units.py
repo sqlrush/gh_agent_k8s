@@ -150,7 +150,9 @@ def test_a_restart_pull_neither_overwrites_nor_swallows_unpublished_local_change
     a.write("cases/c1.md", "甲改过、还没发布")
     a.write("cases/a.md", "甲新导入、还没发布")
     (a.kb / rs.KB_LOCK).write_text("busy")               # 正在导入:这一轮不发布
-    assert a.publish() == {"skipped": "locked", "pending": 2}, "正在导入:不发,但说得出还有几个改动没发"
+    got = a.publish()
+    assert (got["skipped"], got["pending"], got["pending_files"]) == ("locked", 2, ["cases/a.md", "cases/c1.md"]), \
+        "正在导入:不发,但说得出还有哪几个改动没发"
     (a.kb / rs.KB_LOCK).unlink()
     b.write("cases/c1.md", "乙改过的案例一")
     b.write("cases/b.md", "乙的案例")
@@ -548,7 +550,9 @@ def test_an_import_sandbox_with_nothing_to_publish_takes_in_what_others_publishe
     assert a.publish()["skipped"] == "unchanged"
     out = rs.kb_refresh(a.client, str(a.kb), a.state)
     assert out["version"] == 1 and out["fetched"] == 1 and out["reindex"] is True and a.read("cases/b.md") == "乙的案例"
-    assert rs.kb_refresh(a.client, str(a.kb), a.state) == {"skipped": "current", "version": 1}
+    cur = rs.kb_refresh(a.client, str(a.kb), a.state)
+    assert (cur["skipped"], cur["version"], cur["server"]["recent"][-1]["user"]) == ("current", 1, "u2002"), \
+        "没变也带回已发布那份的摘要:谁发布到了第几版"
     (a.kb / rs.KB_LOCK).write_text("{}")
     b.write("cases/b2.md", "乙的第二个")
     b.publish()
@@ -634,3 +638,160 @@ def test_restore_refuses_while_an_import_is_running_and_changes_nothing(nas):
     with pytest.raises(rs.StateError):
         kbsync.restore_bundle(str(new.kb), new.state, bundle, wait_s=0)
     assert not (new.kb / "cases" / "x.md").exists()
+
+
+# ---------------------------------------------------------------- kb.py sync-check / sync-now 对着真跑的后台同步
+
+def _check(kb_dir, status_dir, readonly=False, me="u2001"):
+    sys.path.insert(0, str(_ROOT / "agent"))
+    from common.kb import syncstatus as reader
+    from common.kb import synccheck
+    os.environ["GSDB_USER_ID"] = me
+    try:
+        code, lines = synccheck.run(pathlib.Path(kb_dir), readonly=readonly, st=reader.load(str(status_dir / "kb-sync.json")),
+                                    mode="fuyao")
+    finally:
+        del os.environ["GSDB_USER_ID"]
+    text = "\n".join(lines)
+    for bad in ("127.0.0.1", "8090", "/v1/", "/var/lib", "Bearer"):
+        assert bad not in text, text
+    return code, text, text[text.index("== 结论"):]
+
+
+def _once():
+    return fuyao.syncloop(fuyao.read_env_file(fuyao.ROOT_ENV), once=True)
+
+
+def test_sync_check_explains_a_publish_that_keeps_losing_to_another_admin(sandbox, status_dir, monkeypatch):
+    root, data, _units, _up, _env = sandbox
+    other = Box(sandbox_base(root), root.parent, "u0099", "u0099")
+    other.pull()
+    real_merge = kbsync._merge
+
+    def merge_then_other_publishes(*a, **k):                # 另一位正连着发布:每次合并完,他又发了一版
+        got = real_merge(*a, **k)
+        _step(other, ["wiki/w%d.md" % time.time_ns()])
+        return got
+    monkeypatch.setattr(kbsync, "_merge", merge_then_other_publishes)
+    monkeypatch.setattr(kbsync, "PUBLISH_TRIES", 1)
+    _step(other, ["wiki/first.md"])
+    (data / "kb" / "cases" / "mine.md").write_text("本沙箱导入的案例", encoding="utf-8")
+    assert _once() == 0
+    code, text, concl = _check(data / "kb", status_dir)
+    assert code == 2 and "u0099 → v2" in text and "cases/mine.md" in text
+    assert "问题出在:发布" in concl and "u0099" in concl and "自动再合并" in concl
+    monkeypatch.setattr(kbsync, "_merge", real_merge)
+    monkeypatch.setattr(kbsync, "PUBLISH_TRIES", 3)
+    assert _once() == 0
+    code, text, concl = _check(data / "kb", status_dir)
+    assert "问题出在" not in concl and "导入环境这一侧没有问题" in concl and _nas(root, "cases/mine.md") == "本沙箱导入的案例"
+
+
+def test_sync_check_explains_a_lost_receipt_and_it_recovers(sandbox, status_dir, monkeypatch):
+    root, data, _units, _up, _env = sandbox
+    (data / "kb" / "cases" / "c9.md").write_text("新案例", encoding="utf-8")
+    real = rs.Client.upload
+
+    def drop_reply(self, *a, **k):
+        real(self, *a, **k)
+        raise rs.StateError("读应答超时", brief="连不上状态服务")
+    monkeypatch.setattr(rs.Client, "upload", drop_reply)
+    assert _once() == 0
+    code, text, concl = _check(data / "kb", status_dir)
+    assert code == 2 and "连不上状态服务" in concl and "每分钟自动重试" in concl and "cases/c9.md" in text
+    monkeypatch.setattr(rs.Client, "upload", real)
+    assert _once() == 0
+    code, _t, concl = _check(data / "kb", status_dir)
+    assert "问题出在" not in concl and "都已发布(v1" in concl, "回执丢了的那次其实发上去了:合并时认出来,不重复、不冲突"
+    assert "cases/c1.md" in concl or "大盘少的" in concl, "夹具里的 c1.md 不是合法案例:如实列在「大盘少的」里"
+
+
+def test_sync_check_spots_a_stopped_sync_process(sandbox, status_dir):
+    _root, data, _units, _up, _env = sandbox
+    assert _once() == 0
+    st = _status(status_dir)
+    (status_dir / "kb-sync.json").write_text(json.dumps(dict(st, updated_at=time.time() - 1800)), encoding="utf-8")
+    code, text, concl = _check(data / "kb", status_dir)
+    assert code == 2 and "问题出在:后台同步服务" in concl and "30 分钟" in text
+
+
+def test_sync_now_is_picked_up_at_once_and_reported(sandbox, status_dir, monkeypatch):
+    root, data, _units, _up, _env = sandbox
+    sys.path.insert(0, str(_ROOT / "agent"))
+    from common.kb import synccheck
+    env = fuyao.agent_env(fuyao.read_env_file(fuyao.ROOT_ENV), "kb-import")
+    assert env["GSDB_KB_SYNC_REQUEST"] == str(data / ".kb-sync-now")
+    monkeypatch.setenv("GSDB_KB_SYNC_REQUEST", env["GSDB_KB_SYNC_REQUEST"])
+    monkeypatch.setenv("GSDB_KB_SYNC_STATUS", str(status_dir / "kb-sync.json"))
+    loop = fuyao._Loop(rs.Client(sandbox_base(root), (pathlib.Path(fuyao.TOKEN_FILE)).read_text().strip()),
+                       "kb-import", (os.getuid(), os.getgid()), __import__("syncstatus").Status("kb-import", log=lambda m: None))
+    loop.tick(time.time())                                 # 刚发过一轮:不到 60 秒不会再发
+    (data / "kb" / "cases" / "now.md").write_text("马上要发的", encoding="utf-8")
+    code, lines = synccheck.sync_now(timeout_s=30, sleep=lambda s: loop.tick(time.time()))
+    assert code == 0 and "已发布 v1" in lines[0] and _nas(root, "cases/now.md") == "马上要发的"
+    assert not (data / ".kb-sync-now").exists()
+
+
+@pytest.mark.parametrize("shape", ["dir", "symlink"])
+def test_a_request_that_is_not_a_plain_file_is_ignored_and_not_followed(sandbox, status_dir, tmp_path, shape):
+    _root, data, _units, _up, _env = sandbox
+    victim = tmp_path / "victim"
+    victim.write_text("不能被删")
+    req = data / ".kb-sync-now"
+    if shape == "dir":
+        req.mkdir()
+    else:
+        req.symlink_to(victim)
+    loop = fuyao._Loop(None, "kb-import", (os.getuid(), os.getgid()), __import__("syncstatus").Status("kb-import"))
+    assert loop._requested() is False
+    assert victim.read_text() == "不能被删" and (req.is_dir() or req.is_symlink())
+
+
+@pytest.fixture()
+def diag(nas, monkeypatch):
+    """一台诊断沙箱(只拉取)。"""
+    root, base, tmp = nas
+    data, run, var = tmp / "ddata", tmp / "drun", tmp / "dvar"
+    data.mkdir()
+    var.mkdir()
+    for name, val in (("DATA", data), ("ME", data / "me"), ("KB", data / "kb"), ("RUN", run),
+                      ("TOKEN_FILE", run / "sandbox-token"), ("ROOT_ENV", run / "root.env"),
+                      ("AGENT_ENV", run / "agent.env"), ("VAR", var), ("KB_STATE", var / "kb-state.json"),
+                      ("RESERVE", var / "disk-reserve")):
+        monkeypatch.setattr(fuyao, name, str(val))
+    import syncstatus
+    monkeypatch.setattr(syncstatus, "DIR", str(tmp / "run-status"))
+    up = {"v": False}
+    monkeypatch.setattr(fuyao, "run_unit", lambda name, *a, **k: up.update(v=up["v"] or name == fuyao.UNIT_AGENT))
+    monkeypatch.setattr(fuyao, "active", lambda name: up["v"])
+    monkeypatch.setattr(fuyao, "healthy", lambda pw, timeout=3.0: up["v"])
+    env = {"GSDB_USER_ID": "u1001", "GSDB_KIND": "runtime", "GSDB_SANDBOX_ID": "sbx-d",
+           "GSDB_SANDBOX_TOKEN": sbxtoken.issue(KEY, "sbx-d", "u1001", "runtime"),
+           "GSDB_STATE_URL": base, "GSDB_CREDPROXY_URL": "http://10.0.0.9:8091", "OPENCODE_SERVER_PASSWORD": "pw",
+           "GSDB_AGENT_UID": str(OWNER[0]), "GSDB_AGENT_GID": str(OWNER[1]), "MODEL_ID": "m1"}
+    (root / "users" / "u1001").mkdir(parents=True)
+    assert fuyao.start(env) == 0
+    yield root, data, base, tmp
+
+
+def test_sync_check_on_the_diagnosis_side_shows_it_lagging_behind(diag, monkeypatch):
+    root, data, base, tmp = diag
+    status_dir = tmp / "run-status"
+    imp = Box(base, tmp, "imp", "u0002")
+    imp.pull()
+    assert _once() == 0
+    code, _t, concl = _check(data / "kb", status_dir, readonly=True, me="u1001")
+    assert "问题出在" not in concl and "已同步到已发布的最新版 v0" in concl
+    for i in range(3):
+        _step(imp, ["cases/new%d.md" % i])
+    monkeypatch.setattr(fuyao.rs, "kb_pull", lambda *a, **k: (_ for _ in ()).throw(
+        rs.StateError("取文件中断", brief="从状态服务取文件时中断")))
+    assert _once() == 0
+    st = _status(status_dir)
+    st["kb"] = dict(st["kb"], since=time.time() - 1500, last_ok_at=time.time() - 1500)    # 已经断了 25 分钟
+    st["kb"]["server"] = dict(st["kb"]["server"], version=3)                              # 上一次看到的已发布那份
+    (status_dir / "kb-sync.json").write_text(json.dumps(st), encoding="utf-8")
+    code, text, concl = _check(data / "kb", status_dir, readonly=True, me="u1001")
+    assert code == 2 and "落后已发布 3 个版本" in text
+    assert "问题出在:拉取(共享知识库 → 本环境)" in concl and "从状态服务取文件时中断" in concl
+    assert "发布记录" not in text, "诊断环境看不到是谁发布的"

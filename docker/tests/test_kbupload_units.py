@@ -351,7 +351,8 @@ def test_fuyao_publish_skips_half_uploads_and_restart_pulls_keep_finished_ones(t
         # 再传一个,发布被锁住(正在导入)跳过;这时沙箱重启,启动器照常拉一次知识库
         _send(rx, "工单.xlsx", b"tickets")
         (local / rs.KB_LOCK).write_text("busy")
-        assert rs.kb_publish(c, str(local), state) == {"skipped": "locked", "pending": 1}
+        got = rs.kb_publish(c, str(local), state)
+        assert (got["skipped"], got["pending"]) == ("locked", 1)
         (local / rs.KB_LOCK).unlink()
         pulled = rs.kb_pull(c, str(local), state, writable_by=(os.getuid(), os.getgid()))
         assert pulled["removed"] == 0 and pulled["fetched"] == 0

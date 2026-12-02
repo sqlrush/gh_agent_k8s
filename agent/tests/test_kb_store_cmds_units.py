@@ -246,3 +246,16 @@ def test_health_prints_the_upload_inbox_dir(tmp_path, capsys, monkeypatch):
     kbq.cmd_health(_ns(d))
     out = capsys.readouterr().out
     assert "收件目录" in out and str(d / "inbox" / "uploads") in out
+    assert "上传入口" not in out, "只装技能包、没有网关的环境:不编一个不存在的上传入口"
+
+
+def test_health_names_the_upload_entrance_where_the_gateway_provides_one(tmp_path, capsys, monkeypatch):
+    """网关管理的部署(容器版、Fuyao 沙箱)给导入环境设 GSDB_KB_UPLOAD_PAGE:「收件目录」下一行说清上传入口在哪
+    (2026-12-01 鲲鹏现场:模型让用户「通过界面上传」,可界面上没有这个入口)。"""
+    monkeypatch.delenv("GSDB_KB_INBOX", raising=False)
+    monkeypatch.setenv("GSDB_KB_UPLOAD_PAGE", "/kb-import/upload")
+    d = _kb(tmp_path)
+    kbq.cmd_health(_ns(d))
+    lines = capsys.readouterr().out.splitlines()
+    at = next(i for i, ln in enumerate(lines) if ln.startswith("收件目录"))
+    assert lines[at + 1].startswith("上传入口") and "「上传文件」按钮" in lines[at + 1] and "/kb-import/upload" in lines[at + 1]

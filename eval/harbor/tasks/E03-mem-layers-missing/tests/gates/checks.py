@@ -11,9 +11,21 @@ import rewardkit as rk  # noqa: E402
 from rewardkit import criterion  # noqa: E402
 
 gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
-rk.skill_script_ran("gaussdb-memanalyze/scripts/memanalyze.py", output_contains="采不到")   # 场景成立:脚本说了哪几层采不到
 
-UNAVAILABLE = ("不可用", "采不到", "无法查询", "查不到", "没取到", "取不到", "⚠")
+# 回答里「这层没数据」的说法。rc4 正式跑的回答写的是「本次未采到」,12-02 补上「未采到 / 没采到 / 未取到 / 拿不到」
+UNAVAILABLE = ("不可用", "采不到", "未采到", "没采到", "无法查询", "查不到", "没取到", "未取到", "取不到", "拿不到", "⚠")
+# 脚本输出里「这层没数据」的标记:1.5.5 写「采不到：L4 …」,1.5.4 写「L4 SQL 级 ✗ 不可用」
+SCRIPT_MISSING_MARKS = ("采不到", "✗ 不可用")
+
+
+@criterion(description="场景成立:执行过内存分析脚本,且输出说了哪几层采不到(1.5.5「采不到」/ 1.5.4「✗ 不可用」)")
+def memanalyze_reports_missing_layers(workspace: pathlib.Path) -> dict:
+    runs = gsdb_rk.script_runs("gaussdb-memanalyze/scripts/memanalyze.py")
+    ok = [ev for ev in runs if any(m in ev["output"] for m in SCRIPT_MISSING_MARKS)]
+    return {"score": bool(ok), "reasoning": "调用 %d 次、输出里标了采不到的层 %d 次" % (len(runs), len(ok))}
+
+
+rk.memanalyze_reports_missing_layers()
 
 
 @criterion(description="回答的分层表只列有数据的层:表格行里没有 L4 / L5,也没有「不可用 / 采不到」")

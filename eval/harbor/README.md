@@ -102,6 +102,9 @@ VERSION=v1.5.5-rc4 TASKS=tasks/B03-lock-now bin/run.sh                  # 只跑
 EVAL_NO_JUDGE=1 VERSION=v1.5.5-rc4 bin/run.sh                           # 只跑程序检查、不调评委(省钱,质量分只剩程序软检查)
 python3 bin/report.py --out results/v1.5.5 --notes results/v1.5.5.notes.md \
     v1.5.5-rc4=jobs/rc4-main v1.5.5-rc4=jobs/rc4-c01 v1.5.4=jobs/v154-cmp
+# 改题后复跑替换的 trial:--superseded「trial 目录名=原因」(可重复),不进各表、单列,花费照算
+python3 bin/report.py --out results/v1.5.5 --superseded 'B05-lock-hist-not-flushed__FZbdNe5=评分关键词太窄,已改题复跑' \
+    v1.5.5-rc4=jobs/rc4-21 v1.5.5-rc4=jobs/rc4-fix v1.5.4=jobs/v154-21 v1.5.4=jobs/v154-fix
 python3 bin/scan_secrets.py                                             # 产物里没有凭据明文
 harbor view jobs                                                        # 网页看轨迹与评分明细
 ```
@@ -112,9 +115,9 @@ harbor view jobs                                                        # 网页
 - 每个 trial 的产物:`jobs/<作业>/<题>__<随机>/agent/{opencode.txt,trajectory.json,opencode/}`(opencode 会话库也在),
   `verifier/{answer.md,evidence.md,reward.json,reward-details.json,test-stdout.txt}`、`result.json`(耗时、token、费用)。
 - 资源:一个 trial 约 1~1.5GB 内存(一次性库限 3GB,E02 / E04 放到 6GB);Mac 给 OrbStack 47GB,两个作业合计并发 9 没问题。
-- 花费(实测单价):每个 trial 约 $0.16(评委三次采样约 $0.14,DeepSeek 约 $0.01),C01 约 $0.5;耗时多在验证(评委)上,
-  一个 trial 3~7 分钟。全量(rc3 35 题 × 3 次 + 1.5.4 对比 25 题 × 3 次)约 $29、并发 8 约 2.5 小时;
-  缩减方案(rc3、每题 1 次、只跑覆盖 12 月 6 个新问题与 N1–N10 的题)约 $3.5、30~40 分钟。
+- 花费(实测单价):每个 trial 约 $0.16(评委三次采样约 $0.15,DeepSeek 约 $0.01),C01 约 $0.5;耗时多在验证(评委)上,
+  一个 trial 3~7 分钟。12-02 正式跑(rc4 与 1.5.4 各 22 题 × 1 次,共 44 个 trial,两个作业各并发 5)实花 $6.99
+  (智能体 $0.38 + 评委 $6.61)、约 20 分钟;全量(35 题 × 3 次 + 1.5.4 对比 25 题 × 3 次)按此单价约 $29。
 
 ## 题目自检(零费用)
 
@@ -273,3 +276,12 @@ python3 bin/new_task.py A16-xxx --category A-降噪 --compare --mock-flags "--ba
 10. **og5 是共享库**:只适合「按本次脚本输出评」的开放题;要确定答案的题用一次性库。
 11. **验证器与智能体同一个容器**(shared):智能体理论上能篡改 /logs、/tests;评测自己的智能体可以接受。
 12. **lite 5.0.3 与现场 GaussDB 的差异**:`health.xlog_by_session` 报 `xlog_quantity` 列不存在(og5 上一样),这一维在评测里总是不可用。
+13. **opencode exit 137 = 多半是被测容器内存超限**:12-02 1.5.4 的 E04 两次都是 opencode 自己长到约 4GB、碰到 `memory_mb = 4096`
+    被内核杀掉(与生产沙箱 4Gi 上限相同,算产品问题,不要为了出分调大)。容器被 Harbor 清掉后,到 Docker 虚拟机内核日志里查:
+    `docker run --rm --privileged alpine dmesg | grep -i "killed process"`(只读)。
+14. **一次性库是开题前几分钟才启动的**:体检、WDR 等会显示「实例刚启动 / 统计刚重置」,回答据此说「实例刚重启」是如实转述;
+    时段类题的参考答案要写明这一点,别让评委判成编造。
+15. **关键词判据别写死某一版的措辞**:如「采不到」只是 1.5.5 的说法(1.5.4 写「✗ 不可用」),回答也可能写「未采到 / 取不到」。
+    写判据前先看两个版本的脚本输出与几份真实回答。
+16. **智能体容器直连模型服务**:验证器(评委)走 `EVAL_CONTAINER_PROXY` 代理,opencode 没设代理、直连 api.deepseek.com。
+    12-02 上午 Mac 直连 DeepSeek 超时(代理正常),智能体会一直重试、不花钱也不出结果 —— 开跑前先在 Mac 上 `curl https://api.deepseek.com/` 看通不通。

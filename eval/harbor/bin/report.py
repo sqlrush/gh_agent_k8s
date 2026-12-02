@@ -6,6 +6,9 @@
 
 每个参数是「版本=作业目录」,同一版本可以给多个作业(例如上下文题单独一个作业)。
 通过的定义:gates 全过且 quality ≥ PASS_QUALITY(默认 0.75)。trial 出异常(没出分)算不通过,单列。
+
+题目或评分改过、复跑替换掉的 trial 用 --superseded「trial 目录名=原因」(可重复):不进各表,单列在「被复跑替换的 trial」里,
+原分数与原因照写,花费照算。
 """
 from __future__ import annotations
 
@@ -178,7 +181,31 @@ def _fmt(v: Any) -> str:
     return str(v)
 
 
-def render_md(records: List[Dict[str, Any]], agg: Dict[str, Any], notes: str, title: str) -> str:
+def _superseded_md(superseded: List[Dict[str, Any]]) -> List[str]:
+    if not superseded:
+        return []
+    out = ["", "## 被复跑替换的 trial(不进上面各表,花费计入总花费)", "",
+           "| 题 | 版本 | trial | 原 reward | 原门槛 | 原因 | 花费 |", "|---|---|---|---|---|---|---|"]
+    for r in superseded:
+        out.append("| %s | %s | %s | %s | %s | %s | $%.3f |" % (
+            r["task"], r["version"], r["trial"], _fmt(r["reward"]) if not r["error"] else "没出分(%s)" % r["error"],
+            "过" if (r["gates"] or 0) >= 1 else "没过", r["superseded_reason"],
+            r["agent_cost_usd"] + r["judge_cost_usd"]))
+    return out
+
+
+def _total_cost_md(records: List[Dict[str, Any]], superseded: List[Dict[str, Any]]) -> List[str]:
+    every = records + superseded
+    agent = sum(r["agent_cost_usd"] for r in every)
+    judge = sum(r["judge_cost_usd"] for r in every)
+    return ["", "## 总花费", "",
+            "%d 个 trial(含被替换的 %d 个):智能体 $%.3f + 评委 $%.3f = **$%.2f**。" % (
+                len(every), len(superseded), agent, judge, agent + judge)]
+
+
+def render_md(records: List[Dict[str, Any]], agg: Dict[str, Any], notes: str, title: str,
+              superseded: Optional[List[Dict[str, Any]]] = None) -> str:
+    superseded = superseded or []
     rows = agg["rows"]
     versions = sorted({r["version"] for r in records})
     out = ["# %s" % title, "",
@@ -247,6 +274,8 @@ def render_md(records: List[Dict[str, Any]], agg: Dict[str, Any], notes: str, ti
             for k, v in r["failed_criteria"].items():
                 if v.get("agreement") is not None and v.get("reasoning"):     # 评委判据:贴扣分理由摘要
                     out.append("  - 评委 %s:%s" % (k.split("/")[-1], v["reasoning"][:220].replace("\n", " ")))
+    out += _superseded_md(superseded)
+    out += _total_cost_md(records, superseded)
     if notes:
         out += ["", notes.strip(), ""]
     return "\n".join(out) + "\n"
@@ -258,8 +287,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--out", required=True, help="输出前缀(写 <前缀>.md 与 <前缀>.json)")
     ap.add_argument("--notes", default="", help="附在报告末尾的人工分析(Markdown 文件)")
     ap.add_argument("--title", default="评测结果")
+    ap.add_argument("--superseded", action="append", default=[], metavar="trial目录名=原因",
+                    help="题目或评分改过、已复跑替换的 trial:不进各表,单列")
     args = ap.parse_args(argv)
+    replaced: Dict[str, str] = {}
+    for spec in args.superseded:
+        name, sep, reason = spec.partition("=")
+        if not sep or not name.strip() or not reason.strip():
+            print("--superseded 要写成「trial 目录名=原因」:%s" % spec, file=sys.stderr)
+            return 1
+        replaced[name.strip()] = reason.strip()
     records: List[Dict[str, Any]] = []
+    superseded: List[Dict[str, Any]] = []
     unfinished: List[str] = []
     for spec in args.jobs:
         version, _, job = spec.partition("=")
@@ -271,16 +310,28 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not (_load(trial / "result.json") or {}).get("finished_at"):
                 unfinished.append(trial.name)      # 还在跑(或进程被杀没写完),不计入
                 continue
-            records.append(trial_record(trial, version, job_dir.name))
+            rec = trial_record(trial, version, job_dir.name)
+            if trial.name in replaced:
+                superseded.append({**rec, "superseded_reason": replaced.pop(trial.name)})
+            else:
+                records.append(rec)
+    if replaced:
+        print("--superseded 里这些 trial 没找到:%s" % sorted(replaced), file=sys.stderr)
+        return 1
     agg = aggregate(records)
     notes = Path(args.notes).read_text(encoding="utf-8") if args.notes else ""
+    every = records + superseded
+    total = {"trials": len(every), "agent_usd": round(sum(r["agent_cost_usd"] for r in every), 4),
+             "judge_usd": round(sum(r["judge_cost_usd"] for r in every), 4)}
+    total["usd"] = round(total["agent_usd"] + total["judge_usd"], 4)
     # 不用 with_suffix:「v1.5.5-rc1」里的「.5-rc1」会被当成后缀换掉
     md, js = Path(args.out + ".md"), Path(args.out + ".json")
     md.parent.mkdir(parents=True, exist_ok=True)
-    js.write_text(json.dumps({"pass_quality": PASS_QUALITY, "trials": records, **agg},
-                             ensure_ascii=False, indent=2), encoding="utf-8")
-    md.write_text(render_md(records, agg, notes, args.title), encoding="utf-8")
-    print("已写 %s 与 %s(%d 个 trial;未完成不计 %d 个)" % (md, js, len(records), len(unfinished)))
+    js.write_text(json.dumps({"pass_quality": PASS_QUALITY, "trials": records, "superseded": superseded,
+                              "total_cost": total, **agg}, ensure_ascii=False, indent=2), encoding="utf-8")
+    md.write_text(render_md(records, agg, notes, args.title, superseded), encoding="utf-8")
+    print("已写 %s 与 %s(%d 个 trial,另有被替换 %d 个;未完成不计 %d 个;总花费 $%.2f)" % (
+        md, js, len(records), len(superseded), len(unfinished), total["usd"]))
     return 0
 
 

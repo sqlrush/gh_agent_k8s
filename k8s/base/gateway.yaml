@@ -116,6 +116,8 @@ spec:
             - {name: GATEWAY_PRODUCT_NAME, valueFrom: {configMapKeyRef: {name: gateway-config, key: PRODUCT_NAME, optional: true}}}
             # 对话页注入老浏览器兼容补丁(v1.5.3,默认开;填 "0" 关)
             - {name: GATEWAY_LEGACY_COMPAT, valueFrom: {configMapKeyRef: {name: gateway-config, key: LEGACY_COMPAT, optional: true}}}
+            # 对话页不显示压缩摘要(v1.5.9,默认开;填 "0" 关)
+            - {name: GATEWAY_HIDE_COMPACTION_SUMMARY, valueFrom: {configMapKeyRef: {name: gateway-config, key: HIDE_COMPACTION_SUMMARY, optional: true}}}
             - {name: GATEWAY_REAP_MODE, valueFrom: {configMapKeyRef: {name: gateway-config, key: REAP_MODE, optional: true}}}
             - {name: GATEWAY_IDLE_SECONDS, valueFrom: {configMapKeyRef: {name: gateway-config, key: IDLE_SECONDS, optional: true}}}
             - {name: GATEWAY_TRUST_CIDRS, valueFrom: {configMapKeyRef: {name: gateway-config, key: TRUST_CIDRS, optional: true}}}

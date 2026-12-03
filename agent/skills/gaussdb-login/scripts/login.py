@@ -29,6 +29,7 @@ for _anc in _HERE.parents:
         break
 
 import render  # noqa: E402
+import sessinfo  # noqa: E402
 from common import access, compat, config, session  # noqa: E402
 from common.config import MODE_API, MODE_GSQL, ConfigError, Connection  # noqa: E402
 from common.credential import secret_for  # noqa: E402
@@ -197,9 +198,9 @@ def _verify_direct(conn: Connection) -> tuple:
     except Exception as exc:
         return False, "连库失败：%s" % exc
     try:
-        _, rows = db.query("SELECT version()")
-        version = str(rows[0][0]) if rows else ""
-        return True, "连接正常%s" % (("；" + version[:70]) if version else "")
+        db.query("SELECT 1")
+        # 版本不再塞进「验证」一栏:与 api 模式一样单列一行「数据库版本」(sessinfo.probe_version,v1.5.9)
+        return True, "连接正常"
     except Exception as exc:
         return False, "连上了但查询失败：%s" % exc
     finally:
@@ -221,6 +222,7 @@ class DbCheck(NamedTuple):
     databases: Tuple[str, ...] = ()
     note: str = ""
     target: str = ""                  # routed 时:实例库清单里的写法(大小写以清单为准)
+    user: str = ""                    # 同一条脚本带回的 current_user —— 登录表格的「登录账号」(v1.5.9)
 
 
 def _check_database(conn: Connection) -> DbCheck:
@@ -247,14 +249,15 @@ def _check_database(conn: Connection) -> DbCheck:
             last = "%s 没返回库名" % script
             continue
         dbs = tuple(x.strip() for x in str(rows[0].get("databases") or "").split(",") if x.strip())
+        usr = str(rows[0].get("usr") or "").strip()
         if actual == conn.database:
-            return DbCheck("ok", actual, dbs)
+            return DbCheck("ok", actual, dbs, user=usr)
         if actual.lower() == conn.database.lower():
-            return DbCheck("case", actual, dbs)
+            return DbCheck("case", actual, dbs, user=usr)
         listed = next((d for d in dbs if d.lower() == conn.database.lower()), "")
         if listed:
-            return DbCheck("routed", actual, dbs, target=listed)
-        return DbCheck("unlisted", actual, dbs)
+            return DbCheck("routed", actual, dbs, target=listed, user=usr)
+        return DbCheck("unlisted", actual, dbs, user=usr)
     return DbCheck("unknown", note=last)
 
 
@@ -400,7 +403,9 @@ def _handle_banner(handle: str, conn: Connection) -> str:
 
 
 def _describe(conn: Connection, note: str, path, role: str = "", handle: str = "",
-              db_note: str = "") -> str:
+              db_note: str = "", facts: Optional["sessinfo.Facts"] = None) -> str:
+    # 数据库版本、登录账号两种模式同样的两行(v1.5.9,2026-12-03 现场:问版本 / 账号时模型没处取,翻了十几轮源码)
+    basics = sessinfo.rows(facts or sessinfo.Facts())
     out = "# 已登录\n\n"
     if handle:
         out += _handle_banner(handle, conn)
@@ -420,7 +425,8 @@ def _describe(conn: Connection, note: str, path, role: str = "", handle: str = "
          *([["兼容模式", _compat_cell(conn)]] if conn.route_db else []),
          *([["库名核对", db_note]] if db_note else []),
          ["验证", note],
-         ["主备", role or "未探测"]])
+         ["主备", role or "未探测"],
+         *basics])
     else:
          out += render.table(
         ["项", "值"],
@@ -431,9 +437,9 @@ def _describe(conn: Connection, note: str, path, role: str = "", handle: str = "
          ["目标", "%s:%s/%s" % (conn.host, conn.port, conn.database)],
          *([["兼容模式", compat.label(conn)]] if compat.mode_of(conn) else []),
          ["驱动", conn.driver],
-         ["用户", conn.user],
          ["验证", note],
-         ["主备", role or "未探测"]])
+         ["主备", role or "未探测"],
+         *basics])
    
     if conn.exec_database:
         out += ROUTED_NOTE % {"target": conn.database, "exec": conn.exec_database}
@@ -486,6 +492,15 @@ def _kb_note() -> str:
             "用户问起知识库时再如实说。\n" % reason)
 
 
+def _facts(conn: Connection, role: str, account: str, no_verify: bool) -> "sessinfo.Facts":
+    """登录这一刻的基本信息,写进会话给 --status 用。--no-verify 不查库:版本写「未取」,--status 会提示重新登录。"""
+    if no_verify:
+        return sessinfo.Facts(checked_at=sessinfo.now())
+    return sessinfo.Facts(version=sessinfo.probe_version(conn), account=account, role=role,
+                          exec_db=conn.route_db or conn.exec_database or conn.database,
+                          checked_at=sessinfo.now())
+
+
 def _status(handle: str) -> int:
     """只看本对话的会话。不带句柄就是未登录——沙箱里别人的会话一个字不提(2026-09-11 行方反馈的越权)。"""
     import time
@@ -500,6 +515,8 @@ def _status(handle: str) -> int:
     print(render.table(["句柄", "应用", "目标", "数据库", "最后使用"],
                        [[info.handle, info.conn.app or "—", session.target_of(info.conn), info.conn.database,
                          time.strftime("%m-%d %H:%M", time.localtime(info.last_used))]]))
+    # 版本、账号、主备:登录时记下的,直接读,不查库(v1.5.9)
+    print(sessinfo.status_table(sessinfo.load(info.handle)), end="")
     return 0
 
 
@@ -619,11 +636,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     % (conn.qualified, note))
 
         db_note = ""
+        account = conn.user if conn.driver != "grmp" else ""
         if conn.driver == "grmp":
             if args.no_verify:
                 db_note = "未核实（--no-verify）"
             else:
                 chk = _check_database(conn)
+                account = chk.user or ("取不到（%s）" % chk.note if chk.note else "取不到")
                 if chk.status == "unlisted":
                     db_note = _unlisted_cell(conn, chk)
                     conn = replace(conn, exec_database=chk.actual)
@@ -648,8 +667,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         if conn.driver != "grmp" and not args.no_verify:
             conn = _detect_compat_direct(conn)
         role = "未探测（--no-verify）" if args.no_verify else _probe_role(conn)
+        facts = _facts(conn, role, account, args.no_verify)
         handle = session.save(conn)
-        print(_describe(conn, note, session.path_for(handle), role, handle=handle, db_note=db_note))
+        sessinfo.save(handle, facts)
+        print(_describe(conn, note, session.path_for(handle), role, handle=handle, db_note=db_note, facts=facts))
         return 0
 
     except ConfigError as exc:

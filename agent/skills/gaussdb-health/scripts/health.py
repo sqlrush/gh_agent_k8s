@@ -53,6 +53,8 @@ import common  # noqa: E402
 from common import access  # noqa: E402
 from common import cli  # noqa: E402
 from common import reports  # noqa: E402
+from common import session as gsession  # noqa: E402
+from common.grmp import stale  # noqa: E402
 import collectors  # noqa: E402
 import counters as counters_mod  # noqa: E402
 from model import HealthEvidence, Severity, degraded, worst  # noqa: E402
@@ -256,6 +258,23 @@ def _split_dim_list(s: str) -> list[str]:
     return [p.strip() for p in (s or "").split(",") if p.strip()]
 
 
+def _whitelist_target(conn_name: str) -> str:
+    """按实例记白名单问题的键:api 是实例 IP,直连是 host:port(与登录、自检同一个键)。取不到返回空串。"""
+    try:
+        return gsession.target_of(common.config.resolve(conn_name or None))
+    except Exception:                         # noqa: BLE001 —— 记不了就不记,不影响报告
+        return ""
+
+
+def _with_whitelist(ev, runner, conn_name: str):
+    """把这次认出的白名单问题挂到报告上,并按实例记下来(登录、自检读);这次取数正常的从记录里删掉。"""
+    found = list(getattr(runner, "found", []) or [])
+    target = _whitelist_target(conn_name)
+    if target:
+        stale.remember(target, found, getattr(runner, "ok", ()))
+    return dataclasses.replace(ev, whitelist=found)
+
+
 CURRENT_VALUE_MARK = "【当前值，不是时段内的】"
 
 
@@ -306,6 +325,7 @@ def _run_window(runner, args) -> int:
     ev.findings.sort(key=lambda f: int(f.severity), reverse=True)
     ev.overall = worst([f.severity for f in ev.findings])
     ev.conn = conn
+    ev = _with_whitelist(ev, runner, args.conn)
     d = health_dict(ev, sub_results=subs)
     d["mode"] = "span"
     d["span_note"] = cov.note
@@ -352,7 +372,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     cli.apply_session_arg(args)
 
     try:
-        runner = access.for_conn(args.conn, timeout=args.timeout)
+        # Guard:认出没登记 / 还是旧版本的脚本(v1.5.9,白名单没对齐要一眼看到,见 common/grmp/stale.py)
+        runner = stale.Guard(access.for_conn(args.conn, timeout=args.timeout))
     except (common.ConfigError, common.CredentialError, access.AccessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -380,6 +401,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         ev = run_health(runner, inc_list, exc_list, args.top, default_thresholds(),
                         sub_results=sub_results)
+        ev = _with_whitelist(ev, runner, args.conn)
         ev.conn = common.config.resolved_name(args.conn)
         # 累计计数器换算成「距上次新增」。必须在生成 d / 渲染**之前**做 ——
         # 它会改动判定(零新增时撤掉 DEADLOCKS 那条发现)。

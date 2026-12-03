@@ -36,6 +36,7 @@ from common.credential import secret_for  # noqa: E402
 from common.db import Database  # noqa: E402
 from common.grmp import proxy as grmp_proxy  # noqa: E402
 from common.grmp import routing  # noqa: E402
+from common.grmp import stale  # noqa: E402
 from common.version import package_version  # noqa: E402
 
 
@@ -402,8 +403,32 @@ def _handle_banner(handle: str, conn: Connection) -> str:
         % (handle, session.target_of(conn), conn.database, handle, handle))
 
 
+def _whitelist_note(conn: Connection, names: List[str]) -> str:
+    """登录时就看得出的白名单没对齐(v1.5.9):本版要用、清单里却没有的脚本 + 之前在这个实例上取数时认出的旧版本脚本。
+
+    清单接口只回脚本名、不回正文,登录本身认不出「正文是旧的」;健康检查、部署自检认出过的按实例记在本机
+    (common/grmp/stale.remember),登录读出来提醒 —— 不用等到再跑一次健康检查才发现。没有问题返回空串(不出这一行)。"""
+    missing: List[str] = []
+    try:
+        from selfcheck import used_names          # 「本版要用哪些」与部署自检同一个口径
+        from common.grmp.registry import Registry
+        missing = sorted(used_names(Registry()) - set(names))
+    except Exception:                             # noqa: BLE001 —— 本地脚本定义读不到:只看之前记下的
+        missing = []
+    found = [stale.missing_finding(n) for n in missing]
+    old = [f for f in stale.recall(session.target_of(conn)) if f.script not in set(missing)]
+    if not found and not old:
+        return ""
+    parts = [";".join(stale.describe(f) for f in found)] if found else []
+    if old:
+        when = "、".join(sorted({f.seen_at for f in old if f.seen_at})) or "之前"
+        parts.append("%s 取数时发现:%s" % (when, ";".join(stale.describe(f) for f in old)))
+    return "**没对齐**:%s。%s" % ("。".join(parts), stale.fix(found + old))
+
+
 def _describe(conn: Connection, note: str, path, role: str = "", handle: str = "",
-              db_note: str = "", facts: Optional["sessinfo.Facts"] = None) -> str:
+              db_note: str = "", facts: Optional["sessinfo.Facts"] = None,
+              names: Optional[List[str]] = None, wl_note: str = "") -> str:
     # 数据库版本、登录账号两种模式同样的两行(v1.5.9,2026-12-03 现场:问版本 / 账号时模型没处取,翻了十几轮源码)
     basics = sessinfo.rows(facts or sessinfo.Facts())
     out = "# 已登录\n\n"
@@ -425,6 +450,7 @@ def _describe(conn: Connection, note: str, path, role: str = "", handle: str = "
          *([["兼容模式", _compat_cell(conn)]] if conn.route_db else []),
          *([["库名核对", db_note]] if db_note else []),
          ["验证", note],
+         *([["白名单", wl_note]] if wl_note else []),
          ["主备", role or "未探测"],
          *basics])
     else:
@@ -455,7 +481,7 @@ def _describe(conn: Connection, note: str, path, role: str = "", handle: str = "
         # 白名单决定了这个库上**哪些 skill 真的能用** —— 现场环境里各库注册的
         # 脚本可以不一样，不摆出来的话，某个 skill 报「脚本不存在」时才发现。
         try:
-            names = whitelist(conn)
+            names = whitelist(conn) if names is None else names
             out += "## 这个库的 SQL 白名单（%d 条）\n\n" % len(names)
             out += _by_skill(names)
             out += ("\n> 只有清单里的脚本能执行。某个 skill 需要的脚本没注册时，"
@@ -490,6 +516,17 @@ def _kb_note() -> str:
     return ("\n> 知识库：未接入（%s）。这是给你的背景信息：诊断回答里不要提知识库"
             "（不写「未接入知识库」「不含规范 / 案例依据」「知识库中未找到相关内容」这类话），"
             "用户问起知识库时再如实说。\n" % reason)
+
+
+def _whitelist_check(conn: Connection, no_verify: bool):
+    """(白名单脚本名, 登录表格「白名单」一格)。只在中间件模式下做;清单取不到时名单给 None(表格下面照旧说取不到)。"""
+    if conn.driver != "grmp" or no_verify:
+        return None, ""
+    try:
+        names = whitelist(conn)
+    except Exception:                             # noqa: BLE001 —— _describe 会再试一次并如实写取不到
+        return None, ""
+    return names, _whitelist_note(conn, names)
 
 
 def _facts(conn: Connection, role: str, account: str, no_verify: bool) -> "sessinfo.Facts":
@@ -668,9 +705,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             conn = _detect_compat_direct(conn)
         role = "未探测（--no-verify）" if args.no_verify else _probe_role(conn)
         facts = _facts(conn, role, account, args.no_verify)
+        names, wl_note = _whitelist_check(conn, args.no_verify)
         handle = session.save(conn)
         sessinfo.save(handle, facts)
-        print(_describe(conn, note, session.path_for(handle), role, handle=handle, db_note=db_note, facts=facts))
+        print(_describe(conn, note, session.path_for(handle), role, handle=handle, db_note=db_note, facts=facts,
+                        names=names, wl_note=wl_note))
         return 0
 
     except ConfigError as exc:

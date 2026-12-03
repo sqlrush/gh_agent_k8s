@@ -403,11 +403,12 @@ def _handle_banner(handle: str, conn: Connection) -> str:
         % (handle, session.target_of(conn), conn.database, handle, handle))
 
 
-def _whitelist_note(conn: Connection, names: List[str]) -> str:
-    """登录时就看得出的白名单没对齐(v1.5.9):本版要用、清单里却没有的脚本 + 之前在这个实例上取数时认出的旧版本脚本。
+def _whitelist_note(conn: Connection, names: List[str], body: Optional["stale.Finding"] = None) -> str:
+    """登录时就看得出的白名单没对齐(v1.5.9):本版要用、清单里却没有的脚本;切到业务库时顺手认出的旧正文(body,
+    见 _probe_body);之前在这个实例上取数时认出的旧版本脚本。
 
-    清单接口只回脚本名、不回正文,登录本身认不出「正文是旧的」;健康检查、部署自检认出过的按实例记在本机
-    (common/grmp/stale.remember),登录读出来提醒 —— 不用等到再跑一次健康检查才发现。没有问题返回空串(不出这一行)。"""
+    清单接口只回脚本名、不回正文;健康检查、部署自检认出过的按实例记在本机(common/grmp/stale.remember),
+    登录读出来提醒 —— 不用等到再跑一次健康检查才发现。没有问题返回空串(不出这一行)。"""
     missing: List[str] = []
     try:
         from selfcheck import used_names          # 「本版要用哪些」与部署自检同一个口径
@@ -416,14 +417,20 @@ def _whitelist_note(conn: Connection, names: List[str]) -> str:
     except Exception:                             # noqa: BLE001 —— 本地脚本定义读不到:只看之前记下的
         missing = []
     found = [stale.missing_finding(n) for n in missing]
-    old = [f for f in stale.recall(session.target_of(conn)) if f.script not in set(missing)]
-    if not found and not old:
+    now = [body] if body is not None else []
+    skip = set(missing) | {f.script for f in now}
+    old = [f for f in stale.recall(session.target_of(conn)) if f.script not in skip]
+    if not found and not now and not old:
         return ""
     parts = [";".join(stale.describe(f) for f in found)] if found else []
+    for f in now:
+        more = stale.siblings(f)
+        parts.append("登录时核对发现:%s%s" % (stale.describe(f), (
+            "(同一份增量还更新了另外 %d 条脚本,多半也没导)" % more) if more else ""))
     if old:
         when = "、".join(sorted({f.seen_at for f in old if f.seen_at})) or "之前"
         parts.append("%s 取数时发现:%s" % (when, ";".join(stale.describe(f) for f in old)))
-    return "**没对齐**:%s。%s" % ("。".join(parts), stale.fix(found + old))
+    return "**没对齐**:%s。%s" % ("。".join(parts), stale.fix(found + now + old))
 
 
 def _describe(conn: Connection, note: str, path, role: str = "", handle: str = "",
@@ -518,6 +525,32 @@ def _kb_note() -> str:
             "用户问起知识库时再如实说。\n" % reason)
 
 
+# 认正文新旧的那一次取数最多等这么久(秒):中间件慢或卡住时宁可不认,不能拖住登录
+BODY_PROBE_TIMEOUT = 5
+
+
+def _probe_body(conn: Connection) -> Optional["stale.Finding"]:
+    """切到业务库时顺手认一下白名单正文新旧(v1.5.9):跑一条 11-25 改过布尔列的业务库脚本、只取一行
+    (common/grmp/stale.BODY_PROBE),布尔列取回 t / f / [B@… 就是旧正文。只在 api 模式、切到业务库时跑;
+    短超时;没登记(由「缺的脚本」那条说)、查不动、认不出都返回 None —— 不挡登录、不猜。认出了按实例记下。"""
+    if conn.driver != "grmp" or not conn.route_db:
+        return None
+    script, values, _col = stale.BODY_PROBE
+    try:
+        runner = access.runner_for(conn)
+        client = getattr(runner, "client", None)
+        if client is not None and hasattr(client, "cap_timeout"):
+            client.cap_timeout(BODY_PROBE_TIMEOUT)
+        if client is not None and not client.registered(script):
+            return None
+        found = stale.judge_body(runner.run(script, values))
+    except Exception:                             # noqa: BLE001 —— 认不了就不认
+        return None
+    if found is not None:
+        stale.remember(session.target_of(conn), [found])
+    return found
+
+
 def _whitelist_check(conn: Connection, no_verify: bool):
     """(白名单脚本名, 登录表格「白名单」一格)。只在中间件模式下做;清单取不到时名单给 None(表格下面照旧说取不到)。"""
     if conn.driver != "grmp" or no_verify:
@@ -526,7 +559,7 @@ def _whitelist_check(conn: Connection, no_verify: bool):
         names = whitelist(conn)
     except Exception:                             # noqa: BLE001 —— _describe 会再试一次并如实写取不到
         return None, ""
-    return names, _whitelist_note(conn, names)
+    return names, _whitelist_note(conn, names, _probe_body(conn))
 
 
 def _facts(conn: Connection, role: str, account: str, no_verify: bool) -> "sessinfo.Facts":

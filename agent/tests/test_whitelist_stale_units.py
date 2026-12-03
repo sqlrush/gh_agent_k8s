@@ -68,8 +68,10 @@ class _Runner:
 
 
 def _unused(primary=JAVA):
-    return [{"idx_name": "app.ix_a", "idx_bytes": str(64 << 20), "idx_scan": "0", "indisprimary": primary,
-             "indisunique": "0", "table_idx_scan": "0", "table_seq_scan": "3"}]
+    """本版 health.unused_index 输出的全部列(取数器还会核对「缺本版新加的列」)。"""
+    return [{"idx_name": "app.ix_a", "table_name": "app.t", "idx_scan": "0", "idx_tup_read": "0",
+             "idx_tup_fetch": "0", "idx_bytes": str(64 << 20), "indisprimary": primary, "indisunique": "0",
+             "table_seq_scan": "3", "table_idx_scan": "0"}]
 
 
 # ---------------------------------------------------------------- 认信号、属于哪份增量、怎么对齐
@@ -120,8 +122,57 @@ def test_guard_names_a_missing_script_before_running_it():
 
 
 def test_guard_records_what_ran_fine():
-    g = stale.Guard(_Runner(rows={"health.overview": [{"in_recovery": "0"}]}))
-    assert g.run("health.overview") == [{"in_recovery": "0"}] and g.ok == {"health.overview"}
+    row = {"cache_hit_pct": "99.5", "numbackends": "10", "max_conn": "200", "in_recovery": "0", "oldest_xact_s": "0"}
+    g = stale.Guard(_Runner(rows={"health.overview": [row]}))
+    assert g.run("health.overview") == [row] and g.ok == {"health.overview"} and g.found == []
+
+
+def test_guard_notes_missing_new_columns_but_still_returns_the_rows():
+    """缺本版新加的列:旧正文。记下(开头那一节点名),但照常返回 —— 各技能对老白名单缺列本来就有兜底。"""
+    old = [{k: v for k, v in _unused(primary="0")[0].items() if k not in ("table_name", "idx_tup_read")}]
+    g = stale.Guard(_Runner(rows={"health.unused_index": old}))
+    assert g.run("health.unused_index") == old
+    (f,) = g.found
+    assert f.kind == stale.STALE and f.detail == "缺本版新加的列 table_name、idx_tup_read"
+    assert "health.unused_index" not in g.ok
+
+
+def test_expected_columns_match_what_the_test_databases_actually_return():
+    """输出列从本地定义解析;拿连库实测的列(tests/fixtures/registry_output_types.json)核对,认得出的必须一字不差。
+    认不出(表达式没写别名、带模板占位、WITH 开头)的不查 —— 宁可不查,不能误报缺列。"""
+    fx = json.loads((_ROOT / "tests" / "fixtures" / "registry_output_types.json").read_text(encoding="utf-8"))
+    checked = 0
+    for name, v in fx.items():
+        got, want = stale.expected_columns(name), [c for c, _t in v["columns_a"]]
+        if got is None or not want:
+            continue
+        assert [c.lower() for c in got] == [c.lower() for c in want], name
+        checked += 1
+    assert checked >= 30, checked
+
+
+@pytest.mark.parametrize("item,col", [
+    ("n.nspname::text AS nspname", "nspname"), ('c.relname::text AS "table"', "table"), ("s.n_tup_ins", "n_tup_ins"),
+    ("CASE WHEN x THEN 1 ELSE 0 END AS Is_Toast", "is_toast"), ("count(*)", None), ("l.pid::text", None),
+    ("{{columns}}", None), ("*", None),
+])
+def test_an_output_column_is_only_named_when_unambiguous(item, col):
+    assert stale._column_of(item) == col
+
+
+# ---------------------------------------------------------------- 登录时认正文新旧的那一行
+
+@pytest.mark.parametrize("value,stale_", [("1", False), ("0", False), ("t", True), ("false", True), (JAVA, True)])
+def test_the_body_probe_tells_old_from_new_by_the_boolean_column(value, stale_):
+    f = stale.judge_body([{"nspname": "pg_catalog", "usage": value}])
+    assert (f is not None) is stale_
+    if f is not None:
+        assert f.script == "procinfo.locate_schema" and stale.delta_of(f) == "scripts-delta-20261125.sql"
+
+
+def test_the_body_probe_does_not_guess():
+    assert stale.judge_body([]) is None and stale.judge_body([{"nspname": "pg_catalog"}]) is None
+    assert stale.BODY_PROBE[0] in Registry().names(), "复用已登记的脚本,不新增白名单"
 
 
 # ---------------------------------------------------------------- 健康检查:报告开头一节 + JSON + 记下来
@@ -247,3 +298,153 @@ def test_login_without_problems_has_no_whitelist_row(login, monkeypatch, capsys)
     monkeypatch.setattr(login, "whitelist", lambda conn: sorted(used_names(Registry())))
     login.main(["--ip", IP, "--database", "postgres"])
     assert _login_row(capsys.readouterr().out) == ""
+
+
+# ---------------------------------------------------------------- 登录时认正文新旧(切到业务库时只读一行)
+
+class _ProbeClient:
+    def __init__(self, registered=True):
+        self.timeouts, self._reg = [], registered
+
+    def cap_timeout(self, seconds):
+        self.timeouts.append(seconds)
+
+    def registered(self, name):
+        return self._reg
+
+
+class _ProbeRunner:
+    def __init__(self, usage="t", fail=False, registered=True):
+        self.client, self.usage, self.fail, self.calls = _ProbeClient(registered), usage, fail, []
+
+    def run(self, script, values=None):
+        self.calls.append((script, dict(values or {})))
+        if self.fail:
+            raise QueryError("调用中间件失败：timed out")
+        return [{"nspname": "pg_catalog", "usage": self.usage}]
+
+
+def _routed_conn():
+    from dataclasses import replace
+    return replace(CONN, route_db="appdb")
+
+
+def test_a_routed_login_reads_one_row_with_a_short_timeout_and_names_an_old_body(login, monkeypatch):
+    r = _ProbeRunner(usage="t")
+    monkeypatch.setattr(login.access, "runner_for", lambda conn: r)
+    f = login._probe_body(_routed_conn())
+    assert r.calls == [("procinfo.locate_schema", {"schema": "pg_catalog"})], "只跑一条、只取一行"
+    assert r.client.timeouts == [login.BODY_PROBE_TIMEOUT] and login.BODY_PROBE_TIMEOUT <= 5
+    assert f is not None and "列 usage 取回来是 't'" in f.detail
+    assert [x.script for x in stale.recall(IP)] == ["procinfo.locate_schema"], "认出了就按实例记下"
+
+
+def test_the_login_row_names_the_old_body_its_delta_and_how_many_more_came_with_it(login, monkeypatch):
+    from selfcheck import used_names
+    f = stale.judge_body([{"nspname": "pg_catalog", "usage": JAVA}])
+    row = login._whitelist_note(_routed_conn(), sorted(used_names(Registry())), f)
+    assert row.startswith("**没对齐**:登录时核对发现:procinfo.locate_schema:中间件上还是旧版本 —— 列 usage 取回来是 %s" % JAVA)
+    assert "本版最近一次在 scripts-delta-20261125.sql 里更新它" in row
+    assert "同一份增量还更新了另外" in row and "多半也没导" in row
+    assert "scripts-align.sql —— 第一部分(按脚本名更新正文)整段执行;第二部分不用执行" in row
+
+
+@pytest.mark.parametrize("runner", [_ProbeRunner(usage="1"), _ProbeRunner(fail=True), _ProbeRunner(registered=False)])
+def test_a_new_body_a_failing_probe_or_an_unregistered_one_says_nothing_and_does_not_block(login, monkeypatch, runner):
+    monkeypatch.setattr(login.access, "runner_for", lambda conn: runner)
+    assert login._probe_body(_routed_conn()) is None
+
+
+def test_the_probe_only_runs_in_api_mode_when_routed_to_a_business_db(login, monkeypatch):
+    def boom(conn):
+        raise AssertionError("没切到业务库时不该跑")
+    monkeypatch.setattr(login.access, "runner_for", boom)
+    assert login._probe_body(CONN) is None
+    from dataclasses import replace
+    assert login._probe_body(replace(CONN, driver="psycopg2", route_db="appdb")) is None
+
+
+def test_a_routed_login_end_to_end_shows_the_row(login, monkeypatch, capsys):
+    from selfcheck import used_names
+    monkeypatch.setattr(login, "whitelist", lambda conn: sorted(used_names(Registry())))
+    monkeypatch.setattr(login, "_check_database",
+                        lambda conn: login.DbCheck("routed", "postgres", ("postgres", "appdb"), target="appdb", user="d"))
+    monkeypatch.setattr(login, "_try_route", lambda conn, target: login.RouteCheck(True))
+    monkeypatch.setattr(login.access, "runner_for", lambda conn: _ProbeRunner(usage="f"))
+    assert login.main(["--ip", IP, "--database", "appdb"]) == 0
+    row = _login_row(capsys.readouterr().out)
+    assert "登录时核对发现:procinfo.locate_schema:中间件上还是旧版本" in row
+
+
+# ---------------------------------------------------------------- 子技能接 Guard(vacuum / waitevent / lockwait)
+
+def _skill(name, module):
+    """按真实模块名加载某个技能的脚本:先清掉与它的兄弟模块同名的缓存(各技能都有 rules / render / model 这类同名模块,
+    谁先导入谁占名;按目录里实际有的文件名清,不手写名单)。"""
+    path = str(_ROOT / "skills" / name / "scripts")
+    for m in {p.stem for p in pathlib.Path(path).glob("*.py")}:
+        sys.modules.pop(m, None)
+    sys.path.insert(0, path)
+    try:
+        spec = importlib.util.spec_from_file_location("%s_stale_under_test" % module, pathlib.Path(path) / ("%s.py" % module))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.path.remove(path)
+
+
+_SUBS = [
+    ("gaussdb-vacuum", "vacuum", lambda m: (lambda runner, *a, **k: _touch(runner, m.VacuumReport()))),
+    ("gaussdb-waitevent", "waitevent", lambda m: (lambda runner, *a, **k: _touch(runner, m.WaitReport()))),
+    ("gaussdb-lockwait", "lockwait", lambda m: (lambda runner, *a, **k: _touch(runner, m.LockReport()))),
+]
+
+
+def _touch(runner, rep):
+    """替身 collect:跑一条取数(取回 [B@… 时 Guard 抛 StaleScriptError),成功就返回空报告。"""
+    runner.run("health.unused_index", {})
+    return rep
+
+
+@pytest.mark.parametrize("skill,module,fake", _SUBS)
+def test_a_sub_skill_failing_on_a_java_value_says_which_script_delta_and_fix(skill, module, fake, monkeypatch, capsys):
+    mod = _skill(skill, module)
+    monkeypatch.setattr(mod.access, "for_conn", lambda *a, **k: _Runner(rows={"health.unused_index": _unused()}))
+    monkeypatch.setattr(mod, "collect", fake(mod))
+    monkeypatch.setattr(mod.common.config, "resolve", lambda name=None: CONN)
+    assert mod.main(["-c", "x", "--format", "json"]) == 2
+    err = capsys.readouterr().err.splitlines()[0]
+    assert err.startswith("error: 白名单没对齐:health.unused_index:中间件上还是旧版本"), err
+    assert "scripts-delta-20261125.sql" in err and "scripts-align.sql" in err
+    assert [f.script for f in stale.recall(IP)] == ["health.unused_index"]
+
+
+@pytest.mark.parametrize("skill,module,fake", _SUBS)
+def test_a_sub_skill_with_an_old_body_still_reports_and_names_it(skill, module, fake, monkeypatch, capsys):
+    mod = _skill(skill, module)
+    old = [{k: v for k, v in _unused(primary="0")[0].items() if k != "table_name"}]
+    monkeypatch.setattr(mod.access, "for_conn", lambda *a, **k: _Runner(rows={"health.unused_index": old}))
+    monkeypatch.setattr(mod, "collect", fake(mod))
+    monkeypatch.setattr(mod.common.config, "resolve", lambda name=None: CONN)
+    assert mod.main(["-c", "x", "--format", "json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["findings"] == [] and payload["whitelist"]["items"][0]["script"] == "health.unused_index"
+    assert mod.main(["-c", "x"]) == 0
+    md = capsys.readouterr().out
+    assert md.startswith("# ") and md.index("## 白名单没对齐") < 400, "放在报告标题下面"
+    assert "缺本版新加的列 table_name" in md
+
+
+def test_health_merges_what_sub_skills_found_into_its_own_section(monkeypatch, capsys):
+    import aggregate
+
+    class _Done:
+        returncode, stderr = 0, ""
+        stdout = stale.json_with(json.dumps({"skill": "gaussdb-vacuum", "findings": []}),
+                                 [stale.Finding("vacuum.dead_tuples", stale.STALE, "列 autovac_enabled 取回来是 %s" % JAVA)])
+    r = aggregate.run_sub_skill("gaussdb-vacuum", "og", runner=lambda argv, **k: _Done())
+    assert r.ok and [f.script for f in r.whitelist] == ["vacuum.dead_tuples"]
+    ev = health._with_whitelist(health.HealthEvidence(), stale.Guard(_Runner()), "x", [r])
+    assert [f.script for f in ev.whitelist] == ["vacuum.dead_tuples"]

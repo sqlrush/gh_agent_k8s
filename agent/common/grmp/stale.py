@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Iterable, List, NamedTuple, Optional, Sequence
+from typing import Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 from . import deltas
 from .errors import QueryError
@@ -58,6 +58,113 @@ def stale_finding(script: str, rows, cols: Sequence[str]) -> Finding:
 
 def missing_finding(script: str) -> Finding:
     return Finding(script, MISSING, "", time.strftime(_STAMP))
+
+
+# ---------------------------------------------------------------- 缺本版新加的列
+
+_ALIAS = re.compile(r'\bAS\s+("?)(\w+)\1$', re.I)
+_BARE = re.compile(r'^(?:\w+\.)?("?)(\w+)\1$')
+_SELECT = re.compile(r"\bselect\b", re.I)
+
+
+def _select_items(sql: str) -> Optional[List[str]]:
+    """最外层第一个 SELECT 与 FROM 之间的输出项(跳过括号与引号内)。WITH / EXPLAIN 开头的不认(返回 None)。"""
+    s = "\n".join(line.split("--", 1)[0] for line in sql.splitlines()).strip().rstrip(";")
+    if re.match(r"\s*(with|explain)\b", s, re.I):
+        return None
+    m = _SELECT.search(s)
+    if not m:
+        return None
+    i, depth, start, items, quote = m.end(), 0, m.end(), [], None
+    while i < len(s):
+        ch = s[i]
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and ch == ",":
+            items.append(s[start:i].strip())
+            start = i + 1
+        elif depth == 0 and not re.match(r"\w", s[i - 1]):
+            word = re.match(r"(from|union|intersect|except)\b", s[i:], re.I)
+            if word:                              # 第一个 SELECT 没有 FROM 时在 UNION 处收住
+                items.append(s[start:i].strip())
+                return items
+        i += 1
+    items.append(s[start:].strip())
+    return items
+
+
+def _column_of(item: str) -> Optional[str]:
+    """一个输出项的列名:有别名取别名,裸列取列名;表达式没写别名、带模板占位、select * 一律认不出(None)。"""
+    item = re.sub(r"^distinct\s+", "", item.strip(), flags=re.I)
+    if "{{" in item or item.endswith("*"):
+        return None
+    m = _ALIAS.search(item) or _BARE.match(item)
+    if not m:
+        return None
+    quoted, name = m.group(1), m.group(2)
+    return name if quoted else name.lower()
+
+
+_EXPECTED: dict = {}
+
+
+def expected_columns(script: str) -> Optional[Tuple[str, ...]]:
+    """本版定义里这条脚本输出哪些列;有一项认不出就整条不认(返回 None)—— 宁可不查,不能误报「缺列」。"""
+    if script not in _EXPECTED:
+        try:
+            from .registry import Registry
+            items = _select_items(Registry().find(script).script_content)
+        except Exception:                       # noqa: BLE001 —— 本地定义读不到:不查
+            items = None
+        cols = [_column_of(x) for x in items] if items else None
+        _EXPECTED[script] = tuple(cols) if cols and all(cols) else None
+    return _EXPECTED[script]
+
+
+def missing_columns(script: str, rows) -> List[str]:
+    """取回了行、却少了本版定义里的列 —— 中间件上这条还是旧正文。没取回行、定义认不出时不判(空列表)。"""
+    first = next((r for r in rows or [] if isinstance(r, dict)), None)
+    want = expected_columns(script) if first is not None else None
+    if not want:
+        return []
+    have = {str(k).lower() for k in first}
+    return [c for c in want if c.lower() not in have]
+
+
+# ---------------------------------------------------------------- 登录时认正文新旧(只读一行)
+
+# 11-25 那份增量把业务库脚本的布尔列改成输出 1/0(M 兼容库上布尔列经中间件取回 [B@…)。procinfo.locate_schema 是其中
+# 最轻的一条:按名字查 pg_namespace 一行,查 pg_catalog 一定有。新正文 usage 是 1/0;旧正文是布尔 ——
+# A 兼容库取回 t / f,M 兼容库取回 [B@…。业务库类脚本,只在切到业务库时跑得了。
+BODY_PROBE = ("procinfo.locate_schema", {"schema": "pg_catalog"}, "usage")
+_OLD_BOOL = frozenset({"t", "f", "true", "false"})
+
+
+def judge_body(rows) -> Optional[Finding]:
+    """探针取回的一行 → 旧正文的发现;新正文或认不出(没取回行、列不在)返回 None,不猜。"""
+    script, _values, col = BODY_PROBE
+    row = next((r for r in rows or [] if isinstance(r, dict)), None)
+    if row is None or col not in row:
+        return None
+    value = str(row.get(col) or "").strip()
+    if is_java_object_text(value):
+        return stale_finding(script, rows, [col])
+    if value.lower() in _OLD_BOOL:
+        return Finding(script, STALE, "列 %s 取回来是 %r(布尔;本版这一列输出 1/0)" % (col, value), time.strftime(_STAMP))
+    return None
+
+
+def siblings(f: Finding) -> int:
+    """同一份增量里还更新了几条别的脚本 —— 一条认出是旧正文,同一份里的多半都没导。"""
+    d = delta_of(f)
+    hit = next((x for x in deltas.DELTAS if x.file == d), None)
+    return max(0, len(set(hit.added + hit.changed) - {f.script})) if hit else 0
 
 
 # ---------------------------------------------------------------- 属于哪份增量、怎么对齐
@@ -105,7 +212,7 @@ def one_line(findings: Sequence[Finding], prefix: str = "") -> str:
 
 
 def short_reason(f: Finding) -> str:
-    """取数时抛出去的那句(进各维度的「无法查询」原因):短,指向开头那一节。"""
+    """取数时抛出去的那句(进各部分的「无法查询」原因):短,指向报告开头那一节(健康检查与子技能都放在开头)。"""
     what = "没有登记" if f.kind == MISSING else "还是旧版本(取回的值不能用)"
     return "脚本 %s 在中间件白名单里%s,见报告开头「白名单没对齐」" % (f.script, what)
 
@@ -154,8 +261,71 @@ class Guard:
         cols = java_columns(rows)
         if cols:
             raise StaleScriptError(self._note(stale_finding(script, rows, cols)))
+        gone = missing_columns(script, rows)
+        if gone:
+            # 少了本版新加的列:旧正文。**记下但照常返回** —— 各技能对老白名单缺列本来就有兜底(如 health.long_xact
+            # 没有 waiting 列时当作没在等锁),抛出去会把能用的一维变成查不了;只在开头那一节点名、给对齐做法
+            self._note(Finding(script, STALE, "缺本版新加的列 %s" % "、".join(gone), time.strftime(_STAMP)))
+            return rows
         self.ok.add(script)
         return rows
+
+
+# ---------------------------------------------------------------- 子技能接入(vacuum / waitevent / lockwait,v1.5.9)
+
+def prepend(markdown: str, found: Sequence[Finding], rerun: str = "这项分析") -> str:
+    """把「白名单没对齐」一节放在报告标题下面(各技能 markdown 第一段是 # 标题)。没有发现原样返回。"""
+    block = section(found, rerun)
+    if not block:
+        return markdown
+    head, sep, rest = markdown.partition("\n\n")
+    if head.startswith("# ") and sep:
+        return head + "\n\n" + block + rest
+    return block + markdown
+
+
+def error_line(guard, exc) -> str:
+    """子技能取数失败时 stderr 的那一句。失败本身就是白名单没对齐(StaleScriptError)时整句说清(哪条、哪份增量、
+    怎么对齐)—— health 汇总只取 stderr 第一行当这个子技能的失败原因,这一句要自己说得清。别的失败照原样,
+    不拿顺手记下的「缺列」去盖住真正的原因。"""
+    if not isinstance(exc, StaleScriptError):
+        return "error: %s" % exc
+    found = list(getattr(guard, "found", []) or []) or [exc.finding]
+    return "error: 白名单没对齐:" + one_line(found)
+
+
+def json_with(text: str, found: Sequence[Finding]) -> str:
+    """在子技能的 findings JSON 信封里加 whitelist(有才加,只增);health 汇总读它,并进自己的「白名单没对齐」。"""
+    if not found:
+        return text
+    payload = json.loads(text)
+    payload["whitelist"] = {"items": [f.to_dict() for f in found], "fix": fix(found)}
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def from_json(text: str) -> List[Finding]:
+    """子技能 JSON 里的 whitelist → 发现。没有、形状不对一律空列表(这是附加信息,不影响 findings 的解析)。"""
+    try:
+        items = json.loads(text).get("whitelist", {}).get("items", [])
+        return [Finding(**{k: str(x.get(k, "")) for k in Finding._fields}) for x in items if isinstance(x, dict)]
+    except (ValueError, AttributeError, TypeError):
+        return []
+
+
+def target_of(conn_name: str) -> str:
+    """按实例记白名单问题的键:api 是实例 IP,直连是 host:port(与登录、自检同一个键)。取不到返回空串。"""
+    try:
+        from .. import config, session
+        return session.target_of(config.resolve(conn_name or None))
+    except Exception:                         # noqa: BLE001 —— 记不了就不记,不影响报告
+        return ""
+
+
+def record(guard, conn_name: str) -> None:
+    """这次取数认出的记下来、取数正常的从记录里删掉(登录、自检读)。"""
+    target = target_of(conn_name)
+    if target:
+        remember(target, getattr(guard, "found", []) or [], getattr(guard, "ok", ()) or ())
 
 
 # ---------------------------------------------------------------- 按实例记下来(登录、自检读)
@@ -204,6 +374,7 @@ def remember(target: str, found: Iterable[Finding], ok: Iterable[str] = ()) -> O
     return items
 
 
-__all__ = ["MISSING", "STALE", "Finding", "Guard", "StaleScriptError", "SECTION_TITLE", "java_columns",
-           "stale_finding", "missing_finding", "delta_of", "describe", "fix", "section", "one_line",
-           "short_reason", "recall", "remember"]
+__all__ = ["MISSING", "STALE", "Finding", "Guard", "StaleScriptError", "SECTION_TITLE", "BODY_PROBE",
+           "java_columns", "stale_finding", "missing_finding", "expected_columns", "missing_columns",
+           "judge_body", "siblings", "delta_of", "describe", "fix", "section", "one_line", "short_reason",
+           "prepend", "error_line", "json_with", "from_json", "target_of", "record", "recall", "remember"]

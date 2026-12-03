@@ -281,7 +281,6 @@ def test_on_demand_path_injects_too(monkeypatch):
 
 _NODE = shutil.which("node")
 needs_node = pytest.mark.skipif(_NODE is None, reason="本机没有 node")
-_SCRIPT = _ROOT / "gateway" / "static" / "legacy-compat.js"
 
 # 在 node 的 vm 里搭一小块浏览器:Crypto / Navigator 是类(补丁挂在原型上,与浏览器一致);
 # secure = 原生 crypto.subtle 与 navigator.clipboard 都在(https / localhost);document 只够复制用。
@@ -340,7 +339,8 @@ vm.runInContext("(async () => {\n" + body + "\n})()", ctx).then(
 def _js(tmp_path, body, mode="insecure", data=None):
     harness = tmp_path / "harness.js"
     harness.write_text(_HARNESS, encoding="utf-8")
-    args = [_NODE, str(harness), str(_SCRIPT), mode]
+    (tmp_path / "script.js").write_bytes(legacy.script())          # 网关实际发出的那份(v1.5.9 起两个文件拼成)
+    args = [_NODE, str(harness), str(tmp_path / "script.js"), mode]
     if data is not None:
         (tmp_path / "data.bin").write_bytes(data)
         args.append(str(tmp_path / "data.bin"))

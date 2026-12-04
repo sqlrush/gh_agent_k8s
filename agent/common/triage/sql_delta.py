@@ -1,0 +1,200 @@
+"""Top SQL 基线变化拆解(次数暴涨 vs 单次耗时恶化)、计划跳变识别与运维语句剥离。"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_MAINT_SQL_RE = re.compile(
+    r"^\s*(?:vacuum|analyze|create\s+(?:unique\s+)?index|reindex|cluster|copy\b|truncate\b|checkpoint\b)",
+    re.I,
+)
+_RATIO_THRESHOLD = 2.0
+
+
+@dataclass(frozen=True)
+class SqlDeltaItem:
+    """单条重点 SQL 的增量变化与驱动归因。"""
+    sql_id: str
+    query_sample: str
+    user_name: str
+    cur_calls: int
+    base_calls: int
+    cur_db_ms: float
+    base_db_ms: float
+    delta_db_ms: float
+    cur_avg_ms: float
+    base_avg_ms: float
+    calls_ratio: Optional[float]
+    avg_time_ratio: Optional[float]
+    driver: str                  # new_sql | calls_surge | per_call_slower | both | stable
+    delta_share_pct: float
+    is_new_sql: bool
+    plan_drifted: bool = False
+    distinct_plans: int = 1
+    is_maintenance: bool = False
+    first_seen: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "sql_id": self.sql_id,
+            "query_sample": self.query_sample,
+            "user_name": self.user_name,
+            "cur_calls": self.cur_calls,
+            "base_calls": self.base_calls,
+            "cur_db_ms": self.cur_db_ms,
+            "base_db_ms": self.base_db_ms,
+            "delta_db_ms": self.delta_db_ms,
+            "cur_avg_ms": self.cur_avg_ms,
+            "base_avg_ms": self.base_avg_ms,
+            "calls_ratio": self.calls_ratio,
+            "avg_time_ratio": self.avg_time_ratio,
+            "driver": self.driver,
+            "delta_share_pct": self.delta_share_pct,
+            "is_new_sql": self.is_new_sql,
+            "plan_drifted": self.plan_drifted,
+            "distinct_plans": self.distinct_plans,
+            "is_maintenance": self.is_maintenance,
+            "first_seen": self.first_seen,
+        }
+
+
+def _f(val: Any) -> float:
+    try:
+        return float(str(val).strip())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _i(val: Any) -> int:
+    return int(_f(val))
+
+
+def is_maintenance_sql(query_text: str) -> bool:
+    """识别 DDL/VACUUM/ANALYZE/COPY 等运维语句,避免误当业务慢 SQL 元凶。"""
+    return bool(_MAINT_SQL_RE.match(str(query_text or "")))
+
+
+def classify_sql_driver(
+    cur_calls: int,
+    base_calls: int,
+    cur_avg_ms: float,
+    base_avg_ms: float,
+) -> Tuple[str, Optional[float], Optional[float]]:
+    """拆解单条 SQL 耗时变化由「调用次数暴涨」还是「单次变慢」驱动。"""
+    if base_calls <= 0:
+        return "new_sql", None, None
+    c_ratio = round(cur_calls / base_calls, 2)
+    a_ratio = round(cur_avg_ms / base_avg_ms, 2) if base_avg_ms > 0 else None
+    calls_up = c_ratio >= _RATIO_THRESHOLD
+    avg_up = (a_ratio is not None and a_ratio >= _RATIO_THRESHOLD)
+    if calls_up and avg_up:
+        return "both", c_ratio, a_ratio
+    if calls_up:
+        return "calls_surge", c_ratio, a_ratio
+    if avg_up:
+        return "per_call_slower", c_ratio, a_ratio
+    return "stable", c_ratio, a_ratio
+
+
+def _drift_index(plan_drift_rows: Sequence[Mapping[str, Any]]) -> Dict[str, Mapping[str, Any]]:
+    out: Dict[str, Mapping[str, Any]] = {}
+    for r in plan_drift_rows:
+        sid = str(r.get("unique_query_id") or r.get("sql_id") or "").strip()
+        if sid:
+            out[sid] = r
+    return out
+
+
+def analyze_sql_deltas(
+    compare_rows: Sequence[Mapping[str, Any]] = (),
+    plan_drift_rows: Sequence[Mapping[str, Any]] = (),
+    top_sql_rows: Sequence[Mapping[str, Any]] = (),
+    *,
+    limit: int = 8,
+) -> Tuple[SqlDeltaItem, ...]:
+    """融合基线对比、计划跳变与实时 Top SQL,输出按业务增量贡献排序的 SQL 变化清单。"""
+    drift_by_id = _drift_index(plan_drift_rows)
+    items: List[SqlDeltaItem] = []
+
+    if compare_rows:
+        total_pos_delta = sum(
+            max(0.0, _f(r.get("delta_db_ms")))
+            for r in compare_rows
+            if not is_maintenance_sql(str(r.get("query_sample") or ""))
+        ) or 1.0
+        for r in compare_rows:
+            sid = str(r.get("sql_id") or "").strip()
+            sample = str(r.get("query_sample") or "").strip()
+            cur_calls = _i(r.get("cur_calls"))
+            base_calls = _i(r.get("base_calls"))
+            cur_db = round(_f(r.get("cur_db_ms")), 2)
+            base_db = round(_f(r.get("base_db_ms")), 2)
+            delta_db = round(_f(r.get("delta_db_ms")), 2)
+            cur_avg = round(_f(r.get("cur_avg_ms")), 2)
+            base_avg = round(_f(r.get("base_avg_ms")), 2)
+            driver, c_ratio, a_ratio = classify_sql_driver(cur_calls, base_calls, cur_avg, base_avg)
+            drift = drift_by_id.get(sid)
+            d_plans = _i(drift.get("distinct_plans")) if drift else 1
+            maint = is_maintenance_sql(sample)
+            share = 0.0 if maint or delta_db <= 0 else round(min(100.0, (delta_db / total_pos_delta) * 100.0), 1)
+            items.append(SqlDeltaItem(
+                sql_id=sid,
+                query_sample=sample[:120],
+                user_name=str(r.get("user_name") or "").strip(),
+                cur_calls=cur_calls,
+                base_calls=base_calls,
+                cur_db_ms=cur_db,
+                base_db_ms=base_db,
+                delta_db_ms=delta_db,
+                cur_avg_ms=cur_avg,
+                base_avg_ms=base_avg,
+                calls_ratio=c_ratio,
+                avg_time_ratio=a_ratio,
+                driver=driver,
+                delta_share_pct=share,
+                is_new_sql=(base_calls <= 0 or _i(r.get("is_new_sql")) == 1),
+                plan_drifted=(drift is not None and d_plans > 1),
+                distinct_plans=max(1, d_plans),
+                is_maintenance=maint,
+                first_seen=str(drift.get("first_seen") or "") if drift else "",
+            ))
+    elif top_sql_rows:
+        total_ms = sum(
+            max(0.0, _f(r.get("total_sec")) * 1000.0)
+            for r in top_sql_rows
+            if not is_maintenance_sql(str(r.get("query") or ""))
+        ) or 1.0
+        for r in top_sql_rows:
+            sid = str(r.get("unique_sql_id") or r.get("sql_id") or "").strip()
+            sample = str(r.get("query") or "").strip()
+            cur_ms = round(_f(r.get("total_sec")) * 1000.0, 2)
+            cur_avg = round(_f(r.get("avg_ms")), 2)
+            drift = drift_by_id.get(sid)
+            d_plans = _i(drift.get("distinct_plans")) if drift else 1
+            maint = is_maintenance_sql(sample)
+            share = 0.0 if maint else round(min(100.0, (cur_ms / total_ms) * 100.0), 1)
+            items.append(SqlDeltaItem(
+                sql_id=sid,
+                query_sample=sample[:120],
+                user_name=str(r.get("user_name") or "").strip(),
+                cur_calls=_i(r.get("calls")),
+                base_calls=0,
+                cur_db_ms=cur_ms,
+                base_db_ms=0.0,
+                delta_db_ms=cur_ms,
+                cur_avg_ms=cur_avg,
+                base_avg_ms=0.0,
+                calls_ratio=None,
+                avg_time_ratio=None,
+                driver="per_call_slower" if (drift is not None and d_plans > 1) else "stable",
+                delta_share_pct=share,
+                is_new_sql=False,
+                plan_drifted=(drift is not None and d_plans > 1),
+                distinct_plans=max(1, d_plans),
+                is_maintenance=maint,
+                first_seen=str(drift.get("first_seen") or "") if drift else "",
+            ))
+
+    items.sort(key=lambda x: (x.is_maintenance, -x.delta_db_ms, x.sql_id))
+    return tuple(items[:max(0, int(limit))])

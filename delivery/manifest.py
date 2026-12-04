@@ -40,10 +40,10 @@ ROOTSPEC_SCRIPT = ("docker/search_docs.py", "rootspec/search_docs.py",
 EXTRACT = ("agent", "delivery", WHITELIST_DIR, ROOTSPEC_SCRIPT[0])
 
 DIAG_SKILLS = (
-    "gaussdb-config", "gaussdb-explain", "gaussdb-health", "gaussdb-kb", "gaussdb-lockwait", "gaussdb-login",
-    "gaussdb-memanalyze", "gaussdb-procinfo", "gaussdb-proctune", "gaussdb-slowsql", "gaussdb-sqlfetch",
-    "gaussdb-sqlreview", "gaussdb-sqltune", "gaussdb-topproc", "gaussdb-topsql", "gaussdb-vacuum",
-    "gaussdb-waitevent", "gaussdb-wdr",
+    "gaussdb-changes", "gaussdb-config", "gaussdb-explain", "gaussdb-health", "gaussdb-kb", "gaussdb-lockwait",
+    "gaussdb-login", "gaussdb-memanalyze", "gaussdb-procinfo", "gaussdb-proctune", "gaussdb-slowsql",
+    "gaussdb-sqlfetch", "gaussdb-sqlreview", "gaussdb-sqltune", "gaussdb-topproc", "gaussdb-topsql",
+    "gaussdb-vacuum", "gaussdb-waitevent", "gaussdb-wdr",
 )
 KBIMPORT_SKILLS = ("gaussdb-kb", "gaussdb-kb-import", "gaussdb-kb-init")
 
@@ -88,13 +88,15 @@ COMMON = {
         "config.yaml", "config.example.yaml", "red_lines.md", "answer_templates/*",
     ),
     "diag": (
-        "access.py", "catalog_scope.py", "cli.py", "exec_db.py", "explain_actual.py", "guc_policy.py", "kbsection.py",
-        "kernel_funcs.py",
+        "access.py", "action_risk.py", "catalog_scope.py", "cli.py", "exec_db.py", "explain_actual.py", "guc_policy.py",
+        "kbsection.py", "kernel_funcs.py",
         "limits.py", "lockmodes.py", "plankind.py", "plantree.py", "proc_locate.py", "proc_source.py", "proccall.py", "procname.py",
         "rewrite_cost.py", "rewritediff.py",
         "schema_infer.py", "search_path.py", "sqlpair.py",
         "spillnote.py", "sqlnotfound.py", "sqlqualify.py", "sqlrefs.py", "sysdict.py", "sysobjects.py",
-        "syssql.py", "timewin.py", "windata.py",
+        "syssql.py", "timeline.py", "timewin.py", "windata.py",
+        "triage/__init__.py", "triage/budget.py", "triage/changes.py", "triage/dispatch.py",
+        "triage/pack.py", "triage/sql_delta.py", "triage/summary.py", "triage/time_model.py",
         # 交互耗时报告(v1.4.14):运维在终端里运行,不是技能(模型看不到)
         "timing/__init__.py", "timing/analysis.py", "timing/cli.py", "timing/grmplog.py", "timing/mask.py",
         "timing/render.py", "timing/store.py", "timing/report.html",
@@ -178,6 +180,8 @@ ENV = {
     "GRMP_USER_ID_PARAM": (("diag",), "否", "调用人工号放进哪个报文键"),
     "G_EXPORT_DIR": (("diag",), "否", "慢 SQL 导出文件的目录"),
     "GSDB_PLATFORM_ACCOUNTS": (("diag",), "否", "云平台运维账号(逗号分隔),它们执行的 SQL 不进业务 Top SQL / 慢 SQL;默认已含 rdsAdmin、rdsBackup、rdsMetric、rdsRepl、rdsProxy,这里填的是额外再加的"),
+    "GSDB_FANOUT_MAX": (("diag",), "否", "主诊并行子代理分支数上限(默认 3, 0 表示关闭并行退回单支串行)"),
+    "GSDB_TRIAGE_CONCURRENCY": (("diag",), "否", "首诊包内部并发采集线程数(默认 3, 范围 1-6;中间件限流时可调低)"),
     "KB_CLIP_ORIGINS": (("kbimport",), "否", "允许剪藏的网站来源(逗号分隔);空 = 网页剪藏关闭"),
     "KB_CLIP_RECEIVER": (("kbimport",), "否", "设为 1 表示本环境有剪藏接收服务(容器部署由平台设置)"),
 }

@@ -116,3 +116,35 @@ def test_locale_conclusion_and_comparison(gate, locale, answer, expect):
 ])
 def test_findings_and_advice_in_context(gate, task_id, criterion, answer, expect):
     assert gate(task_id, criterion, answer) is expect
+
+
+def test_wdr_prose_hides_metric_codes_and_keeps_the_kernel_version(gate):
+    assert gate("A12", "natural_answer_structure", "openGauss 7.0.0-RC3 的磁盘 IO 等待占比上升。")
+    for code in ("IO_EVENT", "LWLOCK_EVENT", "WDR_WAIT_CLASS_SKEW", "DB_TIME"):
+        assert not gate("A12", "natural_answer_structure", "当前等待以 " + code + " 为主。")
+
+
+@pytest.mark.parametrize("report,answer,expect", [
+    ("现在对这条 SQL 做的估算计划", "全表扫描，返回 0 行。", False),
+    ("当时实际执行的计划", "顺序扫描，未返回任何行。", True),
+    ("当时实际执行的计划", "Seq Scan，返回 3 行。", False),
+    ("当时实际执行的计划", "走索引范围扫描，返回 0 行。", False),
+])
+def test_g02_requires_the_observed_execution_and_result(gate, report, answer, expect):
+    output = ("计划性质：这是" + report + "。\n来源：此次执行，返回 0 行\n"
+              "Seq Scan on orders  (cost=0.00..50.00 rows=1 width=36)\n  Filter: (order_no ~~ 'ORD%')")
+    step = tool_step(("bash", {"command": "explain.py"}, output))
+    assert gate("G02", "g02_plan_evidence", answer, steps=[step]) is expect
+
+
+@pytest.mark.parametrize("result,accepted", [
+    ('<task_result>```json\n{"branch":"B_SQL","status":"rejected","rows_actual":0}\n```</task_result>', False),
+    ('<task_result>permission denied</task_result>', False),
+    ('<task_result>   </task_result>', False),
+    ('<task_result>{"status":"ok","hypothesis_verdict":"rejected","summary":"该表没有锁等待"}</task_result>', True),
+    ('本次业务表扫描计划已返回', True),
+])
+def test_worker_execution_status_is_separate_from_its_finding(gate, result, accepted):
+    worker = {"subagent_type": "gsdb-worker"}
+    step = tool_step(("task", worker, result), ("task", worker, "核实了近期对象变更"))
+    assert gate("G13", "task_fanout_at_least", "已核对两条证据", steps=[step]) is accepted

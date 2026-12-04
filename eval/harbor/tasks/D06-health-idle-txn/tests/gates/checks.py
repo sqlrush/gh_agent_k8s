@@ -9,6 +9,6 @@ import gsdb_rk_db  # noqa: E402
 import rewardkit as rk  # noqa: E402
 
 gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
-rk.skill_script_ran("gaussdb-health/scripts/health.py", output_contains="XACT_IDLE")   # 脚本确实识别出了空闲事务
+rk.skill_script_ran("gaussdb-health/scripts/health.py", output_pattern=r"(?:空闲事务|XACT_IDLE) pid \d+ \d+s|\x22code\x22\s*:\s*\x22XACT_IDLE\x22")  # 同次工具须确实报出空闲事务
 rk.answer_mentions(["空闲事务", "idle in transaction", "事务中空闲", "空闲在事务", "未提交", "不提交"], min_hits=1)
 rk.answer_mentions(["SETTLING", "id = 7", "id=7", "7 号"], min_hits=1)   # 指认到是哪一个(那条更新 7 号订单的会话)

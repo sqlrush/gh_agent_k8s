@@ -377,7 +377,12 @@ action_conditions:
     return kb
 
 
-def _d6_judge(cat):
+def test_r1_04_d6_real_disk_kb_adversarial_cases(tmp_path):
+    """覆盖 S14a/S14b/M12 全部 8 个真实磁盘 KB 对抗场景。"""
+    kb = _build_real_d6_kb(tmp_path)
+    cat = kbcatalog.load(kb)
+    old_id = "S2-20240501-PAY-旧版调大random_page_cost"
+    anti_id = "S2-20250601-PAY-禁止盲调内存参数反例"
     prof = EnvProfile(
         instance_key="pay__db",
         fingerprint=EnvFingerprint(version_raw="PostgreSQL 9.2.4 (GaussDB Kernel 505.2.1 build 123)"),
@@ -405,16 +410,6 @@ def _d6_judge(cat):
         }
         return validate(ledger, StructuredJudgment.from_dict(data), env_profile=prof, catalog=cat)
 
-    return _judge
-
-
-def test_r1_04_d6_real_disk_kb_adversarial_cases(tmp_path):
-    """覆盖 S14a/S14b/M12 全部 8 个真实磁盘 KB 对抗场景。"""
-    kb = _build_real_d6_kb(tmp_path)
-    cat = kbcatalog.load(kb)
-    old_id = "S2-20240501-PAY-旧版调大random_page_cost"
-    anti_id = "S2-20250601-PAY-禁止盲调内存参数反例"
-    _judge = _d6_judge(cat)
 
     # ① 图边 superseded_by 案例必须拦截(S14a)
     r1 = _judge({"priority": "P1", "owner": "dba", "text": "评估调整 random_page_cost", "evidence_ids": ["E2"], "manual": True, "kb_ref_id": old_id, "kb_conditions": ["仅限夜间批量窗口"]})

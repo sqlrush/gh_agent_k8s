@@ -224,7 +224,7 @@ def render_changes_markdown(report: ChangesReport, *, detail: bool = False) -> s
         for r in report.ddl_items[:ddl_cap]:
             obj = ".".join(p for p in (r.get("schema_name"), r.get("object_name")) if p)
             ts = r.get("mtime") or r.get("ctime") or ""
-            lines.append("- `%s` (%s) @ %s by %s" % (obj, r.get("object_type") or "-", ts, r.get("creator") or "-"))
+            lines.append("- `%s` (%s) @ %s，对象创建者 %s" % (obj, r.get("object_type") or "-", ts, r.get("creator") or "-"))
     stat_cap = len(report.stats_items) if detail else 5
     if report.stats_items:
         lines.append("### 统计信息与回收更新")
@@ -232,7 +232,10 @@ def render_changes_markdown(report: ChangesReport, *, detail: bool = False) -> s
             obj = ".".join(p for p in (r.get("schema_name"), r.get("table_name")) if p)
             ts = max((r.get(k) or "" for k in ("last_analyze", "last_autoanalyze", "last_vacuum", "last_autovacuum")),
                      default="")
-            lines.append("- `%s` live=%s dead=%s @ %s" % (obj, r.get("n_live_tup", "0"), r.get("n_dead_tup", "0"), ts))
+            live, dead = (r.get(k) for k in ("n_live_tup", "n_dead_tup"))
+            lines.append("- `%s` live=%s dead=%s @ %s" % (
+                obj, "未知" if live in (None, "") else live, "未知" if dead in (None, "") else dead, ts,
+            ))
     diff_cap = len(report.config_diffs) if detail else 5
     if report.config_diffs:
         lines.append("### GUC 参数变化")

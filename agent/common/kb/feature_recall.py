@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from ..reports import metric_text
 from . import catalog as kbcatalog
 from . import defect_match as kbdefect
 from . import env_weight as kbenv
@@ -195,7 +196,7 @@ def finding_label(f: Any) -> str:
     metric = str(getattr(f, "metric", "") or "")
     value = str(getattr(f, "value", "") or "")
     detail = f"{metric} = {value}" if metric and value else metric or value
-    return f"{label} {getattr(f, 'code', '')}" + (f"({detail})" if detail else "")
+    return f"{label} {metric_text(detail) or '诊断发现'}".strip()
 
 
 def rule_metadata(ref: Ref) -> Dict[str, Any]:

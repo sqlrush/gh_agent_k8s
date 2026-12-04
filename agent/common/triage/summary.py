@@ -53,11 +53,8 @@ def render_triage_summary(pack: TriagePack, *, ledger_path: str = "", max_bytes:
 
     if pack.evidence:
         lines.append("核心证据：")
-        for ev in pack.evidence[:5]:
+        for ev in pack.evidence[:3]:
             lines.append("- [%s] %s" % (ev.id, ev.summary))
-
-    if pack.reliability.warnings:
-        lines.append("可信度提醒：" + "；".join(pack.reliability.warnings[:2]))
 
     precs = pack.kb_hits.get("precedents") or []
     defects = pack.kb_hits.get("defects") or []
@@ -68,15 +65,25 @@ def render_triage_summary(pack: TriagePack, *, ledger_path: str = "", max_bytes:
             p0 = precs[0]
             anti = (" 禁忌:" + "、".join(p0["anti_patterns"][:2])) if p0.get("anti_patterns") else ""
             dist = (" 区分:" + str(p0["distinguishing_evidence"])[:40]) if p0.get("distinguishing_evidence") else ""
-            parts.append("先例 %s(%s)%s%s" % (p0["id"], p0.get("conclusion") or "?", anti, dist))
+            conditions = "；".join(p0.get("action_conditions") or [])
+            parts.append("先例 %s(%s)%s%s%s" % (p0["id"], p0.get("conclusion") or "?", anti, dist,
+                                           (" 条件:" + conditions) if conditions else ""))
         if defects:
             parts.append("缺陷 %s(%s)" % (defects[0]["id"], defects[0].get("verdict") or "受影响"))
         if rules:
-            parts.append("规范 %s" % rules[0]["id"])
+            rule = rules[0]
+            parts.append("规范 %s %s" % (rule["id"], rule.get("rule") or rule.get("title") or ""))
         lines.append("知识库前置：" + " ｜ ".join(parts))
 
     stop = pack.stop_decision
-    lines.append("停止评估：%s — %s" % (stop.code or "CONTINUE", stop.reason[:90]))
+    if stop.code == "STOP_EXPLAINED":
+        lines.append("下一步直接 render：按上列同次采样提交判断。")
+    else:
+        lines.append("停止评估：%s — %s" % (stop.code or "CONTINUE", stop.reason[:90]))
+    for ev in pack.evidence[3:5]:
+        lines.append("- [%s] %s" % (ev.id, ev.summary))
+    if pack.reliability.warnings:
+        lines.append("可信度提醒：" + "；".join(pack.reliability.warnings[:2]))
 
     if pack.skipped_items:
         lines.append("单项降级：" + "；".join(pack.skipped_items[:2]))
@@ -123,7 +130,11 @@ def build_judgment_template(pack: TriagePack) -> dict:
                 "inconclusive": {"confirmed_so_far": "本次没有已确认的实测记录",
                                  "missing_evidence": "缺少故障时段的实测数据",
                                  "next_step": "请补充故障时段的运行记录"}}
-    return _confirmed_template(cause_ids, time_ids, kb_tpl)
+    tpl = _confirmed_template(cause_ids, time_ids, kb_tpl)
+    if cause and cause.source == "triage.lock_chain":
+        tpl["root_causes"][0]["evidence_ids"].extend(
+            ev.id for ev in measured if ev.source == "env.profile" and ev.metric == "lockwait_timeout_seconds")
+    return tpl
 
 
 def _confirmed_template(cause_ids, time_ids, kb_tpl):

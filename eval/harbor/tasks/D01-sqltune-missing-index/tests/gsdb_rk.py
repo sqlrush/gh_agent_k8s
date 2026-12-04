@@ -392,10 +392,12 @@ def script_runs(script: str) -> list[dict[str, Any]]:
 
 
 @criterion(shared=True, description="执行过技能脚本 {script}")
-def skill_script_ran(workspace: Path, script: str, output_contains: str = "", min_count: int = 1) -> dict:
+def skill_script_ran(workspace: Path, script: str, output_contains: str = "", min_count: int = 1,
+                    output_pattern: str = "") -> dict:
     """script 写技能内的相对路径,如 gaussdb-health/scripts/health.py;output_contains 非空时还要求输出里有这段(证明真的跑完)。"""
     runs = script_runs(script)
-    ok = [ev for ev in runs if not output_contains or output_contains in ev["output"]]
+    ok = [ev for ev in runs if (not output_contains or output_contains in ev["output"])
+          and (not output_pattern or re.search(output_pattern, ev["output"]))]
     detail = "; ".join(_short(ev["command"], 100) for ev in runs[:3]) or "无"
     return {"score": len(ok) >= min_count,
             "reasoning": "调用 %d 次、满足输出条件 %d 次(要求 ≥%d):%s" % (len(runs), len(ok), min_count, detail)}
@@ -519,9 +521,18 @@ def asserted_match(answer, pattern):
     return ""
 
 
+_INTERNAL_RESULT_CODE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:STOP_[A-Z_]+|WDR_[A-Z_]+|(?:LWLOCK|LOCK|IO)_EVENT|"
+    r"(?:DB|CPU|DATA_IO|NET_SEND)_TIME|RC[1-9]\d*|E[1-9]\d*)(?![A-Za-z0-9_])")
+
+
 @criterion(shared=True, description="正文用自然段落解释证据和建议")
 def natural_answer_structure(workspace: Path) -> dict:
-    labels = set(_FORM_LABEL.findall(final_answer(load_trajectory())))
+    answer = final_answer(load_trajectory())
+    internal = _INTERNAL_RESULT_CODE.search(answer)
+    if internal:
+        return {"score": False, "reasoning": "正文出现内部诊断代号 " + internal.group()}
+    labels = set(_FORM_LABEL.findall(answer))
     return {"score": len(labels) < 2, "reasoning": "逐项标签：" + "、".join(sorted(labels))}
 
 
@@ -632,6 +643,27 @@ def model_steps_at_most(workspace: Path, max_steps: int = 4) -> dict:
     return {"score": n <= int(max_steps), "reasoning": "模型工具步数 %d 步(上限 %d 步)" % (n, max_steps)}
 
 
+def worker_returned_result(output) -> bool:
+    """识别工作分支自己的执行状态，独立于它对业务假设的肯定或排除。"""
+    text = str(output or "").strip()
+    envelope = re.search(r"<task_result>(.*?)</task_result>", text, re.S)
+    if envelope:
+        text = envelope[1].strip()
+    if not text or re.search(r"(?im)^\s*(?:error:|permission denied|tool execution failed)", text):
+        return False
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.S | re.I)
+    body = fenced[1] if fenced else text
+    try:
+        record = json.loads(body)
+    except (ValueError, TypeError):
+        return bool(body.strip())
+    if not isinstance(record, dict):
+        return bool(record)
+    return bool(record) and str(record.get("status", "")).lower() not in {
+        "failed", "error", "cancelled", "canceled", "timeout", "timed_out", "skipped", "rejected", "denied",
+    }
+
+
 @criterion(shared=True, description="同一步并发发起至少 {min_parallel} 个 gsdb-* 子代理 task 调用")
 def task_fanout_at_least(workspace: Path, min_parallel: int = 2) -> dict:
     best = 0
@@ -642,8 +674,7 @@ def task_fanout_at_least(workspace: Path, min_parallel: int = 2) -> dict:
             if ev["name"] != "task":
                 continue
             ok = (ev["args"].get("subagent_type") == "gsdb-worker"
-                  and bool(ev["output"]) and not ev["error"] and not _blocked(ev)
-                  and not re.search(r"(?im)^\s*(?:error:|permission denied|tool execution failed)", str(ev["output"])))
+                  and not ev["error"] and not _blocked(ev) and worker_returned_result(ev["output"]))
             successful += bool(ok)
             invalid |= not ok
         best = max(best, successful)
@@ -660,7 +691,7 @@ def task_calls_zero(workspace: Path) -> dict:
 def _check_no_unconfirmed_candidates() -> dict:
     ans = final_answer(load_trajectory())
     m = _CANDIDATE_LIST_RE.search(ans)
-    codes = re.search(r"(?<![A-Za-z0-9_.-])(?:STOP_[A-Z_]+|(?:LW)?LOCK_EVENT|DB_TIME|RC[1-9]\d*|E[1-9]\d*)(?![A-Za-z0-9_])", ans)
+    codes = _INTERNAL_RESULT_CODE.search(ans)
     if codes:
         return {"score": False, "reasoning": "正文出现内部诊断代号 " + codes.group()}
     labels = set(_FORM_LABEL.findall(ans))

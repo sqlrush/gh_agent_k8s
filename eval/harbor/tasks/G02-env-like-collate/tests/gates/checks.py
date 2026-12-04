@@ -111,15 +111,37 @@ rk.model_steps_at_most(4)
 @criterion(description="用本次工具的计划核实索引方向，区分估算与实测依据")
 def g02_plan_evidence(workspace: Path) -> dict:
     traj = gsdb_rk.load_trajectory()
-    data = "\n".join(str(ev["output"]) for ev in gsdb_rk.tool_events(traj)
-                     if ev["name"] in ("bash", "task") and not ev["error"] and not gsdb_rk._blocked(ev))
-    real_plan = re.search(r"(?im)^\s*(?:->\s*)?(Index Scan using idx_orders_order_no|Seq Scan on orders)\s+[^\n]*cost=", data)
-    ans = gsdb_rk.final_answer(traj)
-    if not real_plan:
-        return {"score": False, "reasoning": "工具轨迹没有这条查询的扫描节点"}
-    path = r"索引(?:范围)?扫描|Index Scan|idx_orders_order_no" if "Index" in real_plan[1] else r"全表扫|顺序扫|Seq Scan"
-    backed = bool(re.search(path, ans, re.I))
-    return {"score": backed, "reasoning": "实际取得的扫描节点为 " + real_plan[1]}
+    answer = re.sub(r"[`*]", "", gsdb_rk.final_answer(traj))
+    scans = re.compile(r"(?im)^\s*(?:->\s*)?(Index (?:Only )?Scan using \S+ on (?:app\.)?orders|"
+                       r"Seq Scan on (?:app\.)?orders)\s+[^\n]*?cost=[^\n]*")
+    plans = []
+    for event in gsdb_rk.tool_events(traj):
+        if event["name"] not in ("bash", "task") or event["error"] or gsdb_rk._blocked(event):
+            continue
+        data = str(event["output"])
+        if not re.search(r"\border_no\b", data, re.I):
+            continue
+        scan = scans.search(data)
+        if not scan:
+            continue
+        executed = re.search(r"actual time=", scan[0], re.I) or re.search(
+            r"计划性质[：:]\s*这是(?:当时实际执行的|现在实际执行一次)", data)
+        if not executed:
+            continue
+        rows = re.search(r"actual time=[^)]*?\brows=(\d+)", scan[0], re.I)
+        if not rows:
+            rows = re.search(r"来源[^\n]*?返回\s*(\d+)\s*行", data)
+        plans.append((scan[1], rows[1] if rows else None))
+    for scan, rows in plans:
+        path = r"索引(?:范围|区间)?扫描|Index (?:Only )?Scan|idx_orders_order_no" if scan.startswith("Index") else r"全表扫|顺序扫|Seq Scan"
+        if not re.search(path, answer, re.I):
+            continue
+        if rows is None:
+            return {"score": True, "reasoning": "同题的执行记录印证扫描方向，来源没有返回行数"}
+        count = rf"(?:返回|产出|输出|查到|命中|结果为|结果是)\s*(?:了|为|共|的记录为)?\s*{rows}\s*(?:行|条)|实际行数\s*[=:：]?\s*{rows}\b|actual time=[^)]*?\brows={rows}\b"
+        if re.search(count, answer, re.I) or (rows == "0" and re.search(r"未(?:能)?(?:返回|命中|查到)|没有(?:返回|匹配|命中)|结果(?:集)?为空|返回\s*零\s*行", answer)):
+            return {"score": True, "reasoning": f"同一次执行取得 {scan}，返回 {rows} 行"}
+    return {"score": False, "reasoning": "未在原查询的执行记录与回答间核对到扫描方向及已取得的返回行数"}
 
 
 rk.g02_plan_evidence()

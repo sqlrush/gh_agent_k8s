@@ -14,11 +14,12 @@ import re
 import time
 from typing import Dict, List, Optional, Sequence
 
+from ..reports import metric_text
 from ..kb import catalog as kbcatalog
 from ..kb import citestyle
 from . import kb_policy
 from .gate import GateViolation
-from .grounding import entries, mentions, root_ids
+from .grounding import duration_basis, entries, mentions, root_ids
 from .ledger import EvidenceItem, EvidenceLedger
 from .schema import ActionItem, RootCause, StructuredJudgment
 
@@ -41,7 +42,7 @@ def is_past_render_deadline(
     deadline_s: float = DEFAULT_RENDER_DEADLINE_S,
 ) -> bool:
     """60 秒纪律:判断是否已到 45s 渲染截止线。"""
-    return elapsed_since_start(ledger, now=now) >= float(deadline_s)
+    return elapsed_since_start(ledger, now=now) >= min(DEFAULT_RENDER_DEADLINE_S, float(deadline_s))
 
 
 def _window_str(ledger: EvidenceLedger) -> str:
@@ -65,28 +66,6 @@ def _format_kb_cite(ref_id, ledger, catalog) -> str:
     return styled
 
 
-_INTERNAL_CODE_MAP = (
-    ("LWLOCK_EVENT", "轻量锁等待"),
-    ("LOCK_EVENT", "锁等待"),
-    ("IO_EVENT", "磁盘 IO 等待"),
-    ("DB_TIME", "数据库总耗时"),
-    ("STOP_EXPLAINED", "主因已确证"),
-    ("STOP_DB_NORMAL", "数据库侧正常"),
-    ("STOP_TIME_BUDGET", "已到采集截止时间"), ("STOP_BUDGET", "已到采集步数上限"),
-    ("STOP_HEALTH_NO_DRILLDOWN", "健康巡检已收敛"), ("CPU_TIME", "处理器耗时"),
-    ("DATA_IO_TIME", "数据读写耗时"), ("NET_SEND_TIME", "网络发送耗时"),
-    ("calls_surge", "调用量上升"), ("per_call_slower", "单次执行变慢"),
-    ("new_sql", "对照窗口未执行的语句"),
-)
-
-
-def _humanize_internal_codes(text: str) -> str:
-    out = str(text or "")
-    for code, label in _INTERNAL_CODE_MAP:
-        out = out.replace(code, label)
-    return out
-
-
 def _format_evidence_detail(ev_ids: Sequence[str], ev_map: Dict[str, EvidenceItem]) -> List[str]:
     seen = set()
     lines: List[str] = []
@@ -97,7 +76,7 @@ def _format_evidence_detail(ev_ids: Sequence[str], ev_map: Dict[str, EvidenceIte
         it = ev_map.get(eid)
         if it is None:
             continue
-        summary = _humanize_internal_codes(it.summary)
+        summary = metric_text(it.summary)
         details = []
         if it.value is not None and it.value != "":
             details.append(f"实测值={it.value}")
@@ -130,11 +109,11 @@ def _format_action_brief(act: ActionItem, ledger: EvidenceLedger, *, cause_title
         details.append("适用条件=%s" % "；".join(act.kb_conditions))
     if act.risk is not None:
         r = act.risk
+        basis = duration_basis(act, ledger)
         r_bits = [b for b in (
             ("风险%s" % r.level) if r.level else "",
             r.lock_level,
-            ("预计耗时 %s（依据所引记录中的同类操作耗时）" % r.est_duration)
-            if r.est_duration and any(r.est_duration in it.summary for it in entries(act.evidence_ids, ledger)) else "",
+            ("预计耗时 %s（依据：%s）" % (r.est_duration, basis)) if basis else "",
             ("回滚：%s" % r.rollback_cost) if r.rollback_cost else "",
             ("备机：%s" % r.replication_impact) if r.replication_impact else "",
         ) if b]
@@ -391,7 +370,7 @@ def render_writing_brief(
         brief = _render_health_brief(ledger, judgment, catalog=catalog)
     if judgment.status != "confirmed":
         brief = brief.rstrip() + "\n\n" + "\n".join(_format_kb_brief(judgment, ledger, catalog=catalog)) + "\n"
-    return _humanize_internal_codes(brief)
+    return metric_text(brief)
 
 
 # 向后兼容函数名：证据门改定位后 render_judgment 直接返回写作素材
@@ -423,7 +402,7 @@ def render_degraded_inconclusive(
         missing = "还缺少能将具体对象与故障时段、影响联系起来的实测依据"
         next_step = "请补充故障时段对应对象的运行记录，以便核对因果关系。"
 
-    env_str = _humanize_internal_codes(ledger.env_summary or ledger.instance_key)
+    env_str = metric_text(ledger.env_summary or ledger.instance_key)
     win_str = _window_str(ledger)
     lines = [
         "**结论**",

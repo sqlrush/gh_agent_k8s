@@ -120,6 +120,8 @@ def _cmd_triage(args: argparse.Namespace) -> int:
     except (ConfigError, access.AccessError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
+    if getattr(args, "query_stdin", False):
+        args.query = sys.stdin.read().strip()
     kb_dir = kbconfig.resolve_kb_dir(args.kb)
     tier = "fast" if str(args.tier or "").strip().lower() == "quick" else args.tier
     pack = tpack.collect_triage(
@@ -254,7 +256,7 @@ def _confirm_findings(args, profile, res_map):
         new_items.append(EvidenceItem(
             id="", source="confirm.xact_rollback_risk", kind="measured", category="risk",
             metric="rollback_observation", value=dict(res_map["risk"].rows[0]), objects=(f"pid={args.pid}",),
-            summary="会话 pid=%d 的事务与持锁采样" % args.pid,
+            summary=f"会话 pid={args.pid} 的事务与持锁采样。{card.rollback_cost}。{card.lock_level}",
             confirmed=True,
         ))
     if "table" in res_map and res_map["table"].ok and res_map["table"].rows:
@@ -358,7 +360,8 @@ def _degrade(ledger, violations, reason):
     pack = build_pack(ledger, md, degraded=True, degrade_reason=reason)
     save_pack(pack)
     mem_store.record_conclusion(ledger.instance_key, pack)
-    print(md, end="")
+    print(md, end="", flush=True)
+    print("本次采证已收口，请现在根据以上已知事实和缺口写给用户。用户补充了下一步所需信息后再开新一轮。", file=sys.stderr)
     return 0
 
 
@@ -563,7 +566,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tri = sub.add_parser("triage", help="执行首诊包并发采集并初始化证据台账")
     _add_conn_args(p_tri)
-    p_tri.add_argument("--query", default="", help="用户故障现象描述(用于知识库前置检索)")
+    request = p_tri.add_mutually_exclusive_group()
+    request.add_argument("--query", default="", help="用户故障现象描述(用于知识库前置检索)")
+    request.add_argument("--query-stdin", action="store_true", help="从标准输入原样读取现象与所附查询")
     p_tri.add_argument("--intent", default="diagnose", help="意图: diagnose/health/emergency/sql")
     p_tri.add_argument("--tier", default="standard", help="深度档位: fast/quick/standard/deep")
     p_tri.add_argument("--kb", default=None, help="知识库目录覆盖")
@@ -599,7 +604,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rd.add_argument("--instance-key", default=None)
     p_rd.add_argument("--judgment", default="-", help="StructuredJudgment JSON 文件路径或 '-'")
     p_rd.add_argument("--kb", default=None)
-    p_rd.add_argument("--deadline", type=float, default=DEFAULT_RENDER_DEADLINE_S)
+    p_rd.add_argument("--deadline", type=float, default=DEFAULT_RENDER_DEADLINE_S,
+                      help="可缩短渲染时限；最长为首诊开始后 45 秒")
     p_rd.add_argument("--peer-review", action="store_true", help="显式触发同行复核反证自检")
     p_rd.add_argument("--peer-reviewed", action="store_true", help="已完成同行复核自检,放行终稿渲染")
 

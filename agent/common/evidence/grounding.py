@@ -120,6 +120,24 @@ def entries(ids, ledger):
     return [by_id[i] for i in dict.fromkeys(ids) if i in by_id and by_id[i].kind == "measured" and by_id[i].confirmed]
 
 
+def duration_basis(action, ledger):
+    """处置耗时的估算只能引用同类操作的实测时长。"""
+    duration = action.risk.est_duration if action.risk else ""
+    if not duration or not re.search(r"\d", duration):
+        return ""
+    operations = (r"回滚|rollback", r"建(?:立)?索引|创建索引|create\s+index",
+                  r"收集统计|analy[sz]e", r"回收连接|断开(?:连接|会话)|结束会话", r"重启")
+    action_text = action.text + " " + action.risk.rollback_cost
+    for item in entries(action.evidence_ids, ledger):
+        for clause in re.split(r"[；;。\n]", item.summary):
+            if not any(re.search(op, action_text, re.I) and re.search(op, clause, re.I) for op in operations):
+                continue
+            if re.search(r"(?:实际|实测|曾|上次|历史|演练|同类).{0,60}?(?:耗时|用时|历时)\s*(?:为|约)?\s*"
+                         + re.escape(duration) + r"(?![\d.])", clause):
+                return clause.strip()
+    return ""
+
+
 def _anchors(root):
     text = root.primary_object or root.title
     explicit = identifiers(text)
@@ -264,6 +282,10 @@ def proof_errors(root: RootCause, ledger: EvidenceLedger):
     if missing:
         yield "db_mechanism", f"实测证据没有支持该机制：{missing}"
     for it in direct + exists + magnitude + chain + timed:
+        if it.source == "env.profile" and it.metric == "lockwait_timeout_seconds" and _LOCK.search(root.db_mechanism + root.title):
+            if it in exists + magnitude + chain + timed:
+                yield "confirm_check", f"{it.id} 是配置上限；存在性、时段、量级和因果链请引用现象本身的实测记录"
+            continue
         if it.objects and not _supports_object(root, [it]) and it.category not in ("time_model", "wait_event"):
             yield "confirm_check", "条件引用了另一个对象的记录"
             break
@@ -325,6 +347,25 @@ def _metric_amounts(it):
     return {_amount(n, unit) for n in (it.value, it.baseline) if isinstance(n, (int, float))}
 
 
+def _query_cap_in_context(before, number, rows):
+    """只认所引原语句的行数上限，不能用 LIMIT 证明实际行数。"""
+    clause = re.split(r"[，,。；;]", before)[-1]
+    if re.search(r"实际|实测|返回|回滚|影响|扫描了|命中了", clause):
+        return False
+    if not re.search(r"(?:取前|再取|最多取|至多取|取\s*[a-z_][\w.]*\s*(?:最大|最小)的)\s*$", clause):
+        return False
+    for item in rows:
+        if item.source != "sqltune.plan":
+            continue
+        statement, separator, _ = item.summary.partition("。")
+        if not separator or not statement.startswith("本次语句 ") or re.search(r"--|/\*|\$[\w]*\$", statement):
+            continue
+        limit = re.search(r"\blimit\s+(\d+)\s*;?\s*$", statement, re.I)
+        if limit and Decimal(limit[1]) == number:
+            return True
+    return False
+
+
 def ungrounded_number(text, rows, context=""):
     """先核单位，再核其余数字。台账编号、时间戳不能冒充等待者数或贡献率。"""
     facts = normalize(" ".join([*(item_text(it) for it in rows), context]))
@@ -335,6 +376,8 @@ def ungrounded_number(text, rows, context=""):
     for m in _AMOUNT.finditer(text):
         kind, value = _amount(*m.groups())
         if (kind, value) in amounts:
+            continue
+        if kind in ("行", "条") and _query_cap_in_context(text[:m.start()], value, rows):
             continue
         if kind == "%" and re.search(r"(?:约|大致|大概)\s*$", text[:m.start()]):
             half_unit = Decimal(5).scaleb(value.as_tuple().exponent - 1)
@@ -359,15 +402,29 @@ def _kb_context(ids, ledger, catalog):
     return " ".join(s for row in records for k in fields for _, s in strings(row.get(k)))
 
 
+_WAIT_DURATION = re.compile(
+    r"(?:等锁|锁等待|等待锁|(?:已被|被)阻塞|已等待)(?:已持续|已达|长达|了|耗时|时间为|时长为|持续)?"
+    r"\s*(?:大约|约)?\s*(\d+(?:\.\d+)?)\s*(毫秒|分钟|小时|秒|ms|s)(?![A-Za-z])", re.I)
+
+
+def _wait_times(items):
+    amounts = set()
+    for item in items:
+        if re.fullmatch(r"(?:lock_)?wait_(?:ms|s|seconds)", item.metric, re.I):
+            amounts.update(_metric_amounts(item))
+        for hit in _WAIT_DURATION.finditer(item.summary):
+            amounts.add(_amount(*hit.groups()))
+    return amounts
+
+
 def _root_claim_errors(root, ledger, common):
     ids = root_ids(root)
     values = (root.title, root.impact, root.app_view, root.db_mechanism, root.mechanism, *root.evidence_points)
     direct = entries(ids, ledger)
     for value in values:
-        for hit in re.finditer(r"(?:等锁|锁等待)(?:已持续|已达|长达|了|耗时|时间为|时长为)?\s*(\d+(?:\.\d+)?)\s*(毫秒|分钟|小时|秒|ms|s)(?![A-Za-z])", value, re.I):
-            # 等待方语句的开始时间只能证明运行年龄。直接等待计时或等待区间才证明锁等待时长。
-            clocks = [it for it in direct if re.search(r"lock_wait_(?:ms|s)|锁等待时长|(?:等锁|锁等待)(?:已持续|了|长达|耗时|时间为)?\s*\d|等待锁耗时|已等(?:待)?\s*\d", it.metric + " " + it.summary)]
-            if not clocks or ungrounded_number(hit[1] + hit[2], clocks):
+        for hit in _WAIT_DURATION.finditer(value):
+            # 等待方语句的年龄与同一记录中的事务年龄均不能用作实际等锁时长。
+            if _amount(*hit.groups()) not in _wait_times(direct):
                 yield "root_causes", "gate2.unsupported_number", "所引记录没有测得该锁等待时长"
         foreign = _named_facts(value, direct, common)
         if foreign:

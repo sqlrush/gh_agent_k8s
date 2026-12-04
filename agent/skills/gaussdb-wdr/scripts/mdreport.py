@@ -129,7 +129,7 @@ def _load_section(m, load: list) -> str:
 
 
 def _finding(m, f) -> str:
-    out = "### %s %s · %s\n\n- 证据：%s\n" % (f.sev.label(), f.code, f.dim, f.evidence_line)
+    out = "### %s %s · %s\n\n- 证据：%s\n" % (f.sev.label(), f.name, f.dim, f.evidence_line)
     if f.app_view:
         out += "- 应用视角：%s\n" % f.app_view
     if f.mechanism:
@@ -164,7 +164,7 @@ def _solutions(m) -> str:
     out = "## ③ 解决方案\n\n"
     groups: Dict[str, List[str]] = {p: [] for p in PRIORITIES}
     for f in m.findings:
-        groups.setdefault(f.priority, []).extend("%s：%s" % (f.code, s) for s in f.suggestions)
+        groups.setdefault(f.priority, []).extend("%s：%s" % (f.name, s) for s in f.suggestions)
     if not any(groups.values()):
         return out + "本次没有经验证的优化建议（没通过验证的见附录的校验区）。\n\n"
     for p in PRIORITIES:

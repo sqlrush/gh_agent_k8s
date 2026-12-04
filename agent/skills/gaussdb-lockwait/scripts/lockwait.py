@@ -427,7 +427,7 @@ def render_markdown(rep: LockReport) -> str:
     if ddl:
         out.append("## DDL 引起的锁等待\n")
         for f in ddl:
-            out.append("- **%s**（%s）：%s" % (f.code, f.severity.label(), f.evidence))
+            out.append("- **%s**（%s）：%s" % (f.metric, f.severity.label(), f.evidence))
         out.append("")
 
     out.append("\n" + _render_recovery_section(rep))

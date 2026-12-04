@@ -15,6 +15,7 @@ from .. import timeline as tl
 from ..grmp.safe_call import SafeResult, collect_stale_findings, format_unavailable, safe_run
 from ..kb import env_weight as kbenv
 from ..kb import query as kbquery
+from ..kb import types as kbtypes
 from . import budget as tbudget
 from . import changes as tchanges
 from . import dispatch as tdispatch
@@ -284,6 +285,7 @@ def _kb_hits_from_result(res: kbquery.QueryResult) -> Dict[str, List[Dict[str, A
             "superseded": list(c.meta.get("superseded") or []),
             "expires_at": str(c.meta.get("expires_at") or ""),
             "anti_patterns": list(c.meta.get("anti_patterns") or []),
+            "action_conditions": kbtypes.as_list(c.meta.get("action_conditions")),
             "related_runbooks": list(c.meta.get("related_runbooks") or []),
         })
     for cl in item.clauses:
@@ -330,7 +332,7 @@ def _build_evidence(
 
     tmodel.add_evidence(add, tm)
     for r0 in locks.root_sessions:
-        age_txt = ("，持续 %.1fs" % float(r0["xact_age_s"])) if float(r0.get("xact_age_s") or 0.0) > 0 else ""
+        age_txt = ("，事务已持续 %.1fs" % float(r0["xact_age_s"])) if float(r0.get("xact_age_s") or 0.0) > 0 else ""
         wait_txt = ("（等待方语句最长已运行 %.1fs）" % float(r0["max_wait_s"])) if float(r0.get("max_wait_s") or 0.0) > 0 else ""
         obj_txt = ("，对象 %s" % r0["lock_object"]) if r0.get("lock_object") else ""
         add("triage.lock_chain", "lock",
@@ -439,7 +441,7 @@ _SQL_TABLE_RE = re.compile(
     re.I,
 )
 _CHANGE_CORROBORATION_RE = re.compile(
-    r"(?:上线|发布|变更|改动|ddl|加索引|删索引|改参数|参数变化|并行|互证|同时|多分支)",
+    r"(?:上线|发布|变更|改动|\bddl\b|加索引|删索引|改参数|参数变化)",
     re.I,
 )
 _SYS_OBJ_PREFIXES = ("pg_", "gs_", "dbe_", "snapshot.", "information_schema.")
@@ -537,15 +539,8 @@ def _has_lock_conflict_signals(
     wdr_requested: bool,
     memory_pressure: bool,
 ) -> bool:
-    """判断实时阻塞链之外是否存在冲突信号或多分支互证线索。
-
-    仅当确实存在需要独立分支交叉验证的冲突线索时返回 True:
-      1. 多根阻塞(>1 个根会话)或存在死锁环;
-      2. 显式多维资源/WDR 需求(wdr_requested / memory_pressure);
-      3. 存在独立的 SQL 计划跳变或基线对比显著异常增幅(≥30%);
-      4. 存在 GUC 参数变更(config_diffs);
-      5. 存在真实运行期近期 DDL 变更(排除刚启库/初始化建表 <0.5h),或用户显式请求变更/上线/并行互证且确有变更记录。
-    """
+    """多根或环路、独立的慢查询或资源问题、同对象的运行期变更都需额外核对。
+    初始化建表只在问题明确涉及上线或变更时追溯。"""
     if len(locks.root_sessions) != 1 or locks.has_cycle:
         return True
     if wdr_requested or memory_pressure or tdispatch.explicit_select(query_text) or re.search(r"(?:查询|报表|慢\s*SQL).{0,45}(?:慢|超时)|(?:另一边|另一路|同时).{0,55}(?:查询|扫描)", query_text, re.I):
@@ -772,7 +767,8 @@ def collect_triage(
     plan = tdispatch.build_dispatch_plan(
         intent=intent, stop=stop, started_at=started_wall, env=env,
         candidates=tdispatch.infer_candidate_branches(
-            session_handle=session_handle, query_text=query_text, lock_already_observed=bool(locks.root_sessions and locks.root_sessions[0].get("state")),
+            session_handle=session_handle, query_text=query_text,
+            lock_already_observed=bool(len(locks.root_sessions) == 1 and not locks.has_cycle and locks.root_sessions[0].get("state")),
             dominant_wait_class=tm.dominant_wait_class,
             has_blocking_chain=bool(locks.root_sessions or locks.has_cycle),
             top_sql_ids=tuple(s.sql_id for s in biz_sqls[:2] if s.sql_id and

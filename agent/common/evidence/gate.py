@@ -556,7 +556,7 @@ def _check_action_support(act, field, roots, status, ledger, violations):
     if binding or act.priority in ("P0", "P1"):
         card = act.risk
         risk = act.risk_reason or (card and (card.rollback_cost or card.replication_impact
-                                            or card.lock_level or card.est_duration))
+                                            or card.lock_level or grounding.duration_basis(act, ledger)))
         for key, value in (("why", act.why), ("verify", act.verify), ("risk_reason", risk), ("manual", act.manual)):
             if not value:
                 violations.append(GateViolation(f"{field}.{key}", "gate3.action_elements",

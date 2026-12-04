@@ -89,8 +89,9 @@ def test_new_fields_land_where_the_template_says(tmp_path):
     assert "- 引发它的语句：sql_id `111`" in culprit
     sol = out[out.index("## ③ 解决方案"):out.index("## ④ 总结和结论")]
     # 告警级的发现被 interp 排成 P0;严重级的没给优先级 → 按严重度落 P0
-    assert sol.index("### P0(最优先)") < sol.index("WDR_WAIT_CLASS_SKEW：按主键顺序加锁")
-    assert "WDR_DEADLOCK：捕获死锁后重试" in sol and "### P1" not in sol
+    assert sol.index("### P0(最优先)") < sol.index("等待类倾斜：按主键顺序加锁")
+    assert "死锁数：捕获死锁后重试" in sol and "### P1" not in sol
+    assert "WDR_WAIT_CLASS_SKEW" not in sol and "WDR_DEADLOCK" not in sol
     end = out[out.index("## ④ 总结和结论"):out.index("## 附录")]
     assert "先解决锁,再调报表。" in end and "- 需要就 111 做一次调优吗?" in end
     assert end.index("本报告经脚本只读采集") < end.index("需要就 111")

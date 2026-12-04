@@ -91,7 +91,7 @@ def branch_command(branch: DispatchBranch, plan: DispatchPlan, ledger_path: str 
     prefix = branch.command if branch.command.startswith("python3 ") else "python3 " + branch.command
     args = list(branch.args)
     if branch.skill == "gaussdb-sqltune" and ledger_path:
-        args.extend(("--ledger", ledger_path))
+        args.extend(("--ledger", ledger_path, "--format", "brief"))
     until = min(plan.started_at + plan.render_deadline_s, time.time() + plan.branch_timeout_s)
     cmd = prefix + " " + shlex.join(args + ["--branch-deadline", str(int(until))])
     if branch.stdin:
@@ -119,7 +119,7 @@ def fanout_max(env: Optional[Mapping[str, str]] = None) -> int:
 def explicit_select(question: str) -> str:
     """识别题述中引号内的原句，或位于末尾并以 SELECT 起始的单条语句。"""
     quoted = re.search(r"`(SELECT\s+[^`]+)`", question, re.I)
-    bare = re.search(r"(?:^|[：:；;，,。\n])\s*(SELECT\s+[^；。\n]+?)\s*[。；]?\s*$", question, re.I)
+    bare = re.search(r"(?:^|[：:；;，,。\n])\s*(SELECT\s+[^；。]+?)\s*[。；]?\s*$", question, re.I)
     match = quoted or bare
     if not match:
         return ""
@@ -183,12 +183,7 @@ def infer_candidate_branches(
 
     # 若等待链已经解释更新卡顿，直接验证用户明确给出的独立查询。保留完整原句交给只读计划守卫。
     explicit = explicit_select(query_text)
-    if explicit and lock_already_observed and not has_recent_changes:
-        return (DispatchBranch(id="B_SQL", hypothesis="核对用户指定查询的过滤与排序路径", skill="gaussdb-sqltune",
-                command="$GSDB_SKILLS_DIR/gaussdb-sqltune/scripts/sqltune.py", args=sess_arg + ("--sql-stdin",),
-                stdin=explicit, question="当前查询实际使用哪种扫描路径？", est_seconds=22.0),)
-
-    if has_blocking_chain or dominant_wait_class == "LOCK_EVENT":
+    if (has_blocking_chain or dominant_wait_class == "LOCK_EVENT") and not (explicit and lock_already_observed):
         branches.append(DispatchBranch(
             id="B_LOCK", hypothesis="确证阻塞链唯一根会话与根事务来源",
             skill="gaussdb-lockwait", command="$GSDB_SKILLS_DIR/gaussdb-lockwait/scripts/lockwait.py",
@@ -196,7 +191,13 @@ def infer_candidate_branches(
             est_seconds=22.0, priority=1,
         ))
 
-    if top_sql_ids and dominant_wait_class in ("CPU", "IO_EVENT", "LWLOCK_EVENT", "LOCK_EVENT", "OTHER", ""):
+    if explicit:
+        branches.append(DispatchBranch(
+            id="B_SQL", hypothesis="核对用户指定查询的过滤与排序路径", skill="gaussdb-sqltune",
+            command="$GSDB_SKILLS_DIR/gaussdb-sqltune/scripts/sqltune.py", args=sess_arg + ("--sql-stdin",),
+            stdin=explicit, question="当前查询实际使用哪种扫描路径？", est_seconds=22.0, priority=2,
+        ))
+    elif top_sql_ids and dominant_wait_class in ("CPU", "IO_EVENT", "LWLOCK_EVENT", "LOCK_EVENT", "OTHER", ""):
         branches.append(DispatchBranch(
             id="B_SQL", hypothesis="确证头号增量 SQL 执行计划或扫描放大根因",
             skill="gaussdb-sqltune", command="$GSDB_SKILLS_DIR/gaussdb-sqltune/scripts/sqltune.py",

@@ -61,10 +61,9 @@ def render_markdown(rep: hc.HistReport, findings: List[Finding], conn: str, limi
         part = "有落表样本覆盖的那部分" if rep.gaps else ""
         return out + ("**时段内%s没有采到锁等待**（%d 个样本里没有一个在等锁）。短于 %.0f 秒的等待可能采不到。\n"
                       % (part, rep.status.samples, rep.status.step_s)) + limits_text(rep)
-    out += "## 判定\n\n| 严重度 | Code | 指标 | 值 | 阈值 | 证据 |\n|---|---|---|---|---|---|\n"
+    out += "## 判定\n\n| 严重度 | 指标 | 值 | 阈值 | 证据 |\n|---|---|---|---|---|\n"
     for f in findings:
-        out += "| %s | %s | %s | %s | %s | %s |\n" % (f.severity.name, f.code, f.metric, f.value,
-                                                     f.threshold, f.evidence)
+        out += "| %s | %s | %s | %s | %s |\n" % (f.severity.label(), f.metric, f.value, f.threshold, f.evidence)
     out += "\n" + render_chains(rep) + render_roots(rep) + render_pairs(rep, limit)
     out += ("## 说明\n\n- 这是事后回看，**不生成 kill 语句**：当时的会话可能已结束，会话号也可能被复用。"
             "现在还堵着的话，先跑此刻的锁等待分析（不带 --from/--to）再处置。\n"
@@ -77,11 +76,14 @@ def render_chains(rep: hc.HistReport) -> str:
     out = "## 阻塞链（等待者 → … → 根）\n\n"
     for i, c in enumerate(rep.chains[:10], 1):
         root = rep.session(c.path[-1])
+        waiter = rep.session(c.path[0])
         tag = "（根，%s）" % root.state if root and root.state else "（根，%s）" % hc.NOT_SAMPLED
         out += ("%d. %s → **%d%s** — 链头等 %s%s，约 %.0f 秒（%s – %s）；链头语句 %s\n"
                 % (i, " → ".join(str(x) for x in c.path[:-1]), c.path[-1], tag, c.lock,
                    "（%s）" % c.lock_object if c.lock_object else "", c.wait_s, c.first[11:], c.last[11:],
                    _sql_label(c.sql_id, c.query) or "（采样里没记语句）"))
+        if waiter and waiter.app:
+            out += "   等待应用：%s（会话 %d）\n" % (waiter.app, waiter.sessionid)
     if len(rep.chains) > 10:
         out += "\n…另有 %d 条较短的链，见下面的阻塞对明细。\n" % (len(rep.chains) - 10)
     return out + "\n"

@@ -18,12 +18,12 @@ metadata:
 1. **确认连接**：已登录则直接使用当前会话句柄（`--session <句柄>`）；未登录先调用 `gaussdb-login`。
 2. **首诊建账**：先执行单次并发首诊，生成 ≤2 KB 摘要、证据台账与 `single/fanout` 调度计划：
    ```bash
-   python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py triage --session <句柄> --query "<现象摘要>"
+   python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py triage --session <句柄> --query '<现象摘要>'
    ```
    - 调度为 `fanout` 时，一步并发发出计划中的 `gsdb-worker`（最多 3 支）。将每支返回的原始 JSON（≤1 KB）放进判断的 `branch_results`，随 `render` 一次合并校验。已有独立回包需要暂存时，也可使用 `merge-branches --ledger <台账路径> --input -`。
-   - 锁和慢查询同时出现时，将用户用反引号给出的 SELECT 原句随 `triage --query` 传入。已确认的锁链无需再派一支。按题目原 SQL 运行 `sqltune.py --session <当前句柄> --ledger <台账路径> --sql-stdin`，将输出中的计划证据编号用于查询侧判断。
-   - 涉及终止根会话或表级 DDL 前，调用 `confirm --session <当前句柄> --ledger <台账路径> --pid <pid>` 或 `--table <表名>` 补充确证与量化风险。
-3. **证据门校验与写作素材（必经）**：每个判断只引支撑这句话的记录。引用建档参数时带上参数那条记录；配置上限、等待方语句运行时间分别说明。直接按首诊包末尾输出的「判断模板」（已带当前台账证据编号 `E1..En` 与命中知识库 ID；已确证核心根因有几个就在 `root_causes` 写几个，按影响排序，禁止带与本次问题无关的 `observations`）填完后提交 `render` 过五道硬校验。校验通过后脚本返回**写作素材（writing brief）**，**不要照抄脚本素材**，由你据此像一位资深 DBA 跟同事把事情讲清楚那样用自然语言写出最终回答——保留轻量小标题做骨架（如 `**根因**`、`**止血（P0）**`、`**根治（P1）**` 或 `**结论**`、`**建议**`、`**下一步**`），每块内写连贯段落讲透实测数字、基线/预期对比、机制与来由，每条建议自然写清做法、理由、做完看什么、代价/风险与「需人工执行」，不用「怎么做：」「为什么是它：」这类逐项标签。若退回（退出码 2）则按提示修正后重交（最多退回 2 次，第 3 次或到 45s 截止线自动按「还不能确定根因」降级收敛）；若涉及高风险 P0 触发同行复核（退出码 3），按检查单完成反证自检后带 `--peer-reviewed` 重交：
+   - 锁和慢查询同时出现时，将含 SQL 的现场原话用 `triage --query-stdin` 配单引号 heredoc 原样传入。已确认的锁链无需再派一支。按题目原 SQL 运行 `sqltune.py --session <当前句柄> --ledger <台账路径> --format brief --sql-stdin`，将输出中的计划证据编号用于查询侧判断。拿到计划后，下一步就用首诊给出的模板提交两条判断。按这两份回包写；不需再翻明细，也不要把订单号当作回滚行数。
+   - 单根锁链已经确证时，应用侧提交、回滚或回收连接可直接形成建议。只有准备建议由 DBA 强制结束会话或执行表级 DDL 时，再调用 `confirm --session <当前句柄> --ledger <台账路径> --pid <pid>` 或 `--table <表名>` 补充确证与量化风险。
+3. **证据门校验与写作素材（必经）**：每个判断只引支撑这句话的记录。引用建档参数时把它放在直接证据中；四项确证引用故障对象的采样或计划。按原采样口径和精度引用事务年龄、等待方语句运行时间、实际锁等待和配置上限。建议在测试库验证候选索引时，已有计划和表大小可直接支持这项核验；正式实施的风险另行确认。直接按首诊包末尾输出的「判断模板」（已带当前台账证据编号 `E1..En` 与命中知识库 ID；已确证核心根因有几个就在 `root_causes` 写几个，按影响排序，禁止带与本次问题无关的 `observations`）填完后提交 `render` 过五道硬校验。校验通过后脚本返回**写作素材（writing brief）**，**不要照抄脚本素材**，由你据此像一位资深 DBA 跟同事把事情讲清楚那样用自然语言写出最终回答——保留轻量小标题做骨架（如 `**根因**`、`**止血（P0）**`、`**根治（P1）**` 或 `**结论**`、`**建议**`、`**下一步**`），每块内写连贯段落讲透实测数字、基线/预期对比、机制与来由，每条建议自然写清做法、理由、做完看什么、代价/风险与「需人工执行」，不用「怎么做：」「为什么是它：」这类逐项标签。若退回（退出码 2），直接按所列字段和台账原文修正后重交；证据仍缺就提交未确证判断。工具返回「当前还不能确定根因」时，本轮采证和校验已经结束，立即依据该素材向用户说明已知事实、缺口及下一步。（最多退回 2 次，第 3 次或到 45s 截止线自动按「还不能确定根因」降级收敛）；若涉及高风险 P0 触发同行复核（退出码 3），按检查单完成反证自检后带 `--peer-reviewed` 重交：
    ```bash
    python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py render --ledger <台账路径> --judgment - <<'JSON'
    {"status":"confirmed","root_causes":[{"id":"RC1","title":"...","primary_object":"...","impact":"...","app_view":"...","db_mechanism":"...","evidence_ids":["E1"],"confirm_check":{"exists_ids":["E1"],"time_match_ids":["E1"],"magnitude_ids":["E1"],"chain_closed_ids":["E1"]}}],"kb_adoption":{"precedent_matched":false,"precedent_note":"知识库无匹配先例"},"actions":[{"priority":"P0","owner":"app","root_cause_id":"RC1","text":"...","why":"...","verify":"...","risk_reason":"...","evidence_ids":["E1"],"manual":true}]}

@@ -15,7 +15,8 @@ import render
 import wdr_degrade
 import wdr_topsql
 from common import kbsection
-from model import DIM_TOPSQL, Evidence
+from common.reports import metric_text
+from model import DIM_TOPSQL, Evidence, display_rows
 from util import minutes_text
 
 
@@ -42,9 +43,9 @@ def _dim_text(d, sql_texts=None) -> str:
     if not d.available:
         return out + "> 不可用" + wdr_degrade.UNAVAILABLE_REF + "\n\n"
     if d.headline:
-        out += f"{d.headline}\n\n"
+        out += f"{metric_text(d.headline)}\n\n"
     if d.headers and d.rows:
-        out += render.table(d.headers, d.rows) + "\n"
+        out += render.table(d.headers, display_rows(d.dimension, d.rows)) + "\n"
     # 表后几行(排除口径、审计那一句,2026-12-01 v1.5.5):放在表格之后,不占标题,一句一行
     out += wdr_topsql.footer_md(d.footer)
     if d.dimension == DIM_TOPSQL:
@@ -57,9 +58,9 @@ def _findings(ev: Evidence) -> str:
     out = "## Deterministic Findings\n\n"
     if not ev.findings:
         return out + "无（所有维度未越阈值）。\n\n"
-    rows = [[f.severity.label(), f.dimension, f.code, f.metric, f.value,
-             f.threshold, f.evidence, f.sql_id] for f in ev.findings]
-    return out + render.table(["严重度", "维度", "Code", "指标", "值", "阈值", "证据", "sql_id"], rows) + "\n"
+    rows = [[f.severity.label(), f.dimension, metric_text(f.metric), metric_text(f.value),
+             f.threshold, metric_text(f.evidence), f.sql_id] for f in ev.findings]
+    return out + render.table(["严重度", "维度", "指标", "值", "阈值", "证据", "sql_id"], rows) + "\n"
 
 
 def _collection_notes(ev: Evidence) -> str:

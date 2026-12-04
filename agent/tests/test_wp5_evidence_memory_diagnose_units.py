@@ -116,41 +116,6 @@ def _make_ledger(
     )
 
 
-def _confirmed_actions():
-    return [
-        {
-            "priority": "P0",
-            "owner": "dba",
-            "root_cause_id": "RC1",
-            "text": "与业务确认后由 DBA 断开阻塞根会话 pid=1001 以恢复排队写入",
-            "target": "pid=1001",
-            "why": "释放该空闲事务持有的行锁即可立即放行下游排队请求",
-            "verify": "等锁会话数回到 0",
-            "evidence_ids": ["E2"],
-            "manual": True,
-            "risk": {
-                "level": "中",
-                "lock_level": "释放 3 个写锁",
-                "est_duration": "5–15 秒",
-                "rollback_cost": "未提交修改回滚",
-                "replication_impact": "低",
-            },
-        },
-        {
-            "priority": "P1",
-            "owner": "app",
-            "root_cause_id": "RC1",
-            "text": "将外部 RPC 调用移出数据库事务边界并缩短事务持有时间",
-            "target": "payment-callback-service",
-            "why": "缩短持锁事务可减少后续更新排队",
-            "verify": "复查更新时的锁等待",
-            "risk_reason": "调整事务边界需要回归验证",
-            "evidence_ids": ["E2"],
-            "manual": True,
-        },
-    ]
-
-
 def _valid_confirmed_dict(**overrides: Any) -> Dict[str, Any]:
     base: Dict[str, Any] = {
         "status": "confirmed",
@@ -171,7 +136,38 @@ def _valid_confirmed_dict(**overrides: Any) -> Dict[str, Any]:
             "precedent_matched": False,
             "precedent_note": "本地知识库无匹配历史先例",
         },
-        "actions": _confirmed_actions(),
+        "actions": [
+            {
+                "priority": "P0",
+                "owner": "dba",
+                "root_cause_id": "RC1",
+                "text": "与业务确认后由 DBA 断开阻塞根会话 pid=1001 以恢复排队写入",
+                "target": "pid=1001",
+                "why": "释放该空闲事务持有的行锁即可立即放行下游排队请求",
+                "verify": "等锁会话数回到 0",
+                "evidence_ids": ["E2"],
+                "manual": True,
+                "risk": {
+                    "level": "中",
+                    "lock_level": "释放 3 个写锁",
+                    "est_duration": "5–15 秒",
+                    "rollback_cost": "未提交修改回滚",
+                    "replication_impact": "低",
+                },
+            },
+            {
+                "priority": "P1",
+                "owner": "app",
+                "root_cause_id": "RC1",
+                "text": "将外部 RPC 调用移出数据库事务边界并缩短事务持有时间",
+                "target": "payment-callback-service",
+                "why": "缩短持锁事务可减少后续更新排队",
+                "verify": "复查更新时的锁等待",
+                "risk_reason": "调整事务边界需要回归验证",
+                "evidence_ids": ["E2"],
+                "manual": True,
+            },
+        ],
         "investigation_trace": {
             "triage_summary": "主等待类 LOCK_EVENT 78.5%",
             "branches_run": ["B1:gaussdb-lockwait"],

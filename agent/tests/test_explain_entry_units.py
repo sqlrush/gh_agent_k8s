@@ -546,3 +546,19 @@ def test_stdin_with_same_name_in_two_schemas_picks_one_and_says_so(monkeypatch, 
     out = capsys.readouterr().out
     assert "gbatch" in out and "dsc_ora_public" in out and "--schema" in out
     assert any(c[0].startswith("explain.plan_text") for c in r.calls)
+
+
+@pytest.mark.parametrize("value,kind,fmt,expect_lookup", [
+    ("AB%", "", "markdown", True), ("%AB", "", "markdown", False),
+    ("AB%", "actual_history", "markdown", False), ("AB%", "", "json", False),
+])
+def test_prefix_plan_identifies_which_evidence_is_still_missing(capsys, value, kind, fmt, expect_lookup):
+    from argparse import Namespace
+
+    args = Namespace(session="sample-handle", sql_stdin=True, format=fmt, analyze=False)
+    sql = "SELECT * FROM app.invoices WHERE invoice_no LIKE '%s'" % value
+    plan = "Seq Scan on invoices (cost=0.00..1.00 rows=1 width=4)"
+    assert explain_mod._emit(args, sql, plan, "EXPLAIN", (), kind=kind) == 0
+    output = capsys.readouterr()
+    assert ("topsql.py --session sample-handle" in output.err) is expect_lookup
+    assert "topsql.py" not in output.out

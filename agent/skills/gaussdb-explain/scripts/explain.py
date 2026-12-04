@@ -14,6 +14,7 @@ import argparse
 import json
 import pathlib
 import re
+import shlex
 import sys
 from dataclasses import dataclass
 from typing import Optional
@@ -521,7 +522,16 @@ def _emit(args, sql_text: str, plan: str, source: str, notes: tuple, kind: str =
                                    "findings": [f.__dict__ for f in findings]}, **plankind.fields(kind)),
                              ensure_ascii=False, indent=2))
         else:
-            print(explain_report(sql_text, plan, findings, source=source, notes=notes, kind=kind), end="")
+            print(explain_report(sql_text, plan, findings, source=source, notes=notes, kind=kind), end="", flush=True)
+            prefix_lookup = re.search(r"\bi?like\s+'(?:[^'%_\\]|'')+%'", sql_text, re.I)
+            if kind == plankind.ESTIMATE_NOW and getattr(args, "sql_stdin", False) and prefix_lookup:
+                handle = getattr(args, "session", "")
+                session_arg = (" --session " + shlex.quote(handle)) if handle else ""
+                print("核对前缀查询的实际访问路径：上面只取得估算，行数和耗时尚无实测。"
+                      "请先从同一会话的业务榜匹配原查询的表、过滤列和谓词：", file=sys.stderr)
+                print(f"python3 $GSDB_SKILLS_DIR/gaussdb-topsql/scripts/topsql.py{session_arg} --by calls --limit 20", file=sys.stderr)
+                print(f"再用匹配行的实际编号运行 python3 $GSDB_SKILLS_DIR/gaussdb-explain/scripts/explain.py{session_arg} "
+                      "--sql-id <编号>，读取历史计划和这次执行的返回行数、耗时；没有匹配记录就说明缺口。", file=sys.stderr)
         return 0
     except (ValueError, common.DBError) as exc:
         print(f"error: {exc}", file=sys.stderr)

@@ -102,6 +102,15 @@ def test_chain_is_rebuilt_from_waiter_to_root():
     assert all(5300 not in c.path for c in rep.chains), "时间上不重叠的一对不连进链"
 
 
+def test_history_names_only_the_waiter_sampled_on_the_same_chain():
+    pair = PAIRS[:1]
+    rep = hc.collect(FakeRunner(pairs=pair), BEGIN, END)
+    assert "等待应用：fl:K1/mid1（会话 5142）" in hr.render_chains(rep)
+    missing = hc.collect(FakeRunner(pairs=pair, sessions=SESSIONS[:1]), BEGIN, END)
+    assert "等待应用" not in hr.render_chains(missing)
+    assert "fl:K1/root" in hr.render_roots(missing)
+
+
 def test_wait_is_samples_times_flush_step():
     rep = hc.collect(FakeRunner(), BEGIN, END)
     assert rep.status.step_s == 10.0 and rep.chains[0].wait_s == 1150.0

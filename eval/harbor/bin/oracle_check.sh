@@ -41,7 +41,8 @@ WORK=$(mktemp -d)
 cleanup() {
   if [ "${KEEP:-0}" != 1 ]; then
     if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")" ] ||
-       [ -n "$(docker network ls -q --filter "label=com.docker.compose.project=$PROJECT")" ]; then
+       [ -n "$(docker network ls -q --filter "label=com.docker.compose.project=$PROJECT")" ] ||
+       [ -n "$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")" ]; then
       "${DC[@]}" down -v >/dev/null
     fi
   else
@@ -57,6 +58,12 @@ services:
     command: ["sh", "-c", "sleep infinity"]
 YAML
 DC=(docker compose -p "$PROJECT" --project-directory "$TD/environment" -f "$WORK/base.yaml" -f "$TD/environment/docker-compose.yaml")
+if [ -n "${EVAL_ORACLE_SUBNET:-}" ]; then
+  # 并发自检可给本题单独的 IPv4 网段，地址由标准库验证后才写入临时 Compose 配置。
+  subnet=$(python3 -c 'import ipaddress, sys; print(ipaddress.IPv4Network(sys.argv[1]))' "$EVAL_ORACLE_SUBNET")
+  printf 'networks:\n  default:\n    ipam:\n      config:\n        - subnet: %s\n' "$subnet" >> "$WORK/base.yaml"
+fi
+
 
 start=$(date +%s)
 "${DC[@]}" up -d --wait >/dev/null

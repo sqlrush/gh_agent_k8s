@@ -29,6 +29,7 @@ from model import ENV_DIMS, HealthEvidence, dim_label
 from util import HINT_MARK
 
 from common import limits
+from common.reports import metric_text
 from common.grmp.hints import ITEM_SCOPE
 
 UNAVAILABLE_TITLE = "无法查询的部分"
@@ -194,7 +195,7 @@ def _dim_text(d) -> str:
         word = d.headline if d.headline in _UNAVAILABLE_WORDS else "不可用"
         return out + "> " + word + UNAVAILABLE_REF + "\n\n"
     if d.headline:
-        out += f"{d.headline}\n\n"
+        out += f"{metric_text(d.headline)}\n\n"
     if d.headers and d.rows:
         out += render.table(d.headers, d.rows) + "\n"
     return out
@@ -213,17 +214,15 @@ def _findings_section(findings, exempted=()) -> str:
     if not findings:
         out += "无（所有维度未越阈值）。\n\n"
     else:
-        rows = [[f.severity.label(), f.dimension, f.code, f.metric, f.value,
-                 f.threshold, _evidence_with_source(f)] for f in findings]
-        out += render.table(["严重度", "维度", "Code", "指标", "值", "阈值", "证据"], rows) + "\n"
+        rows = [[f.severity.label(), f.dimension, metric_text(f.metric), f.value,
+                 f.threshold, metric_text(_evidence_with_source(f))] for f in findings]
+        out += render.table(["严重度", "维度", "指标", "值", "阈值", "证据"], rows) + "\n"
     if exempted:
         parts = []
         for item in exempted:
             src = "共享豁免" if item.get("source") == "shared" else "本地豁免"
             reason = (" — " + item["reason"]) if item.get("reason") else ""
-            parts.append("%s（%s，来源：%s%s）" % (
-                item.get("code", ""), item.get("object", "*"), src, reason,
-            ))
+            parts.append("%s（来源：%s%s）" % (item.get("object", "*"), src, reason))
         out += "> 已按豁免清单静默 %d 项：%s\n\n" % (len(exempted), "；".join(parts))
     return out
 

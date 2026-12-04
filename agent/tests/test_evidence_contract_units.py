@@ -591,6 +591,15 @@ def test_statement_runtime_is_not_lock_wait_duration(ledger, judgment):
     assert any(v.rule == "gate2.unsupported_number" for v in check(observed, judgment).violations)
 
 
+def test_blocked_duration_takes_only_the_wait_clock_in_the_cited_record(ledger, judgment):
+    recorded = replace(ledger.items[0], summary=ledger.items[0].summary + "，等待方语句已运行 18 秒，锁等待耗时 8 秒")
+    sample = replace(ledger, items=(recorded,) + ledger.items[1:])
+    for seconds, valid in ((18, False), (8, True)):
+        judgment["root_causes"][0]["evidence_points"] = [f"更新已被阻塞约 {seconds} 秒"]
+        errs = [v for v in check(sample, judgment).violations if v.rule == "gate2.unsupported_number"]
+        assert bool(errs) is not valid
+
+
 def test_writing_material_names_causes_and_preserves_database_version(ledger, judgment):
     from common.evidence.renderer import render_writing_brief
     model = StructuredJudgment.from_dict(judgment)

@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.action_risk import assess_table_ddl, assess_terminate_session
 from common.evidence.grounding import ungrounded_number
 from common.evidence.ledger import EvidenceItem
-from common.triage import compare, sql_delta, time_model
+from common.triage import changes, compare, sql_delta, time_model
 
 
 def session(sid, blocker=None, state="active", client=1):
@@ -132,3 +132,138 @@ def test_second_reported_query_keeps_its_plan_when_the_model_omits_backticks():
     assert _question_matches([row], query)
     assert not _question_matches([row], "app.orders 更新发生锁阻塞")
     assert not explicit_select("请核对：select 1; select 2")
+
+
+def test_sql_branch_brief_reports_catalog_size_and_labels_estimated_costs():
+    import importlib.util
+    from types import SimpleNamespace
+
+    path = Path(__file__).resolve().parents[1] / "skills/gaussdb-sqltune/scripts/ledger_evidence.py"
+    spec = importlib.util.spec_from_file_location("measured_sql_branch", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    table = SimpleNamespace(schema="app", name="invoice", cur_pages=17, tuples=230, size_mb=2.7)
+    evidence = SimpleNamespace(tables=[table], sql="select amount from app.invoice", plan="Seq Scan on invoice",
+                               analyzed=False, indexes=[])
+    candidate = SimpleNamespace(ddl="CREATE INDEX i ON app.invoice(amount)", orig_cost=17.8, hypo_cost=3.9)
+    tr = SimpleNamespace(evidence=evidence, verified_indexes=[candidate], index_verify_note="")
+    text = module.diagnostic_brief(tr)
+    assert "估算执行计划" in text and "17 页" in text and "230 行" in text and "2.7 MB" in text
+    assert candidate.ddl in text and "17.8 → 3.9" in text and "实际执行计划" not in text
+    tr.index_verify_note = "本次无法验证假设索引。\n完整报告才提供以下章节。"
+    linked = module.diagnostic_brief(tr, "E32")
+    assert "本次计划 [E32]" in linked and "下一步直接 render" in linked
+    assert "本次无法验证假设索引" in linked and "以下章节" not in linked
+
+
+def test_simultaneous_symptoms_keep_the_quoted_query_and_require_actual_change_signals():
+    from common.triage.dispatch import infer_candidate_branches
+    from common.triage.pack import _CHANGE_CORROBORATION_RE
+    sql = "select id\nfrom app.invoice order by created_at"
+    question = "同时出现两个现象，开票更新阻塞，另一条查询变慢：\n" + sql
+    assert not _CHANGE_CORROBORATION_RE.search(question)
+    assert _CHANGE_CORROBORATION_RE.search("上线后，同时出现开票阻塞")
+    options = dict(query_text=question, has_blocking_chain=True, top_sql_ids=("999",))
+    solo, = infer_candidate_branches(**options, lock_already_observed=True)
+    assert solo.stdin == sql
+    multiple = infer_candidate_branches(**options, lock_already_observed=True, has_recent_changes=True)
+    assert {(b.id, b.stdin) for b in multiple} == {("B_SQL", sql), ("B_CHANGE", "")}
+    unresolved = infer_candidate_branches(**options)
+    assert {b.id for b in unresolved} == {"B_LOCK", "B_SQL"}
+
+
+def test_duration_estimate_needs_a_timed_comparable_operation():
+    from common.evidence.grounding import duration_basis
+    from common.evidence.ledger import EvidenceLedger
+    from common.evidence.schema import ActionItem
+    action = ActionItem.from_dict(dict(text="由 DBA 建索引", evidence_ids=["E1"],
+                                       risk={"est_duration": "15 秒", "rollback_cost": "删新增索引"}))
+    def basis(summary):
+        item = EvidenceItem(id="E1", source="现场记录", confirmed=True, kind="measured", summary=summary)
+        return duration_basis(action, EvidenceLedger(ledger_id="L", instance_key="app", env_summary="", items=(item,)))
+    assert not basis("该表没有索引，持锁语句已运行 15 秒")
+    assert not basis("上次回滚实际耗时 15 秒")
+    assert not basis("上次建索引实际耗时 18 秒")
+    assert basis("上次同表建索引实测耗时 15 秒") == "上次同表建索引实测耗时 15 秒"
+
+
+def test_confirmed_lock_template_keeps_the_config_as_context_only():
+    from common.timeline import ReliabilityInfo
+    from common.triage.budget import StopDecision
+    from common.triage.pack import TriageEvidence, TriagePack
+    from common.triage.summary import build_judgment_template, render_triage_summary
+    pack = TriagePack(pack_id="p", instance_key="app", env_summary="", eval_window={}, started_at=1, elapsed_s=1,
+                      reliability=ReliabilityInfo(), time_model=time_model.TimeModelSummary(),
+                      evidence=(TriageEvidence("E1", "triage.lock_chain", "lockwait", "收到阻塞链", ts="12:30"),
+                                TriageEvidence("E2", "env.profile", "configuration", "锁超时配置", metric="lockwait_timeout_seconds")),
+                      stop_decision=StopDecision(should_stop=True, code="STOP_EXPLAINED", reason="同次采样已确证"),
+                      kb_hits={"rules": [{"id": "R-X", "rule": "应先联络事务所属应用"}]})
+    root = build_judgment_template(pack)["root_causes"][0]
+    assert "E2" in root["evidence_ids"] and all("E2" not in ids for ids in root["confirm_check"].values())
+    text = render_triage_summary(pack)
+    assert "应先联络事务所属应用" in text and "下一步直接 render" in text
+
+@pytest.mark.parametrize("calls,average,sql_id", [(3, "101.27", 17), (7, "932.58", 624)])
+def test_slow_query_oracles_use_only_the_current_tool_result(tmp_path, calls, average, sql_id):
+    import importlib.util
+    import json
+    import shlex
+    repo = Path(__file__).resolve().parents[2]
+    path = repo / "eval/harbor/bin/oracle_run.py"
+    spec = importlib.util.spec_from_file_location("measured_oracle", path)
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    solve, prompt, out = (tmp_path / n for n in ("solve.sh", "prompt.md", "result.json"))
+    prompt.write_text("本次业务慢 SQL 是什么？")
+    statements = (f"| 1 | {sql_id} | {calls} | {average} | select a.customer_id from app.orders |",
+                  "> 其中审计日志查询(pg_query_audit)1 条、合计 8 秒,占本榜涵盖总耗时 43%")
+    solve.write_text("printf '%s\\n' " + " ".join(shlex.quote(s) for s in statements))
+    for key in ("A09", "E01"):
+        answer = next((repo / "eval/harbor/tasks").glob(key + "-*/oracle/answer.md"))
+        assert runner.main(["oracle", solve, answer, prompt, out]) == 0
+        text = json.loads(out.read_text())["steps"][-1]["message"]
+        assert f"{calls} 次" in text and f"{average} 毫秒" in text
+        assert "report-svc" not in text
+        if key == "E01":
+            assert "8 秒" in text and "43%" in text
+
+
+def test_render_deadline_can_be_shortened_but_never_extended():
+    from common.evidence import EvidenceLedger, is_past_render_deadline
+    ledger = EvidenceLedger(ledger_id="L", instance_key="demo", env_summary="", started_at=100)
+    assert not is_past_render_deadline(ledger, now=144, deadline_s=3600)
+    assert is_past_render_deadline(ledger, now=145, deadline_s=3600)
+    assert is_past_render_deadline(ledger, now=108, deadline_s=8)
+
+
+def test_change_report_distinguishes_owner_unknown_and_measured_zero():
+    report = changes.ChangesReport(
+        hours=24, ddl_items=({"object_name": "orders", "creator": "owner"},),
+        stats_items=({"table_name": "orders", "n_live_tup": 0, "n_dead_tup": None},
+                     {"table_name": "items", "n_live_tup": "", "n_dead_tup": 2}),
+    )
+    text = changes.render_changes_markdown(report, detail=True)
+    assert "对象创建者 owner" in text
+    assert "`orders` live=0 dead=未知" in text
+    assert "`items` live=未知 dead=2" in text
+
+
+def test_kb_finding_caption_uses_the_measured_metric():
+    from common.finding import Finding, Severity
+    from common.kb.feature_recall import finding_label
+
+    finding = Finding(dimension="SQL", code="MEM_SQL_SPILL", severity=Severity.WARN,
+                      metric="排序落盘", value="512MB", threshold="0", evidence="计划记录了落盘")
+    label = finding_label(finding)
+    assert "排序落盘 = 512MB" in label and "MEM_SQL_SPILL" not in label
+
+
+@pytest.mark.parametrize("claim,expected", [
+    ("按金额排序再取 17 行", ""), ("按金额取前 17 行", ""),
+    ("查询实际返回 17 行", "17 行"), ("回滚 17 行", "17 行"),
+    ("实际取前 17 行", "17 行"), ("按金额取前 18 行", "18 行"),
+])
+def test_query_limit_supports_requested_cap_only(claim, expected):
+    evidence = EvidenceItem(id="E1", source="sqltune.plan", summary=(
+        "本次语句 SELECT * FROM app.orders ORDER BY amount LIMIT 17。估算执行计划：Limit"))
+    assert ungrounded_number(claim, [evidence]) == expected

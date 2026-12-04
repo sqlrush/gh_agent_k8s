@@ -673,7 +673,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--schema", default="",
                     help="SQL 原本执行时的 schema 或搜索路径(如 'fl, public'):EXPLAIN 前先切 search_path"
                          "(表名不带 schema 时必需);按 sql_id 时默认取 statement_history 记录值,这里可以覆盖")
-    ap.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    ap.add_argument("--format", choices=["markdown", "json", "brief"], default="markdown")
     ap.add_argument("--timeout", type=int, default=None, help="statement timeout (s)")
     args = ap.parse_args(argv)
     cli.apply_session_arg(args)
@@ -743,16 +743,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                   f"{tr.substitution.placeholders} placeholder(s) found; extras ignored",
                   file=sys.stderr)
 
+        from ledger_evidence import report_plan
         payload = _to_jsonable(tr)
-        payload["conn"] = common.config.resolved_name(args.conn)   # 归实例目录、大盘显示是哪个库
-        if args.ledger:
-            from ledger_evidence import record_plan
-            payload["evidence_id"] = record_plan(args.ledger, common.config.resolve(args.conn), tr.evidence)
-            if args.format != "json":
-                print("本次计划证据：[%s]" % payload["evidence_id"])
+        payload["conn"] = common.config.resolved_name(args.conn)
+        report_plan(args, tr, payload)
         if args.format == "json":
             print(json.dumps(payload, ensure_ascii=False, indent=2))
-        else:
+        elif args.format == "markdown":
             print(compat.report_line(runner) + sqltune_report(tr), end="")
         archive_tune(payload)
         return 0

@@ -1,4 +1,4 @@
-结论:更新偶尔卡住,和一个**空闲事务**有关——有个会话(pid {{re:XACT_IDLE pid (\d+)}})开着事务改了订单状态(`update app.orders set status = 'SETTLING' …`)后一直没提交,处于 idle in transaction 已约 {{re:XACT_IDLE pid \d+ (\d+s)}}。它持有那一行的锁,别的会话再更新同一行就会被挡住。
+结论:更新偶尔卡住,和一个**空闲事务**有关——有个会话(pid {{re:空闲事务 pid (\d+)}})开着事务改了订单状态(`update app.orders set status = '{{re:idle in transaction \| \d+ \| update app\.orders set status = '([^']+)'}}' …`)后一直没提交,处于 idle in transaction 已约 {{re:空闲事务 pid \d+ (\d+s)}}。这笔事务如果不结束，其他会话再更新同一行就可能等锁。当前事务状态不足以还原此前每次卡顿时的阻塞链。
 
 处置:
 1. 应用侧先查:是哪段代码改完订单状态没有提交 / 回滚,把事务边界收短(改完立即提交,别在事务里做远程调用);

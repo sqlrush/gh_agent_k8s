@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import pathlib
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -67,7 +68,7 @@ def save(
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(path.parent, 0o700)
-        tmp = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))
+        tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
         tmp.write_text(json.dumps({"ts": time.time(), "list": details}, ensure_ascii=False), encoding="utf-8")
         os.chmod(tmp, 0o600)
         tmp.replace(path)

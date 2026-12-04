@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""gaussdb-diagnose — 通用主诊统一入口脚本(triage / merge-branches / confirm / render / trace / recheck / emergency)。
+
+只读。核心约束:
+  - 60 秒纪律: 以台账 started_at 为起点, 45s 渲染截止线仍未确证则直接按 D3 模板收敛;
+  - 五道硬门: render 强制过 common.evidence.gate.validate(), 失败最多退回 2 次(exit 2), 第 3 次走 D3 降级模板;
+  - 应急模式: 一次并发完成先留证(<state_dir>/incidents/)与止血三查(阻塞链/Top SQL/近期 DDL);
+  - 零连库回放: trace 仅读本地 ConclusionPack, 不触发任何数据库访问。
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime as _dt
+import json
+import os
+import pathlib
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_HERE = pathlib.Path(__file__).resolve()
+for _anc in _HERE.parents:
+    if (_anc / "common" / "__init__.py").exists():
+        sys.path.insert(0, str(_anc))
+        break
+
+from common import access, action_risk, cli, config as gconfig, session as gsession  # noqa: E402
+from common.config import ConfigError  # noqa: E402
+from common.env_profile import store as ep_store  # noqa: E402
+from common.evidence import (  # noqa: E402
+    DEFAULT_RENDER_DEADLINE_S,
+    EvidenceItem,
+    StructuredJudgment,
+    append_items,
+    build_pack,
+    elapsed_since_start,
+    from_triage_pack,
+    is_past_render_deadline,
+    load_latest,
+    load_ledger,
+    merge_branch_results,
+    render_degraded_inconclusive,
+    render_judgment,
+    render_trace,
+    save_ledger,
+    save_pack,
+    validate,
+    with_retry_count,
+)
+from common.grmp.safe_call import SafeResult, format_unavailable, safe_run  # noqa: E402
+from common.kb import catalog as kbcatalog  # noqa: E402
+from common.kb import config as kbconfig  # noqa: E402
+from common.memory import store as mem_store  # noqa: E402
+from common.triage import pack as tpack  # noqa: E402
+from common.triage import summary as tsummary  # noqa: E402
+
+
+def _read_json_input(path_or_dash: str) -> Any:
+    if path_or_dash == "-":
+        raw = sys.stdin.read()
+    else:
+        raw = pathlib.Path(path_or_dash).read_text(encoding="utf-8")
+    return json.loads(raw)
+
+
+def _resolve_runner_and_key(conn_name: Optional[str]) -> Tuple[Any, str, Any]:
+    runner = access.for_conn(conn_name)
+    conn = getattr(runner, "conn", None)
+    inst_key = ep_store.instance_key_for(conn) if conn is not None else (gsession.current_handle() or "default")
+    profile = ep_store.load_profile(inst_key)
+    return runner, inst_key, profile
+
+
+def _resolve_instance_key_readonly(instance_key: Optional[str], conn_name: Optional[str]) -> str:
+    if instance_key:
+        return instance_key.strip()
+    try:
+        conn = gconfig.find(conn_name) if conn_name else None
+        if conn is not None:
+            return ep_store.instance_key_for(conn)
+    except ConfigError:
+        pass
+    handle = gsession.current_handle()
+    if handle:
+        try:
+            sess = gsession.load(handle)
+            if sess is not None:
+                c = gconfig.find(sess.conn_name)
+                if c is not None:
+                    return ep_store.instance_key_for(c)
+        except Exception:                                 # noqa: BLE001
+            pass
+    return handle or "default"
+
+
+def _load_kb_catalog(kb_arg: Optional[str]) -> Optional[kbcatalog.Catalog]:
+    kb_path = kbconfig.resolve_kb_dir(kb_arg)
+    if not kb_path.is_dir():
+        return None
+    try:
+        return kbcatalog.load(kb_path)
+    except Exception:                                     # noqa: BLE001
+        return None
+
+
+def _cmd_triage(args: argparse.Namespace) -> int:
+    try:
+        runner, inst_key, profile = _resolve_runner_and_key(args.conn)
+    except (ConfigError, access.AccessError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+    kb_dir = kbconfig.resolve_kb_dir(args.kb)
+    pack = tpack.collect_triage(
+        runner,
+        query_text=args.query or "",
+        intent=args.intent,
+        tier=args.tier,
+        env_profile=profile,
+        session_handle=gsession.current_handle() or "",
+        kb_dir=kb_dir if kb_dir.is_dir() else None,
+        begin_snap=args.begin_snap,
+        end_snap=args.end_snap,
+        base_begin_snap=args.base_begin_snap,
+        base_end_snap=args.base_end_snap,
+        begin_time=args.begin_time or "",
+        end_time=args.end_time or "",
+        timeout_s=max(1.0, float(args.timeout)),
+    )
+    summary_txt = tsummary.render_triage_summary(pack)
+    ledger = from_triage_pack(pack, triage_summary=summary_txt.splitlines()[0] if summary_txt else "")
+    ledger_path = save_ledger(ledger)
+    if args.format == "json":
+        print(json.dumps({"ledger_file": str(ledger_path), "pack": pack.to_dict()}, ensure_ascii=False, indent=2))
+    else:
+        print(summary_txt.rstrip())
+        print("台账文件：%s" % ledger_path)
+    return 0
+
+
+def _cmd_merge_branches(args: argparse.Namespace) -> int:
+    try:
+        ledger = load_ledger(args.ledger, instance_key=args.instance_key)
+        payload = _read_json_input(args.input)
+    except (OSError, ValueError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+    branches = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
+    before = len(ledger.items)
+    updated = merge_branch_results(ledger, branches)
+    path = save_ledger(updated)
+    elapsed = elapsed_since_start(updated)
+    remain = max(0.0, DEFAULT_RENDER_DEADLINE_S - elapsed)
+    truncated = [b.branch_id for b in updated.branches[-len(branches):] if b.truncated]
+    out = {
+        "ledger_file": str(path),
+        "merged_branches": len(branches),
+        "added_evidence_count": len(updated.items) - before,
+        "total_evidence_count": len(updated.items),
+        "truncated_branches": truncated,
+        "elapsed_s": round(elapsed, 1),
+        "remain_to_deadline_s": round(remain, 1),
+        "past_deadline": is_past_render_deadline(updated),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_confirm(args: argparse.Namespace) -> int:
+    try:
+        ledger = load_ledger(args.ledger, instance_key=args.instance_key)
+        runner, _key, profile = _resolve_runner_and_key(args.conn)
+    except (OSError, ConfigError, access.AccessError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+
+    new_items: List[EvidenceItem] = []
+    risks: List[Dict[str, Any]] = []
+    skipped: List[str] = []
+
+    if args.pid is not None:
+        r_clues = safe_run(runner, "lockwait.root_clues", {"pid": int(args.pid), "limit": 15})
+        r_risk = safe_run(runner, "diag.xact_rollback_risk", {"pid": int(args.pid)})
+        skipped.extend(format_unavailable([r_clues, r_risk]))
+        if r_clues.ok and r_clues.rows:
+            sess_row = r_clues.rows[0]
+            new_items.append(EvidenceItem(
+                id="", source="confirm.root_clues", kind="measured", category="lockwait",
+                metric="root_session", value=int(args.pid), objects=(f"pid={args.pid}",),
+                summary="阻塞根会话 pid=%d app=%s state=%s dur=%ss"
+                % (args.pid, sess_row.get("app_name") or "-", sess_row.get("state") or "-", sess_row.get("dur_sec") or 0),
+                confirmed=True,
+            ))
+        if r_risk.ok and r_risk.rows:
+            card = action_risk.assess_terminate_session(r_risk.rows[0])
+            risks.append(card.to_dict())
+            new_items.append(EvidenceItem(
+                id="", source="confirm.xact_rollback_risk", kind="measured", category="risk",
+                metric="rollback_risk", value=card.level, objects=(f"pid={args.pid}",),
+                summary="终止会话 pid=%d 风险=%s(%s)" % (args.pid, card.level, card.rollback_cost[:64]),
+                confirmed=True,
+            ))
+
+    if args.table:
+        raw_tables = [t.strip().strip("'\"") for t in args.table.split(",") if t.strip()]
+        quoted = ",".join("'%s'" % t.replace("'", "''") for t in raw_tables)
+        r_tbl = safe_run(runner, "diag.table_impact", {"names": quoted})
+        skipped.extend(format_unavailable([r_tbl]))
+        has_standby = bool(getattr(profile, "ha_role", "") == "primary" and getattr(profile, "standby_count", 0))
+        if r_tbl.ok and r_tbl.rows:
+            for row in r_tbl.rows:
+                tname = str(row.get("table_name") or "")
+                card = action_risk.assess_table_ddl(args.ddl_action, row, has_standby=has_standby)
+                risks.append(card.to_dict())
+                new_items.append(EvidenceItem(
+                    id="", source="confirm.table_impact", kind="measured", category="table",
+                    metric="table_impact", value=row.get("total_bytes"), objects=(tname,),
+                    summary="表 %s 体积=%sB 死元组=%s 外键=%s/%s %s风险=%s" % (
+                        tname, row.get("total_bytes", 0), row.get("n_dead_tup", 0),
+                        row.get("fk_in_cnt", 0), row.get("fk_out_cnt", 0), args.ddl_action, card.level,
+                    ),
+                    confirmed=True,
+                ))
+
+    updated = append_items(ledger, new_items)
+    path = save_ledger(updated)
+    print(json.dumps({
+        "ledger_file": str(path),
+        "added_evidence": [it.to_dict() for it in updated.items[len(ledger.items):]],
+        "risks": risks,
+        "skipped": skipped,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_render(args: argparse.Namespace) -> int:
+    try:
+        ledger = load_ledger(args.ledger, instance_key=args.instance_key)
+        raw = _read_json_input(args.judgment)
+    except (OSError, ValueError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+    if not isinstance(raw, Mapping):
+        print("error: judgment JSON 必须是对象", file=sys.stderr)
+        return 2
+
+    judgment = StructuredJudgment.from_dict(raw)
+    profile = ep_store.load_profile(ledger.instance_key)
+    cat = _load_kb_catalog(args.kb)
+    res = validate(ledger, judgment, env_profile=profile, catalog=cat)
+
+    if res.ok:
+        md = render_judgment(ledger, judgment, catalog=cat)
+        pack = build_pack(ledger, md, judgment=judgment, degraded=False)
+        save_pack(pack)
+        mem_store.record_conclusion(ledger.instance_key, pack)
+        print(md, end="")
+        return 0
+
+    past_deadline = is_past_render_deadline(ledger, deadline_s=float(args.deadline))
+    if res.must_degrade or past_deadline:
+        reason = "已达 45s 渲染截止线仍未通过证据门" if past_deadline else "连续校验未通过触发 D3 降级模板"
+        md = render_degraded_inconclusive(ledger, res.violations, reason=reason)
+        pack = build_pack(ledger, md, judgment=judgment, degraded=True, degrade_reason=reason)
+        save_pack(pack)
+        mem_store.record_conclusion(ledger.instance_key, pack)
+        print(md, end="")
+        return 0
+
+    bumped = with_retry_count(ledger, ledger.retry_count + 1)
+    save_ledger(bumped)
+    lines = ["证据门校验未通过（第 %d 次退回，还剩 %d 次修正机会）：" % (bumped.retry_count, max(0, 2 - bumped.retry_count))]
+    for v in res.violations:
+        lines.append("- [%s] %s: %s" % (v.rule, v.field, v.message))
+    print("\n".join(lines), file=sys.stderr)
+    return 2
+
+
+def _cmd_trace(args: argparse.Namespace) -> int:
+    inst_key = _resolve_instance_key_readonly(args.instance_key, args.conn)
+    pack = load_latest(inst_key)
+    if pack is None:
+        print("暂无该实例(%s)的历史诊断结论包，无法回放排查过程。" % inst_key)
+        return 1
+    print(render_trace(pack), end="")
+    return 0
+
+
+def _cmd_recheck(args: argparse.Namespace) -> int:
+    try:
+        runner, inst_key, _profile = _resolve_runner_and_key(args.conn)
+    except (ConfigError, access.AccessError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+    key = args.instance_key or inst_key
+    pack = load_latest(key)
+    if pack is None:
+        print("未找到实例 %s 的上次诊断结论包，请先执行完整首诊。" % key)
+        return 1
+
+    targets = pack.recheck_targets
+    kinds = {t.kind for t in targets} or {"lockwait"}
+    lines = ["## 处置复查（参照结论 %s ｜ %s）" % (pack.pack_id, pack.created_at)]
+    recovered = True
+
+    if "lockwait" in kinds:
+        res = safe_run(runner, "lockwait.chain")
+        if not res.ok:
+            recovered = False
+            lines.append("- 锁等待复查失败：%s" % (res.reason or "unavailable"))
+        else:
+            cnt = len(res.rows)
+            if cnt > 0:
+                recovered = False
+                lines.append("- 锁等待：**未完全恢复**（当前仍有 %d 条阻塞边）" % cnt)
+            else:
+                lines.append("- 锁等待：**已恢复**（当前无阻塞等待边）")
+
+    if "topsql" in kinds:
+        res = safe_run(runner, "topsql.top_sql", {"order": "total_elapse_time DESC", "limit": 5})
+        if not res.ok:
+            recovered = False
+            lines.append("- Top SQL 复查失败：%s" % (res.reason or "unavailable"))
+        else:
+            sql_targets = {t.target for t in targets if t.kind == "topsql" and t.target}
+            cur_ids = {str(r.get("unique_sql_id") or "") for r in res.rows}
+            still_top = sql_targets & cur_ids
+            if still_top:
+                recovered = False
+                lines.append("- Top SQL：**未完全恢复**（目标 SQL %s 仍在 Top 5）" % ",".join(sorted(still_top)))
+            else:
+                lines.append("- Top SQL：**已恢复**（原热点 SQL 已退出 Top 5）")
+
+    lines.insert(1, "- **复查结论**：%s" % ("已恢复" if recovered else "未完全恢复，请继续跟进"))
+    print("\n".join(lines))
+    return 0
+
+
+def _persist_incident(inst_key: str, payload: Mapping[str, Any]) -> pathlib.Path:
+    ts = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    safe_key = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in inst_key).strip("-") or "default"
+    path = gconfig.state_dir() / "incidents" / ("%s-%s.json" % (ts, safe_key))
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+    return path
+
+
+def _cmd_emergency(args: argparse.Namespace) -> int:
+    try:
+        runner, inst_key, profile = _resolve_runner_and_key(args.conn)
+    except (ConfigError, access.AccessError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+
+    t0 = time.monotonic()
+    timeout_s = max(1.0, float(args.timeout))
+    jobs = {
+        "snapshot": lambda: safe_run(runner, "emergency.snapshot_capture", {"limit": 50}),
+        "lockwait": lambda: safe_run(runner, "lockwait.chain"),
+        "topsql": lambda: safe_run(runner, "topsql.top_sql", {"order": "total_elapse_time DESC", "limit": 5}),
+        "ddl": lambda: safe_run(runner, "change.recent_ddl", {"hours": 4, "limit": 10}),
+    }
+    results: Dict[str, SafeResult] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = {k: pool.submit(fn) for k, fn in jobs.items()}
+        for k, f in futs.items():
+            try:
+                results[k] = f.result(timeout=timeout_s)
+            except concurrent.futures.TimeoutError:
+                results[k] = SafeResult(script=k, ok=False, skipped_reason="单项超时(%.0fs)" % timeout_s)
+            except Exception as exc:                      # noqa: BLE001
+                results[k] = SafeResult(script=k, ok=False, error=str(exc))
+
+    snap = results["snapshot"]
+    incident_payload = {
+        "captured_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "instance_key": inst_key,
+        "env_summary": getattr(profile, "summary_line", "") if profile else inst_key,
+        "snapshot_status": "ok" if snap.ok else (snap.reason or "failed"),
+        "snapshot_rows": list(snap.rows),
+        "lockwait_rows": list(results["lockwait"].rows),
+        "topsql_rows": list(results["topsql"].rows),
+        "recent_ddl_rows": list(results["ddl"].rows),
+    }
+    inc_path = _persist_incident(inst_key, incident_payload)
+    elapsed = time.monotonic() - t0
+
+    lock_sum = tpack.analyze_lock_chain(results["lockwait"].rows)
+    skipped = format_unavailable(list(results.values()))
+    lines = [
+        "## 应急止血快报（耗时 %.1fs）" % elapsed,
+        "- **留证文件**：`%s`（保全活跃/等锁会话 %d 条）" % (inc_path, len(snap.rows)),
+    ]
+    if lock_sum.root_sessions:
+        root = lock_sum.root_sessions[0]
+        lines.append(
+            "- **阻塞源头**：根会话 pid=%s（下游受阻 %d 个，死锁环=%s）— 需人工评估终止会话前先核对回滚代价"
+            % (root.get("pid"), lock_sum.total_waiters, "是" if lock_sum.has_cycle else "否")
+        )
+    else:
+        lines.append("- **阻塞源头**：当前未检测到阻塞链")
+    if results["topsql"].rows:
+        top0 = results["topsql"].rows[0]
+        lines.append("- **头号热点 SQL**：sql_id=%s（总耗时=%s）" % (
+            top0.get("unique_sql_id", "-"), top0.get("total_elapse_time", "-"),
+        ))
+    if results["ddl"].rows:
+        lines.append("- **近 4h 近期 DDL**：命中 %d 条变更，请核对是否与止血对象重合" % len(results["ddl"].rows))
+    if skipped:
+        lines.append("- **单项降级**：%s" % "；".join(skipped[:2]))
+    print("\n".join(lines))
+    return 0
+
+
+def _add_conn_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("-c", "--conn", default=None, help="连接名(登录之后可省略)")
+    cli.add_session_arg(p)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="GaussDB 主诊统一入口(只读)")
+    _add_conn_args(ap)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_tri = sub.add_parser("triage", help="执行首诊包并发采集并初始化证据台账")
+    _add_conn_args(p_tri)
+    p_tri.add_argument("--query", default="", help="用户故障现象描述(用于知识库前置检索)")
+    p_tri.add_argument("--intent", default="diagnose", help="意图: diagnose/health/emergency/sql")
+    p_tri.add_argument("--tier", default="standard", help="深度档位: quick/standard/deep")
+    p_tri.add_argument("--kb", default=None, help="知识库目录覆盖")
+    p_tri.add_argument("--begin-snap", type=int, default=None)
+    p_tri.add_argument("--end-snap", type=int, default=None)
+    p_tri.add_argument("--base-begin-snap", type=int, default=None)
+    p_tri.add_argument("--base-end-snap", type=int, default=None)
+    p_tri.add_argument("--begin-time", default="")
+    p_tri.add_argument("--end-time", default="")
+    p_tri.add_argument("--timeout", type=float, default=10.0)
+    p_tri.add_argument("--format", choices=("md", "json"), default="md")
+
+    p_mb = sub.add_parser("merge-branches", help="合并子代理分支查证结果(每支 ≤1 KB)")
+    p_mb.add_argument("--ledger", required=True, help="台账路径或 ledger_id")
+    p_mb.add_argument("--instance-key", default=None)
+    p_mb.add_argument("--input", default="-", help="分支结果 JSON 文件路径或 '-' 读标准输入")
+
+    p_cf = sub.add_parser("confirm", help="定向确证检查与处置风险量化")
+    _add_conn_args(p_cf)
+    p_cf.add_argument("--ledger", required=True)
+    p_cf.add_argument("--instance-key", default=None)
+    p_cf.add_argument("--pid", type=int, default=None, help="阻塞根会话 pid")
+    p_cf.add_argument("--table", default="", help="逗号分隔表名")
+    p_cf.add_argument("--ddl-action", default="create_index_concurrently", help="待评估 DDL 动作名")
+
+    p_rd = sub.add_parser("render", help="过五道硬校验证据门并渲染单根因正文")
+    p_rd.add_argument("--ledger", required=True)
+    p_rd.add_argument("--instance-key", default=None)
+    p_rd.add_argument("--judgment", default="-", help="StructuredJudgment JSON 文件路径或 '-'")
+    p_rd.add_argument("--kb", default=None)
+    p_rd.add_argument("--deadline", type=float, default=DEFAULT_RENDER_DEADLINE_S)
+
+    p_tr = sub.add_parser("trace", help="零连库回放上一次排查过程")
+    _add_conn_args(p_tr)
+    p_tr.add_argument("--instance-key", default=None)
+
+    p_rc = sub.add_parser("recheck", help="只查上次结论对应的 1-2 项原指标验证是否恢复")
+    _add_conn_args(p_rc)
+    p_rc.add_argument("--instance-key", default=None)
+
+    p_em = sub.add_parser("emergency", help="应急模式:并发完成先留证与止血三查")
+    _add_conn_args(p_em)
+    p_em.add_argument("--timeout", type=float, default=10.0)
+
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    cli.apply_session_arg(args)
+    dispatch = {
+        "triage": _cmd_triage,
+        "merge-branches": _cmd_merge_branches,
+        "confirm": _cmd_confirm,
+        "render": _cmd_render,
+        "trace": _cmd_trace,
+        "recheck": _cmd_recheck,
+        "emergency": _cmd_emergency,
+    }
+    return dispatch[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

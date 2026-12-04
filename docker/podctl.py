@@ -165,6 +165,45 @@ COMPACTION_PROMPT = _COMPACTION_PROMPT_BUILTIN + "\n" + _COMPACTION_PROMPT_ZH + 
 # (归 root、只读,模型改不了);不用配置目录里的 plugin/ 自动发现 —— 那个目录对槽位用户可写。逻辑与日志标记见插件文件。
 OPENCODE_PLUGINS = ("file:///opt/agent/opencode-plugins/no-autocontinue.js",)
 
+# 主诊受控并行子代理(v1.6.0, WP3S 实测验证):
+# 主代理仅放行自定义 gsdb-* 子代理(禁用内置 general/explore),子代理使用极短提示词、禁止嵌套 task、
+# steps=3(作为软约束;真正 45s 截止由 diagnose.py 硬控制)。GSDB_FANOUT_MAX=0 时可一键降级关闭。
+SUBAGENT_WORKER_NAME = "gsdb-worker"
+SUBAGENT_WORKER_STEPS = 3
+SUBAGENT_WORKER_PROMPT = (
+    "你是 GaussDB 专项查证子代理。严格只执行主代理指定的 1 项只读技能脚本，"
+    "禁止再派发子代理，不扩查无关项；完成后仅返回一条 ≤1 KB 的紧凑 JSON 对象"
+    "（含 branch_id、skill、status、hypothesis_verdict、summary、evidence）。\n"
+)
+
+
+def fanout_enabled(env: Mapping[str, str]) -> bool:
+    """GSDB_FANOUT_MAX=0(或负值)时关闭子代理并发;未设或正整数默认开启。"""
+    raw = (env.get("GSDB_FANOUT_MAX") or "").strip()
+    if not raw:
+        return True
+    try:
+        return int(raw) > 0
+    except ValueError:
+        return True
+
+
+def opencode_agents(env: Mapping[str, str]) -> dict:
+    """按容器角色与 GSDB_FANOUT_MAX 生成 opencode.json 的 agent 段。"""
+    role = (env.get("AGENT_ROLE") or ROLE_RUNTIME).strip()
+    if role not in (ROLE_RUNTIME, ROLE_KB_IMPORT):
+        raise ConfigError("AGENT_ROLE=%r 不认识,只能是 %s / %s" % (role, ROLE_RUNTIME, ROLE_KB_IMPORT))
+    agents: Dict[str, dict] = {"compaction": {"prompt": COMPACTION_PROMPT}}
+    if role == ROLE_RUNTIME and fanout_enabled(env):
+        agents[SUBAGENT_WORKER_NAME] = {
+            "description": "GaussDB 专项只读查证子代理(单支查证、≤1 KB JSON 返回、禁止嵌套)",
+            "mode": "subagent",
+            "steps": SUBAGENT_WORKER_STEPS,
+            "prompt": SUBAGENT_WORKER_PROMPT,
+            "permission": {"task": "deny"},
+        }
+    return agents
+
 
 # 工具权限(2026-10-23 落到 opencode 配置里)。技能包的 AGENTS.md 开头也写了一组 permission,但它是作为全局规则
 # (提示词)装进去的,opencode 不执行那里的权限 —— 「不能改文件、不能联网、只能调预置技能」原来只靠提示词。
@@ -254,10 +293,12 @@ def opencode_permissions(env: Mapping[str, str]) -> dict:
     bash.update((p + suffix, "allow") for p in allowed if p.endswith("*") for suffix in _SAFE_REDIRECTS)
     bash.update((p, "deny") for p in _BASH_DENY_FINAL)
     bash.update(_heredoc_rules(skill_cmds))
+    task_perm = {"*": "deny", "gsdb-*": "allow"} if (role == ROLE_RUNTIME and fanout_enabled(env)) else "deny"
     return {
         "edit": "deny" if role == ROLE_RUNTIME else "allow",
         "webfetch": "deny", "websearch": "deny",               # 数据不出域
         "skill": {"*": "deny", "gaussdb-*": "allow"},
+        "task": task_perm,
         "read": "allow", "glob": "allow", "grep": "allow", "list": "allow",
         "external_directory": "allow",          # 知识库 $GSDB_KB_DIR 与根规范 $GSDB_ROOTSPEC_HOME/docs 在项目目录之外,模型要能读原文
         "bash": bash,
@@ -284,7 +325,7 @@ def render_opencode_config(env: Mapping[str, str]) -> dict:
         "share": "disabled",                              # 绝不把对话分享到 opencode.ai
         "autoupdate": False,                              # 内网,且版本由镜像钉死
         "permission": opencode_permissions(env),
-        "agent": {"compaction": {"prompt": COMPACTION_PROMPT}},   # 压缩摘要用中文写(见 COMPACTION_PROMPT)
+        "agent": opencode_agents(env),                      # 压缩摘要用中文写;runtime 开启并行时注册 gsdb-worker 子代理
         "plugin": list(OPENCODE_PLUGINS),                 # 答完后的压缩不再自动续跑(见 OPENCODE_PLUGINS)
         "provider": {
             name: {

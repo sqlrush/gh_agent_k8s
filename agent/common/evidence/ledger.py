@@ -1,0 +1,502 @@
+"""通用证据台账(EvidenceLedger)与子代理分支结果合并(≤1 KB 硬截断)。
+
+职责:
+  1. 统一承载首诊包(TriagePack)、专项子代理分支与确证检查产生的全部带编号证据(E1..En);
+  2. 维护 60 秒纪律起点(started_at)与证据门退回计数(retry_count);
+  3. 强制校验/裁剪子代理分支返回体 ≤1024 字节,避免主代理上下文膨胀;
+  4. 原子 0600 落盘 <state_dir>/evidence/<instance_key>/<ledger_id>.json,并保留最近 30 份。
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import os
+import pathlib
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .. import config as gconfig
+from ..triage.pack import TriagePack
+
+EVIDENCE_DIR = "evidence"
+MAX_LEDGER_FILES = 30
+MAX_BRANCH_BYTES = 1024
+VALID_KINDS = ("measured", "kb_fact", "inferred")
+_SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _slug(raw: str) -> str:
+    cleaned = _SAFE_RE.sub("-", str(raw or "").strip()).strip("-.")
+    return cleaned or "default"
+
+
+def _str_tuple(raw: Any) -> Tuple[str, ...]:
+    if isinstance(raw, str):
+        return (raw.strip(),) if raw.strip() else ()
+    return tuple(str(x).strip() for x in (raw or ()) if str(x).strip())
+
+
+def _opt_float(val: Any) -> Optional[float]:
+    if val is None or str(val).strip() == "":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass(frozen=True)
+class EvidenceItem:
+    """台账中的单条证据(E1..En)。仅 kind=='measured' 且 confirmed==True 可用于根因确证。"""
+    id: str
+    source: str
+    summary: str
+    kind: str = "measured"
+    category: str = ""
+    metric: str = ""
+    value: Any = None
+    baseline: Any = None
+    contribution_pct: Optional[float] = None
+    objects: Tuple[str, ...] = ()
+    confirmed: bool = True
+    ts: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "source": self.source,
+            "kind": self.kind,
+            "category": self.category,
+            "metric": self.metric,
+            "value": self.value,
+            "baseline": self.baseline,
+            "contribution_pct": self.contribution_pct,
+            "summary": self.summary,
+            "objects": list(self.objects),
+            "confirmed": self.confirmed,
+            "ts": self.ts,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "EvidenceItem":
+        kind = str(data.get("kind") or "measured").strip()
+        if kind not in VALID_KINDS:
+            kind = "inferred"
+        return cls(
+            id=str(data.get("id") or "").strip(),
+            source=str(data.get("source") or "").strip(),
+            kind=kind,
+            category=str(data.get("category") or "").strip(),
+            metric=str(data.get("metric") or "").strip(),
+            value=data.get("value"),
+            baseline=data.get("baseline"),
+            contribution_pct=_opt_float(data.get("contribution_pct")),
+            summary=str(data.get("summary") or "").strip(),
+            objects=_str_tuple(data.get("objects")),
+            confirmed=bool(data.get("confirmed", True)),
+            ts=str(data.get("ts") or "").strip(),
+        )
+
+
+@dataclass(frozen=True)
+class BranchResult:
+    """子代理单支查证返回包(裁剪后严格 ≤1024 字节)。"""
+    branch_id: str
+    skill: str
+    status: str = "ok"              # ok / error / timeout / skipped
+    hypothesis_verdict: str = "inconclusive"  # supported / refuted / inconclusive
+    summary: str = ""
+    evidence: Tuple[EvidenceItem, ...] = ()
+    raw_bytes: int = 0
+    truncated: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "branch_id": self.branch_id,
+            "skill": self.skill,
+            "status": self.status,
+            "hypothesis_verdict": self.hypothesis_verdict,
+            "summary": self.summary,
+            "evidence": [e.to_dict() for e in self.evidence],
+            "raw_bytes": self.raw_bytes,
+            "truncated": self.truncated,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "BranchResult":
+        evs = tuple(
+            EvidenceItem.from_dict(x) for x in (data.get("evidence") or ())
+            if isinstance(x, Mapping)
+        )
+        return cls(
+            branch_id=str(data.get("branch_id") or "").strip() or "B0",
+            skill=str(data.get("skill") or "").strip(),
+            status=str(data.get("status") or "ok").strip(),
+            hypothesis_verdict=str(data.get("hypothesis_verdict") or "inconclusive").strip(),
+            summary=str(data.get("summary") or "").strip(),
+            evidence=evs,
+            raw_bytes=int(data.get("raw_bytes") or 0),
+            truncated=bool(data.get("truncated", False)),
+        )
+
+
+def _trim_utf8(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    if max_bytes <= 4:
+        return raw[:max_bytes].decode("utf-8", errors="ignore")
+    return raw[: max_bytes - 3].decode("utf-8", errors="ignore").rstrip() + "…"
+
+
+def parse_branch_result(
+    raw: Mapping[str, Any],
+    *,
+    max_bytes: int = MAX_BRANCH_BYTES,
+) -> BranchResult:
+    """解析并强制裁剪子代理单支返回包至 ≤max_bytes(默认 1024 字节)。"""
+    encoded = json.dumps(raw, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    raw_len = len(encoded)
+    branch_id = str(raw.get("branch_id") or raw.get("id") or "B0").strip()
+    skill = str(raw.get("skill") or "").strip()
+    status = str(raw.get("status") or "ok").strip()
+    verdict = str(raw.get("hypothesis_verdict") or raw.get("verdict") or "inconclusive").strip()
+    summary = str(raw.get("summary") or "").strip()
+    raw_evs = [x for x in (raw.get("evidence") or ()) if isinstance(x, Mapping)]
+
+    truncated = raw_len > max_bytes
+    items: List[EvidenceItem] = []
+    for x in raw_evs[:6]:
+        ev_sum = str(x.get("summary") or "").strip()
+        if truncated:
+            ev_sum = _trim_utf8(ev_sum, 120)
+        items.append(EvidenceItem(
+            id=str(x.get("id") or "").strip(),
+            source=str(x.get("source") or f"branch:{branch_id}").strip(),
+            kind=str(x.get("kind") or "measured").strip() if str(x.get("kind") or "measured") in VALID_KINDS else "inferred",
+            category=str(x.get("category") or "").strip(),
+            metric=str(x.get("metric") or "").strip(),
+            value=x.get("value"),
+            baseline=x.get("baseline"),
+            contribution_pct=_opt_float(x.get("contribution_pct")),
+            summary=ev_sum,
+            objects=_str_tuple(x.get("objects"))[:4],
+            confirmed=bool(x.get("confirmed", True)),
+            ts=str(x.get("ts") or "").strip(),
+        ))
+
+    if truncated:
+        summary = _trim_utf8(summary, 220)
+
+    res = BranchResult(
+        branch_id=branch_id,
+        skill=skill,
+        status=status,
+        hypothesis_verdict=verdict,
+        summary=summary,
+        evidence=tuple(items),
+        raw_bytes=raw_len,
+        truncated=truncated,
+    )
+    # 二次兜底:确保序列化后的有效负载严格不超过 max_bytes
+    while len(json.dumps(res.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > max_bytes:
+        truncated = True
+        if len(items) > 1:
+            items.pop()
+        elif len(summary.encode("utf-8")) > 80:
+            summary = _trim_utf8(summary, max(40, len(summary.encode("utf-8")) // 2))
+        elif items:
+            first = items[0]
+            items = [EvidenceItem(
+                id=first.id, source=first.source, kind=first.kind,
+                summary=_trim_utf8(first.summary, 48), confirmed=first.confirmed,
+            )]
+            break
+        else:
+            break
+        res = BranchResult(
+            branch_id=branch_id, skill=skill, status=status,
+            hypothesis_verdict=verdict, summary=summary,
+            evidence=tuple(items), raw_bytes=raw_len, truncated=truncated,
+        )
+    return res
+
+
+@dataclass(frozen=True)
+class EvidenceLedger:
+    """一次诊断会话的通用证据台账。"""
+    ledger_id: str
+    instance_key: str
+    env_summary: str
+    eval_window: Dict[str, Any] = field(default_factory=dict)
+    started_at: float = 0.0
+    items: Tuple[EvidenceItem, ...] = ()
+    kb_hits: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
+    timeline: Tuple[Dict[str, Any], ...] = ()
+    skipped_items: Tuple[str, ...] = ()
+    reliability_warnings: Tuple[str, ...] = ()
+    retry_count: int = 0
+    branches: Tuple[BranchResult, ...] = ()
+    pack_detail_file: str = ""
+    stop_code: str = ""
+    triage_summary: str = ""
+
+    def by_id(self) -> Dict[str, EvidenceItem]:
+        return {it.id: it for it in self.items if it.id}
+
+    def measured_confirmed_ids(self) -> Tuple[str, ...]:
+        return tuple(it.id for it in self.items if it.id and it.kind == "measured" and it.confirmed)
+
+    def confirmed_ids(self) -> Tuple[str, ...]:
+        return tuple(it.id for it in self.items if it.id and it.confirmed)
+
+    def kb_hit_ids(self) -> Tuple[str, ...]:
+        seen: List[str] = []
+        for group in self.kb_hits.values():
+            if not isinstance(group, list):
+                continue
+            for row in group:
+                if isinstance(row, Mapping):
+                    rid = str(row.get("id") or "").strip()
+                    if rid and rid not in seen:
+                        seen.append(rid)
+        return tuple(seen)
+
+    def next_seq(self) -> int:
+        mx = 0
+        for it in self.items:
+            m = re.match(r"^E(\d+)$", it.id)
+            if m:
+                mx = max(mx, int(m.group(1)))
+        return mx + 1
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ledger_id": self.ledger_id,
+            "instance_key": self.instance_key,
+            "env_summary": self.env_summary,
+            "eval_window": dict(self.eval_window),
+            "started_at": round(self.started_at, 3),
+            "items": [it.to_dict() for it in self.items],
+            "kb_hits": self.kb_hits,
+            "timeline": [dict(t) for t in self.timeline],
+            "skipped_items": list(self.skipped_items),
+            "reliability_warnings": list(self.reliability_warnings),
+            "retry_count": self.retry_count,
+            "branches": [b.to_dict() for b in self.branches],
+            "pack_detail_file": self.pack_detail_file,
+            "stop_code": self.stop_code,
+            "triage_summary": self.triage_summary,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "EvidenceLedger":
+        items = tuple(
+            EvidenceItem.from_dict(x) for x in (data.get("items") or ())
+            if isinstance(x, Mapping)
+        )
+        branches = tuple(
+            BranchResult.from_dict(x) for x in (data.get("branches") or ())
+            if isinstance(x, Mapping)
+        )
+        kb_hits = data.get("kb_hits") if isinstance(data.get("kb_hits"), Mapping) else {}
+        return cls(
+            ledger_id=str(data.get("ledger_id") or "").strip(),
+            instance_key=str(data.get("instance_key") or "default").strip(),
+            env_summary=str(data.get("env_summary") or "").strip(),
+            eval_window=dict(data.get("eval_window") or {}),
+            started_at=float(data.get("started_at") or 0.0),
+            items=items,
+            kb_hits={str(k): list(v) for k, v in kb_hits.items() if isinstance(v, list)},
+            timeline=tuple(dict(t) for t in (data.get("timeline") or ()) if isinstance(t, Mapping)),
+            skipped_items=_str_tuple(data.get("skipped_items")),
+            reliability_warnings=_str_tuple(data.get("reliability_warnings")),
+            retry_count=int(data.get("retry_count") or 0),
+            branches=branches,
+            pack_detail_file=str(data.get("pack_detail_file") or "").strip(),
+            stop_code=str(data.get("stop_code") or "").strip(),
+            triage_summary=str(data.get("triage_summary") or "").strip(),
+        )
+
+
+def from_triage_pack(pack: TriagePack, *, triage_summary: str = "") -> EvidenceLedger:
+    """将首诊包(TriagePack)转换为通用证据台账(EvidenceLedger)。"""
+    items = tuple(
+        EvidenceItem(
+            id=ev.id,
+            source=ev.source,
+            kind=ev.kind if ev.kind in VALID_KINDS else "measured",
+            category=ev.category,
+            metric=ev.metric,
+            value=ev.value,
+            baseline=ev.baseline,
+            contribution_pct=ev.contribution_pct,
+            summary=ev.summary,
+            objects=ev.objects,
+            confirmed=ev.confirmed,
+        )
+        for ev in pack.evidence
+    )
+    return EvidenceLedger(
+        ledger_id=pack.pack_id or _dt.datetime.now().strftime("L-%Y%m%d-%H%M%S"),
+        instance_key=pack.instance_key or "default",
+        env_summary=pack.env_summary,
+        eval_window=dict(pack.eval_window),
+        started_at=pack.started_at or time.time(),
+        items=items,
+        kb_hits={k: list(v) for k, v in (pack.kb_hits or {}).items()},
+        timeline=tuple(t.to_dict() for t in pack.timeline),
+        skipped_items=pack.skipped_items,
+        reliability_warnings=pack.reliability.warnings,
+        retry_count=0,
+        branches=(),
+        pack_detail_file=pack.detail_file,
+        stop_code=pack.stop_decision.code,
+        triage_summary=triage_summary,
+    )
+
+
+def append_items(ledger: EvidenceLedger, new_items: Sequence[EvidenceItem]) -> EvidenceLedger:
+    """不可变追加证据条目,自动分配连续编号 E<n>。"""
+    if not new_items:
+        return ledger
+    seq = ledger.next_seq()
+    existing = set(ledger.by_id().keys())
+    added: List[EvidenceItem] = []
+    for it in new_items:
+        eid = it.id
+        if not eid or eid in existing:
+            while f"E{seq}" in existing:
+                seq += 1
+            eid = f"E{seq}"
+            seq += 1
+        existing.add(eid)
+        added.append(EvidenceItem(
+            id=eid, source=it.source, summary=it.summary, kind=it.kind,
+            category=it.category, metric=it.metric, value=it.value,
+            baseline=it.baseline, contribution_pct=it.contribution_pct,
+            objects=it.objects, confirmed=it.confirmed, ts=it.ts,
+        ))
+    return EvidenceLedger(
+        ledger_id=ledger.ledger_id,
+        instance_key=ledger.instance_key,
+        env_summary=ledger.env_summary,
+        eval_window=dict(ledger.eval_window),
+        started_at=ledger.started_at,
+        items=ledger.items + tuple(added),
+        kb_hits=ledger.kb_hits,
+        timeline=ledger.timeline,
+        skipped_items=ledger.skipped_items,
+        reliability_warnings=ledger.reliability_warnings,
+        retry_count=ledger.retry_count,
+        branches=ledger.branches,
+        pack_detail_file=ledger.pack_detail_file,
+        stop_code=ledger.stop_code,
+        triage_summary=ledger.triage_summary,
+    )
+
+
+def merge_branch_results(
+    ledger: EvidenceLedger,
+    raw_branches: Sequence[Mapping[str, Any]],
+    *,
+    max_branch_bytes: int = MAX_BRANCH_BYTES,
+) -> EvidenceLedger:
+    """校验/裁剪子代理分支返回(每支 ≤1 KB)后不可变合入台账。"""
+    parsed: List[BranchResult] = []
+    new_evs: List[EvidenceItem] = []
+    for raw in raw_branches:
+        if not isinstance(raw, Mapping):
+            continue
+        br = parse_branch_result(raw, max_bytes=max_branch_bytes)
+        parsed.append(br)
+        for ev in br.evidence:
+            new_evs.append(ev)
+    updated = append_items(ledger, new_evs)
+    return EvidenceLedger(
+        ledger_id=updated.ledger_id,
+        instance_key=updated.instance_key,
+        env_summary=updated.env_summary,
+        eval_window=dict(updated.eval_window),
+        started_at=updated.started_at,
+        items=updated.items,
+        kb_hits=updated.kb_hits,
+        timeline=updated.timeline,
+        skipped_items=updated.skipped_items,
+        reliability_warnings=updated.reliability_warnings,
+        retry_count=updated.retry_count,
+        branches=updated.branches + tuple(parsed),
+        pack_detail_file=updated.pack_detail_file,
+        stop_code=updated.stop_code,
+        triage_summary=updated.triage_summary,
+    )
+
+
+def with_retry_count(ledger: EvidenceLedger, retry_count: int) -> EvidenceLedger:
+    """返回更新了 retry_count 的新台账(用于证据门退回计数)。"""
+    return EvidenceLedger(
+        ledger_id=ledger.ledger_id,
+        instance_key=ledger.instance_key,
+        env_summary=ledger.env_summary,
+        eval_window=dict(ledger.eval_window),
+        started_at=ledger.started_at,
+        items=ledger.items,
+        kb_hits=ledger.kb_hits,
+        timeline=ledger.timeline,
+        skipped_items=ledger.skipped_items,
+        reliability_warnings=ledger.reliability_warnings,
+        retry_count=max(0, int(retry_count)),
+        branches=ledger.branches,
+        pack_detail_file=ledger.pack_detail_file,
+        stop_code=ledger.stop_code,
+        triage_summary=ledger.triage_summary,
+    )
+
+
+def _ledger_dir(instance_key: str) -> pathlib.Path:
+    return gconfig.state_dir() / EVIDENCE_DIR / _slug(instance_key)
+
+
+def _atomic_write_json(path: pathlib.Path, payload: Mapping[str, Any]) -> pathlib.Path:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+    return path
+
+
+def save_ledger(ledger: EvidenceLedger) -> pathlib.Path:
+    """以 0600 权限原子落盘台账并同步 latest.json,保留近 30 份。"""
+    root = _ledger_dir(ledger.instance_key)
+    data = ledger.to_dict()
+    path = _atomic_write_json(root / ("%s.json" % _slug(ledger.ledger_id or "ledger")), data)
+    _atomic_write_json(root / "latest.json", data)
+    files = sorted(
+        (p for p in root.glob("*.json") if p.name != "latest.json"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for old in files[MAX_LEDGER_FILES:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return path
+
+
+def load_ledger(path_or_id: str, *, instance_key: Optional[str] = None) -> EvidenceLedger:
+    """按完整路径或 (instance_key, ledger_id/'latest') 加载台账。"""
+    cand = pathlib.Path(path_or_id)
+    if cand.is_file():
+        return EvidenceLedger.from_dict(json.loads(cand.read_text(encoding="utf-8")))
+    if instance_key:
+        root = _ledger_dir(instance_key)
+        target = root / ("latest.json" if path_or_id == "latest" else "%s.json" % _slug(path_or_id))
+        if target.is_file():
+            return EvidenceLedger.from_dict(json.loads(target.read_text(encoding="utf-8")))
+    raise FileNotFoundError("找不到证据台账: %s" % path_or_id)

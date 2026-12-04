@@ -40,10 +40,10 @@ ROOTSPEC_SCRIPT = ("docker/search_docs.py", "rootspec/search_docs.py",
 EXTRACT = ("agent", "delivery", WHITELIST_DIR, ROOTSPEC_SCRIPT[0])
 
 DIAG_SKILLS = (
-    "gaussdb-changes", "gaussdb-config", "gaussdb-explain", "gaussdb-health", "gaussdb-kb", "gaussdb-lockwait",
-    "gaussdb-login", "gaussdb-memanalyze", "gaussdb-procinfo", "gaussdb-proctune", "gaussdb-slowsql",
-    "gaussdb-sqlfetch", "gaussdb-sqlreview", "gaussdb-sqltune", "gaussdb-topproc", "gaussdb-topsql",
-    "gaussdb-vacuum", "gaussdb-waitevent", "gaussdb-wdr",
+    "gaussdb-changes", "gaussdb-config", "gaussdb-diagnose", "gaussdb-explain", "gaussdb-health", "gaussdb-kb",
+    "gaussdb-lockwait", "gaussdb-login", "gaussdb-memanalyze", "gaussdb-procinfo", "gaussdb-proctune",
+    "gaussdb-slowsql", "gaussdb-sqlfetch", "gaussdb-sqlreview", "gaussdb-sqltune", "gaussdb-topproc",
+    "gaussdb-topsql", "gaussdb-vacuum", "gaussdb-waitevent", "gaussdb-wdr",
 )
 KBIMPORT_SKILLS = ("gaussdb-kb", "gaussdb-kb-import", "gaussdb-kb-init")
 
@@ -97,6 +97,9 @@ COMMON = {
         "syssql.py", "timeline.py", "timewin.py", "windata.py",
         "triage/__init__.py", "triage/budget.py", "triage/changes.py", "triage/dispatch.py",
         "triage/pack.py", "triage/sql_delta.py", "triage/summary.py", "triage/time_model.py",
+        "evidence/__init__.py", "evidence/gate.py", "evidence/ledger.py", "evidence/pack.py",
+        "evidence/renderer.py", "evidence/schema.py",
+        "memory/__init__.py", "memory/exemptions.py", "memory/store.py",
         # 交互耗时报告(v1.4.14):运维在终端里运行,不是技能(模型看不到)
         "timing/__init__.py", "timing/analysis.py", "timing/cli.py", "timing/grmplog.py", "timing/mask.py",
         "timing/render.py", "timing/store.py", "timing/report.html",

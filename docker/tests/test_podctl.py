@@ -107,10 +107,26 @@ def test_compaction_prompt_is_opencode_builtin_verbatim_plus_chinese():
     assert [zh.index(h) for h in heads] == sorted(zh.index(h) for h in heads), "顺序要和英文模板一致"
 
 
-@pytest.mark.parametrize("role", ["runtime", "kb-import"])
-def test_rendered_config_overrides_only_the_compaction_agent_prompt(role):
-    cfg = podctl.render_opencode_config(dict(_ENV, AGENT_ROLE=role))
-    assert cfg["agent"] == {"compaction": {"prompt": podctl.COMPACTION_PROMPT}}   # 别的代理、别的字段都不动
+def test_rendered_config_agent_section_by_role():
+    kb_cfg = podctl.render_opencode_config(dict(_ENV, AGENT_ROLE="kb-import"))
+    assert kb_cfg["agent"] == {"compaction": {"prompt": podctl.COMPACTION_PROMPT}}
+    assert kb_cfg["permission"]["task"] == "deny"
+
+    rt_cfg = podctl.render_opencode_config(dict(_ENV, AGENT_ROLE="runtime"))
+    assert set(rt_cfg["agent"]) == {"compaction", podctl.SUBAGENT_WORKER_NAME}
+    assert rt_cfg["agent"]["compaction"] == {"prompt": podctl.COMPACTION_PROMPT}
+    worker = rt_cfg["agent"][podctl.SUBAGENT_WORKER_NAME]
+    assert worker["mode"] == "subagent"
+    assert worker["steps"] == podctl.SUBAGENT_WORKER_STEPS
+    assert worker["permission"] == {"task": "deny"}
+    assert "≤1 KB" in worker["prompt"]
+    assert rt_cfg["permission"]["task"] == {"*": "deny", "gsdb-*": "allow"}
+
+
+def test_fanout_max_zero_disables_subagent_and_task_permission():
+    cfg = podctl.render_opencode_config(dict(_ENV, AGENT_ROLE="runtime", GSDB_FANOUT_MAX="0"))
+    assert cfg["agent"] == {"compaction": {"prompt": podctl.COMPACTION_PROMPT}}
+    assert cfg["permission"]["task"] == "deny"
 
 
 def test_declared_image_input_reaches_the_model_config():

@@ -1,5 +1,6 @@
 ---
 name: gaussdb-diagnose
+version: 1.6.0
 description: "GaussDB/openGauss 故障主诊统一入口（只读）：通过首诊包并发采集、证据台账归并、定向确证与量化风险评估、五道硬校验证据门及单根因固定版式渲染完成端到端排查；同时支持应急止血先留证、处置后定向复查与零连库排查过程回放。当用户反馈「数据库变慢/卡顿/超时/CPU 高/锁阻塞」「应急止血」「复查是否恢复」或追问「看排查过程」时使用。"
 allowed-tools: ["exec", "read"]
 compatibility: opencode

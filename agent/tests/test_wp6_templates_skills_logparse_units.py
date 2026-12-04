@@ -115,7 +115,7 @@ def test_compare_compute_and_collect_and_cli(tmp_path, monkeypatch, capsys):
     assert "时段对比" in md and "LOCK_EVENT" in md and "work_mem" in md
 
     diag_cli = _load_module("skills/gaussdb-diagnose/scripts/diagnose.py", "wp6_diagnose_cli")
-    monkeypatch.setattr(diag_cli, "_resolve_runner_and_key", lambda _c: (runner, "inst__db", None))
+    monkeypatch.setattr(diag_cli, "_resolve_runner_and_key", lambda _c, **_kw: (runner, "inst__db", None))
     led = EvidenceLedger(ledger_id="L-CMP", instance_key="inst__db", env_summary="505.2", started_at=time.time())
     lpath = save_ledger(led)
     assert diag_cli.main([

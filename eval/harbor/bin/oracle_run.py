@@ -11,10 +11,12 @@ unique_sql_id 这类值从脚本输出里现取(取不到就留空并报一句)�
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HANDLE = re.compile(r"会话句柄：`([a-z0-9]{8,16})`")
@@ -24,7 +26,9 @@ def commands(path: Path) -> list[str]:
     out = []
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
-        if line and not line.startswith("#"):
+        if line.startswith("# FANOUT:"):
+            out.append(line[2:].strip())
+        elif line and not line.startswith("#"):
             out.append(line)
     return out
 
@@ -36,19 +40,36 @@ def run(cmd: str) -> str:
 
 def main(argv: list[str]) -> int:
     solve, answer, instruction, out = (Path(a) for a in argv[1:5])
-    steps = [{"step_id": 1, "source": "user", "message": instruction.read_text(encoding="utf-8").strip()}]
+    t_start = time.time()
+    steps = [{"step_id": 1, "source": "user", "timestamp": t_start,
+              "message": instruction.read_text(encoding="utf-8").strip()}]
     session = ""
     for i, cmd in enumerate(commands(solve), 1):
         if "{session}" in cmd and not session:
             print("标准解第 %d 条要会话句柄,但前面没有登录成功:%s" % (i, cmd), file=sys.stderr)
             return 2
         cmd = cmd.replace("{session}", session)
+        # 支持 `FANOUT: cmd1 ||| cmd2 [||| cmd3]` 在单步内真并发执行并记录为同一步多个 gsdb-worker task 调用
+        if cmd.startswith("FANOUT:"):
+            sub_cmds = [c.strip() for c in cmd[len("FANOUT:"):].split("|||") if c.strip()]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(sub_cmds) or 1) as pool:
+                outs = list(pool.map(run, sub_cmds))
+            tcs, res_list = [], []
+            for j, (sc, so) in enumerate(zip(sub_cmds, outs), 1):
+                cid = "oracle-%d-t%d" % (i, j)
+                tcs.append({"tool_call_id": cid, "function_name": "task",
+                            "arguments": {"subagent_type": "gsdb-worker", "description": "branch-%d" % j, "prompt": sc}})
+                res_list.append({"source_call_id": cid, "content": so})
+                print("[%d.%d FANOUT] %s → %d 字节" % (i, j, sc[:90], len(so.encode("utf-8"))))
+            steps.append({"step_id": len(steps) + 1, "source": "agent", "timestamp": time.time(), "message": "",
+                          "tool_calls": tcs, "observation": {"results": res_list}})
+            continue
         output = run(cmd)
         found = HANDLE.search(output)
         if found:
             session = found.group(1)
         call_id = "oracle-%d" % i
-        steps.append({"step_id": len(steps) + 1, "source": "agent", "message": "",
+        steps.append({"step_id": len(steps) + 1, "source": "agent", "timestamp": time.time(), "message": "",
                       "tool_calls": [{"tool_call_id": call_id, "function_name": "bash", "arguments": {"command": cmd}}],
                       "observation": {"results": [{"source_call_id": call_id, "content": output}]}})
         print("[%d] %s → %d 字节" % (i, cmd[:120], len(output.encode("utf-8"))))
@@ -62,8 +83,9 @@ def main(argv: list[str]) -> int:
         return found.group(1)
 
     text = re.sub(r"\{\{re:(.+?)\}\}", fill, answer.read_text(encoding="utf-8").strip())
-    steps.append({"step_id": len(steps) + 1, "source": "agent", "message": text})
-    traj = {"schema_version": "ATIF-v1.7", "session_id": "oracle",
+    t_end = time.time()
+    steps.append({"step_id": len(steps) + 1, "source": "agent", "timestamp": t_end, "message": text})
+    traj = {"schema_version": "ATIF-v1.7", "session_id": "oracle", "elapsed_s": round(t_end - t_start, 2),
             "agent": {"name": "oracle", "version": "0", "model_name": "oracle"}, "steps": steps}
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(traj, ensure_ascii=False, indent=1), encoding="utf-8")

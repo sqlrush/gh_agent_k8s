@@ -32,7 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--end-snap", type=int, default=None, help="WDR 结束快照编号(用于 GUC 参数对比)")
     p.add_argument("--detail", action="store_true", help="输出完整变更明细(默认输出 ≤1.5 KB 概要)")
     p.add_argument("--format", choices=("md", "json"), default="md", help="输出格式(默认 md)")
-    p.add_argument("--timeout", type=float, default=10.0, help="单项查询超时秒数(默认 10)")
+    p.add_argument("--timeout", type=float, default=None, help="单项查询超时秒数(默认 10)")
     return p
 
 
@@ -40,7 +40,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     cli.apply_session_arg(args)
     try:
-        runner = access.for_conn(args.conn)
+        runner = access.for_conn(args.conn, timeout=args.timeout)
     except (ConfigError, access.AccessError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
@@ -51,7 +51,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         limit=max(1, int(args.limit)),
         begin_snap=args.begin_snap,
         end_snap=args.end_snap,
-        timeout_s=max(1.0, float(args.timeout)),
+        timeout_s=max(1.0, float(args.timeout if args.timeout is not None else 10.0)),
     )
     if args.format == "json":
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))

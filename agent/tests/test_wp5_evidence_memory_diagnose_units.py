@@ -797,7 +797,7 @@ def test_diagnose_cli_merge_branches_confirm_recheck_and_emergency(tmp_path, mon
         "topsql.top_sql": [{"unique_sql_id": "777", "total_elapse_time": 9000}],
         "change.recent_ddl": [{"relname": "orders"}],
     })
-    monkeypatch.setattr(cli_mod, "_resolve_runner_and_key", lambda _c: (fake_runner, "inst1__appdb", None))
+    monkeypatch.setattr(cli_mod, "_resolve_runner_and_key", lambda _c, **_kw: (fake_runner, "inst1__appdb", None))
 
     assert cli_mod.main(["confirm", "--ledger", str(lpath), "--pid", "1001", "--table", "orders"]) == 0
     cf_out = json.loads(capsys.readouterr().out)
@@ -925,7 +925,7 @@ def test_diagnose_cli_triage_creates_ledger_and_compact_summary(tmp_path, monkey
         "health.long_xact": [],
         "topsql.top_sql": [{"unique_sql_id": "555", "total_elapse_time": 80000}],
     })
-    monkeypatch.setattr(cli_mod, "_resolve_runner_and_key", lambda _c: (fake_runner, "inst1__appdb", None))
+    monkeypatch.setattr(cli_mod, "_resolve_runner_and_key", lambda _c, **_kw: (fake_runner, "inst1__appdb", None))
     assert cli_mod.main(["triage", "--query", "锁等待超时"]) == 0
     out = capsys.readouterr().out
     assert "台账文件：" in out and len(out.encode("utf-8")) <= 2400
@@ -944,7 +944,7 @@ def test_diagnose_cli_recheck_reports_not_recovered_and_emergency_reports_blocke
         "topsql.top_sql": [{"unique_sql_id": "8899", "total_elapse_time": 9999}],
         "change.recent_ddl": [],
     })
-    monkeypatch.setattr(cli_mod, "_resolve_runner_and_key", lambda _c: (busy_runner, "inst1__appdb", None))
+    monkeypatch.setattr(cli_mod, "_resolve_runner_and_key", lambda _c, **_kw: (busy_runner, "inst1__appdb", None))
     assert cli_mod.main(["recheck", "--instance-key", "inst1__appdb"]) == 0
     assert "未完全恢复" in capsys.readouterr().out
 

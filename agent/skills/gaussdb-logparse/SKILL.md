@@ -1,5 +1,6 @@
 ---
 name: gaussdb-logparse
+version: 1.6.0
 description: "纯本地解析用户上传或贴入的 GaussDB/openGauss 数据库日志与告警材料（死锁、OOM、锁/语句超时、autovacuum 清理截断、频繁 checkpoint、实例重启与慢语句日志），按时间窗对齐并输出结构化证据。当用户贴入日志片段、上传日志文件或要求结合日志定位死锁/OOM/重启原因时使用。"
 allowed-tools: ["exec", "read"]
 compatibility: opencode

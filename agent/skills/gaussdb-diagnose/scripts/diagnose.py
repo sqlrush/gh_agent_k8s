@@ -68,8 +68,8 @@ def _read_json_input(path_or_dash: str) -> Any:
     return json.loads(raw)
 
 
-def _resolve_runner_and_key(conn_name: Optional[str]) -> Tuple[Any, str, Any]:
-    runner = access.for_conn(conn_name)
+def _resolve_runner_and_key(conn_name: Optional[str], *, timeout: Optional[float] = None) -> Tuple[Any, str, Any]:
+    runner = access.for_conn(conn_name, timeout=timeout)
     conn = getattr(runner, "conn", None)
     inst_key = ep_store.instance_key_for(conn) if conn is not None else (gsession.current_handle() or "default")
     profile = ep_store.load_profile(inst_key)
@@ -110,7 +110,7 @@ def _load_kb_catalog(kb_arg: Optional[str]) -> Optional[kbcatalog.Catalog]:
 
 def _cmd_triage(args: argparse.Namespace) -> int:
     try:
-        runner, inst_key, profile = _resolve_runner_and_key(args.conn)
+        runner, inst_key, profile = _resolve_runner_and_key(args.conn, timeout=args.timeout)
     except (ConfigError, access.AccessError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
@@ -129,7 +129,7 @@ def _cmd_triage(args: argparse.Namespace) -> int:
         base_end_snap=args.base_end_snap,
         begin_time=args.begin_time or "",
         end_time=args.end_time or "",
-        timeout_s=max(1.0, float(args.timeout)),
+        timeout_s=max(1.0, float(args.timeout if args.timeout is not None else 10.0)),
     )
     summary_txt = tsummary.render_triage_summary(pack)
     ledger = from_triage_pack(pack, triage_summary=summary_txt.splitlines()[0] if summary_txt else "")
@@ -360,7 +360,7 @@ def _persist_incident(inst_key: str, payload: Mapping[str, Any]) -> pathlib.Path
 
 def _cmd_compare(args: argparse.Namespace) -> int:
     try:
-        runner, _key, _profile = _resolve_runner_and_key(args.conn)
+        runner, _key, _profile = _resolve_runner_and_key(args.conn, timeout=args.timeout)
     except (ConfigError, access.AccessError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
@@ -371,7 +371,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         runner,
         cur_begin=int(args.cur_begin), cur_end=int(args.cur_end),
         base_begin=int(args.base_begin), base_end=int(args.base_end),
-        timeout_s=max(1.0, float(args.timeout)),
+        timeout_s=max(1.0, float(args.timeout if args.timeout is not None else 10.0)),
     )
     if args.ledger:
         try:
@@ -388,13 +388,13 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 
 def _cmd_emergency(args: argparse.Namespace) -> int:
     try:
-        runner, inst_key, profile = _resolve_runner_and_key(args.conn)
+        runner, inst_key, profile = _resolve_runner_and_key(args.conn, timeout=args.timeout)
     except (ConfigError, access.AccessError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
 
     t0 = time.monotonic()
-    timeout_s = max(1.0, float(args.timeout))
+    timeout_s = max(1.0, float(args.timeout if args.timeout is not None else 10.0))
     jobs = {
         "snapshot": lambda: safe_run(runner, "emergency.snapshot_capture", {"limit": 50}),
         "lockwait": lambda: safe_run(runner, "lockwait.chain"),
@@ -475,7 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tri.add_argument("--base-end-snap", type=int, default=None)
     p_tri.add_argument("--begin-time", default="")
     p_tri.add_argument("--end-time", default="")
-    p_tri.add_argument("--timeout", type=float, default=10.0)
+    p_tri.add_argument("--timeout", type=float, default=None)
     p_tri.add_argument("--format", choices=("md", "json"), default="md")
 
     p_mb = sub.add_parser("merge-branches", help="合并子代理分支查证结果(每支 ≤1 KB)")
@@ -508,7 +508,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--base-end", type=int, required=True)
     p_cmp.add_argument("--ledger", default=None, help="可选:将对比证据追加至既有台账")
     p_cmp.add_argument("--instance-key", default=None)
-    p_cmp.add_argument("--timeout", type=float, default=10.0)
+    p_cmp.add_argument("--timeout", type=float, default=None)
     p_cmp.add_argument("--format", choices=("md", "json"), default="md")
 
     p_tr = sub.add_parser("trace", help="零连库回放上一次排查过程")
@@ -521,7 +521,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_em = sub.add_parser("emergency", help="应急模式:并发完成先留证与止血三查")
     _add_conn_args(p_em)
-    p_em.add_argument("--timeout", type=float, default=10.0)
+    p_em.add_argument("--timeout", type=float, default=None)
 
     return ap
 

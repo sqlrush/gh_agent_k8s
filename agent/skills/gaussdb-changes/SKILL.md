@@ -1,5 +1,6 @@
 ---
 name: gaussdb-changes
+version: 1.6.0
 description: "通过内置只读脚本追溯 GaussDB/openGauss 实例近期变更（DDL 对象创建与修改、统计信息 ANALYZE/VACUUM 更新、WDR 快照间 GUC 参数变化、实例重启与统计重置时间点）。当用户询问「最近改了什么」「上线后有没有 DDL/参数变更」「是不是刚重启过」或需要核对变更与故障拐点的因果先后时使用。"
 allowed-tools: ["exec", "read"]
 compatibility: opencode

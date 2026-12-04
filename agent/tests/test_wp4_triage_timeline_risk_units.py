@@ -595,7 +595,7 @@ def test_changes_cli_json_and_md_output(monkeypatch, capsys):
                                "creator": "dba", "mtime": "2026-12-04 09:30:00"}],
         "change.recent_stats": [],
     })
-    monkeypatch.setattr(mod.access, "for_conn", lambda _c: fake)
+    monkeypatch.setattr(mod.access, "for_conn", lambda _c, **_kw: fake)
     rc = mod.main(["--hours", "12", "--format", "json"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)

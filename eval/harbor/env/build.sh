@@ -20,7 +20,7 @@ REPO=$(cd "$HERE/../../.." && pwd)
 PROXY=${EVAL_BUILD_PROXY-http://host.docker.internal:1082}
 OC_TAG=${OC_TAG:-oc1.18.27}
 # v1.5.5-rc1 的产品镜像本机已清掉,不再列
-ALL_VERSIONS="v1.5.4 v1.5.5-rc3 v1.5.5-rc4 v1.5.5 v1.5.6-rc1 v1.5.7 v1.5.8 v1.5.9"
+ALL_VERSIONS="v1.5.4 v1.5.5-rc3 v1.5.5-rc4 v1.5.5 v1.5.6-rc1 v1.5.7 v1.5.8 v1.5.9 v1.6.0-dev"
 KB_VERSIONS="v1.5.5 v1.5.6-rc2 v1.5.6 v1.5.7 v1.5.8 v1.5.9"
 
 base_of() {  # base_of <runtime|kb-import> <版本>

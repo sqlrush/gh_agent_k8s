@@ -71,6 +71,11 @@ def _read_json_input(path_or_dash: str) -> Any:
 def _resolve_runner_and_key(conn_name: Optional[str], *, timeout: Optional[float] = None) -> Tuple[Any, str, Any]:
     runner = access.for_conn(conn_name, timeout=timeout)
     conn = getattr(runner, "conn", None)
+    if conn is None:
+        try:
+            conn = gconfig.resolve(conn_name)
+        except ConfigError:
+            conn = None
     inst_key = ep_store.instance_key_for(conn) if conn is not None else (gsession.current_handle() or "default")
     profile = ep_store.load_profile(inst_key)
     return runner, inst_key, profile

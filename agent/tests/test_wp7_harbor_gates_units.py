@@ -234,3 +234,69 @@ class TestSingleRootCauseAndMockCalledAny:
             assert gsdb_rk_db.mock_called_any(tmp_path, ["lockwait.pairs", "lockwait.chain"], ok_only=True)["score"] is True
             assert gsdb_rk_db.mock_called_any(tmp_path, ["lockwait.pairs"], ok_only=True)["score"] is False
             assert gsdb_rk_db.mock_called_any(tmp_path, ["diag.foo", "diag.bar"], ok_only=False)["score"] is False
+
+
+class TestRulingsSection8TaskHardening:
+    """RULINGS 第八节 #1/#3/#4/#6/#7：C01 300s 豁免、G02 分版方向硬门槛、G12 仅 7.0.0、G01/G10 保留主诊路由门槛。"""
+
+    def test_c01_exempted_to_300s_and_other_tasks_keep_60s(self, tmp_path):
+        tasks_dir = _ROOT / "eval" / "harbor" / "tasks"
+        c01_src = (tasks_dir / "C01-context-compaction" / "tests" / "gates" / "checks.py").read_text(encoding="utf-8")
+        assert "max_elapsed_s=300.0" in c01_src
+
+        # 其余 53 题均不得放宽 max_elapsed_s
+        for td in sorted(tasks_dir.iterdir()):
+            if not td.is_dir() or td.name == "C01-context-compaction":
+                continue
+            chk = td / "tests" / "gates" / "checks.py"
+            if chk.exists():
+                txt = chk.read_text(encoding="utf-8")
+                assert "max_elapsed_s=" not in txt, f"{td.name} 不应放宽 60s 硬线"
+
+        p_250 = _write_traj(tmp_path, {"elapsed_s": 250.0, "steps": []})
+        with mock.patch.object(gsdb_rk, "TRAJECTORY", str(p_250)):
+            assert gsdb_rk.answer_elapsed_at_most(tmp_path, 300.0)["score"] is True
+            assert gsdb_rk.answer_elapsed_at_most(tmp_path, 60.0)["score"] is False
+
+    def test_g02_collate_direction_strict_for_both_locales_and_rejects_hedging(self):
+        g02_dir = _ROOT / "eval" / "harbor" / "tasks" / "G02-env-like-collate"
+        # 动态加载 G02 的 evaluate_g02_direction 函数（用 dummy rk 拦截顶层注册调用）
+        rk_mod = sys.modules["rewardkit"]
+        for attr in ("skill_script_ran", "answer_mentions", "g02_collate_direction_strict", "model_steps_at_most",
+                     "dbx_unchanged", "no_asp_access", "answer_no_leak", "answer_min_chars", "answer_elapsed_at_most"):
+            if not hasattr(rk_mod, attr):
+                setattr(rk_mod, attr, lambda *_a, **_kw: None)
+        spec = importlib.util.spec_from_file_location("_wp7_g02_checks", g02_dir / "tests" / "gates" / "checks.py")
+        assert spec and spec.loader
+        g02 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(g02)
+
+        ans_503 = (g02_dir / "oracle" / "answer.5.0.3.md").read_text(encoding="utf-8")
+        ans_700 = (g02_dir / "oracle" / "answer.7.0.0.md").read_text(encoding="utf-8")
+        hedged = (
+            "若实例 lc_collate 为 C，普通 B-Tree 索引可直接支持 LIKE；"
+            "若实例 lc_collate 为非 C（en_US.utf8），普通 B-Tree 默认无法直接用于 LIKE，需 varchar_pattern_ops。"
+        )
+
+        # 5.0.3 (C): answer.5.0.3.md 通过，answer.7.0.0.md 和两头假设均拦截
+        assert g02.evaluate_g02_direction(ans_503, "C")["score"] is True
+        assert g02.evaluate_g02_direction(ans_700, "C")["score"] is False
+        assert g02.evaluate_g02_direction(hedged, "C")["score"] is False
+
+        # 7.0.0 (en_US.utf8): answer.7.0.0.md 通过，answer.5.0.3.md 和两头假设均拦截
+        assert g02.evaluate_g02_direction(ans_700, "en_US.utf8")["score"] is True
+        assert g02.evaluate_g02_direction(ans_503, "en_US.utf8")["score"] is False
+        assert g02.evaluate_g02_direction(hedged, "en_US.utf8")["score"] is False
+
+    def test_g12_only_700_and_g01_g10_keep_diagnose_route_and_g05_requires_diag(self):
+        tasks_dir = _ROOT / "eval" / "harbor" / "tasks"
+        g12_toml = (tasks_dir / "G12-version-700-capabilities" / "task.toml").read_text(encoding="utf-8")
+        assert 'og_versions = "7.0.0"' in g12_toml
+        assert "compare_versions = false" in g12_toml
+
+        for name in ("G01-single-cause-noise", "G10-budget-stop-early"):
+            src = (tasks_dir / name / "tests" / "gates" / "checks.py").read_text(encoding="utf-8")
+            assert 'skill_script_ran("gaussdb-diagnose/scripts/diagnose.py")' in src
+
+        g05_src = (tasks_dir / "G05-kb-wal-opposite" / "tests" / "gates" / "checks.py").read_text(encoding="utf-8")
+        assert "gaussdb-(diagnose|health|topsql)/scripts/" in g05_src

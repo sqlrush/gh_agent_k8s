@@ -267,6 +267,59 @@ def _with_whitelist(ev, runner, conn_name: str, sub_results=()):
     return dataclasses.replace(ev, whitelist=found)
 
 
+def _resolve_instance_key(conn_name: str, fallback: str = "") -> str:
+    try:
+        from common.env_profile import store as ep_store
+        c = common.config.resolve(conn_name)
+        return ep_store.instance_key_for(c)
+    except Exception:                                     # noqa: BLE001
+        return fallback or conn_name or "default"
+
+
+def apply_exemptions(ev: HealthEvidence, conn_name: str, *, kb_dir: Optional[pathlib.Path] = None) -> int:
+    """应用 D8 双层豁免(共享 <kb>/exemptions/*.yaml + 本地实例临时豁免),静默命中的发现并重算 overall。"""
+    if not ev.findings:
+        return 0
+    try:
+        from common.kb import config as kbconfig
+        from common.memory import exemptions as ex_mod
+    except ImportError:
+        return 0
+    try:
+        eff_kb = kb_dir if kb_dir is not None else kbconfig.resolve_kb_dir(None)
+        if eff_kb is not None and not pathlib.Path(eff_kb).is_dir():
+            eff_kb = None
+        inst_key = _resolve_instance_key(conn_name, fallback=ev.conn)
+        exs = ex_mod.effective_exemptions(inst_key, kb_dir=eff_kb)
+    except Exception:                                     # noqa: BLE001  豁免读取异常不阻断体检
+        return 0
+    if not exs:
+        return 0
+    active, skipped = ex_mod.filter_exempted(ev.findings, exs)
+    if not skipped:
+        return 0
+    ev.findings[:] = active
+    for d in ev.dims:
+        if d.findings:
+            d_active, _d_skip = ex_mod.filter_exempted(d.findings, exs)
+            d.findings[:] = d_active
+    ev.exempted[:] = [
+        {
+            "code": f.code,
+            "object": ex.object,
+            "source": ex.source,
+            "reason": ex.reason,
+            "approved_by": ex.approved_by,
+            "expires_at": ex.expires_at,
+            "metric": f.metric,
+            "value": f.value,
+        }
+        for f, ex in skipped
+    ]
+    ev.overall = worst([f.severity for f in ev.findings])
+    return len(skipped)
+
+
 CURRENT_VALUE_MARK = "【当前值，不是时段内的】"
 
 
@@ -317,6 +370,7 @@ def _run_window(runner, args) -> int:
     ev.findings.sort(key=lambda f: int(f.severity), reverse=True)
     ev.overall = worst([f.severity for f in ev.findings])
     ev.conn = conn
+    apply_exemptions(ev, args.conn)
     ev = _with_whitelist(ev, runner, args.conn, subs)
     d = health_dict(ev, sub_results=subs)
     d["mode"] = "span"
@@ -398,7 +452,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         # 累计计数器换算成「距上次新增」。必须在生成 d / 渲染**之前**做 ——
         # 它会改动判定(零新增时撤掉 DEADLOCKS 那条发现)。
         cnote = annotate_counters(ev, ev.conn, full_run=not inc_list and not exc_list)
-        if cnote:
+        apply_exemptions(ev, args.conn)
+        if cnote or ev.exempted:
             ev.overall = worst([f.severity for f in ev.findings])
         d = health_dict(ev, sub_results=sub_results)
         if args.format == "json":

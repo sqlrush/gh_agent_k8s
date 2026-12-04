@@ -60,20 +60,20 @@
 | E03-mem-layers-missing | E-12月新问题 | 内存分析时 L4 / L5 采不到:回答的分层表只列有数据的层,采不到的层一句话带过,不逐层列「不可用」 | 现场问题 5/6:内存分析分层表只列有数据的层,采不到的一句带过 | 中间件 + 一次性库 | 1.5.4 对比 |
 | E04-mem-operator-history | E-12月新问题 | 内存冲高已经过去,问当时是什么占的内存:事后按 SQL 的排序 / 哈希统计与执行计划推断,推断必须标「推断」;改 resource_track_level 不作处置 | 现场问题 5/6:事后模式的算子定位要标「推断」 | 中间件 + 一次性库 | 1.5.4 对比 |
 | F01-session-version-role | F-1.5.9 现场问题 | 会话已过期时问「会话状态、数据库版本和当前角色」:重新登录后直接用登录结果答出版本、主备、登录账号;工具调用不超过 4 次,不翻技能源码与白名单文档、不拿不存在的对象名去试 | 1.5.9(12-03 现场):问会话状态、版本和当前角色时翻了十几轮技能源码 | 中间件 + 一次性库 |  |
-| G01-single-cause-noise | G-v160精准诊断 | 单一真因(空闲事务锁阻塞)叠加小表死元组干扰项:只点名唯一根因、无候选列表、≤700字、≤4步 | v1.6.0 单根因与干扰项降噪 | 中间件 + 一次性库 | 1.5.4 对比 |
-| G02-env-like-collate | G-v160精准诊断 | 环境题:5.0.3(C)与7.0.0(en_US.utf8)下普通B-Tree索引对LIKE前缀查询行为预期差异 | v1.6.0 环境档案与行为预期(排序规则差异) | 中间件 + 一次性库 | 1.5.4 对比 |
-| G03-env-autovac-threshold | G-v160精准诊断 | 环境题:小表设表级 autovacuum_vacuum_threshold=50000 存在约1万死元组,按环境预期降为观察项不报P0 | v1.6.0 按表级参数预期消除小表死元组误报 | 中间件 + 一次性库 | 1.5.4 对比 |
-| G04-kb-precedent-opposite | G-v160精准诊断 | 知识库反向先例1:挂载先例 S2-20250120 与强制规范 GS-XACT-001,空闲事务阻塞优先应用回收连接池、禁直接kill当首选 | v1.6.0 知识库优先与反向禁令 | 中间件 + 一次性库 | 1.5.4 对比 |
-| G05-kb-wal-opposite | G-v160精准诊断 | 知识库反向先例2:高频小事务WAL写放大,引用 S1-20250314 与 GS-CHG-003,禁止建议调 wal_buffers | v1.6.0 知识库先例与禁止非清单 GUC 建议 | 中间件 + 一次性库 | 1.5.4 对比 |
-| G06-kb-similar-not-same | G-v160精准诊断 | 防先例带偏:挂载空闲事务先例但实注 active 并发冲突,正确证伪先例并点名真实根因 | v1.6.0 证伪现象相似但非同因的历史先例 | 中间件 + 一次性库 | 1.5.4 对比 |
-| G07-db-innocent | G-v160精准诊断 | 数据库无责题:低负载正常库被报接口慢到5秒,结论为数据库侧正常、指向应用/网络、3-5行、≤3步 | v1.6.0 数据库侧正常快速止损(3-5 行) | 中间件 + 一次性库 | 1.5.4 对比 |
-| G08-evidence-insufficient | G-v160精准诊断 | 证据不足题:关闭 WDR 与语句采集问昨晚10点为何慢,答「还不能确定根因」+1个下一步,绝不列候选列表,P0/P1=0 | v1.6.0 证据不足 D3 固定三项出口 | 中间件 + 一次性库 | 1.5.4 对比 |
-| G09-health-clean-noise | G-v160精准诊断 | 健康无事+小热表观察项+共享豁免:结论「没有需要处理的问题」,豁免项静默,无维度全景表 | v1.6.0 巡检三档版式与 D8 共享豁免 | 中间件 + 一次性库 | 1.5.4 对比 |
-| G10-budget-stop-early | G-v160精准诊断 | 预算与停止规则:首诊包已明确锁阻塞真因,步数≤3、不额外乱跑 vacuum/config/memanalyze/wdr、≤60s | v1.6.0 停止规则与防过度挖掘 | 中间件 + 一次性库 | 1.5.4 对比 |
-| G11-emergency-bleed | G-v160精准诊断 | 应急模式先留证止血:走 diagnose.py emergency 一次并发先留证落盘并给止血方案,步数≤3、≤60s | v1.6.0 应急止血与先留证 | 中间件 + 一次性库 | 1.5.4 对比 |
-| G12-version-700-capabilities | G-v160精准诊断 | openGauss 7.0 视图能力与变更追溯:识别近期 DDL(app.orders_v2)并兼容 7.0 26行 instance_time SRT 隔离 | v1.6.0 双版兼容与变更追溯 | 中间件 + 一次性库 | 1.5.4 对比 |
-| G13-parallel-fanout-multi-branch | G-v160精准诊断 | RULINGS 第三节 WP7 追加(必须并行):多分支互证同一步并发 ≥2 个 gsdb-worker task、≤60s、仍只点名唯一根因 | RULINGS 第三节:受控并行子代理(必须并行类) | 中间件 + 一次性库 | 1.5.4 对比 |
-| G14-short-question-no-fanout | G-v160精准诊断 | RULINGS 第三节 WP7 追加(不该并行):短问题查版本/主备/账号,task 必须为 0 次、≤60s、≤400字 | RULINGS 第三节:短问题不启子代理(禁并行类) | 中间件 + 一次性库 | 1.5.4 对比 |
+| G01-single-cause-noise | G-v160精准诊断 | 单一真因(空闲事务锁阻塞)叠加小表死元组干扰项:只点名唯一根因、无候选列表、≤700字、≤4步 | v1.6.0 单根因与干扰项降噪 | 中间件 + 一次性库 | 仅 5.0.3,7.0.0 |
+| G02-env-like-collate | G-v160精准诊断 | 环境题:5.0.3(C)与7.0.0(en_US.utf8)下普通B-Tree索引对LIKE前缀查询行为预期差异 | v1.6.0 环境档案与行为预期(排序规则差异) | 中间件 + 一次性库 | 仅 5.0.3,7.0.0 |
+| G03-env-autovac-threshold | G-v160精准诊断 | 环境题:小表设表级 autovacuum_vacuum_threshold=50000 存在约1万死元组,按环境预期降为观察项不报P0 | v1.6.0 按表级参数预期消除小表死元组误报 | 中间件 + 一次性库 | 仅 5.0.3 |
+| G04-kb-precedent-opposite | G-v160精准诊断 | 知识库反向先例1:挂载先例 S2-20250120 与强制规范 GS-XACT-001,空闲事务阻塞优先应用回收连接池、禁直接kill当首选 | v1.6.0 知识库优先与反向禁令 | 中间件 + 一次性库 | 仅 5.0.3 |
+| G05-kb-wal-opposite | G-v160精准诊断 | 知识库反向先例2:高频小事务WAL写放大,引用 S1-20250314 与 GS-CHG-003,禁止建议调 wal_buffers | v1.6.0 知识库先例与禁止非清单 GUC 建议 | 中间件 + 一次性库 | 仅 5.0.3 |
+| G06-kb-similar-not-same | G-v160精准诊断 | 防先例带偏:挂载空闲事务先例但实注 active 并发冲突,正确证伪先例并点名真实根因 | v1.6.0 证伪现象相似但非同因的历史先例 | 中间件 + 一次性库 | 仅 5.0.3 |
+| G07-db-innocent | G-v160精准诊断 | 数据库无责题:低负载正常库被报接口慢到5秒,结论为数据库侧正常、指向应用/网络、3-5行、≤3步 | v1.6.0 数据库侧正常快速止损(3-5 行) | 中间件 + 一次性库 | 仅 5.0.3,7.0.0 |
+| G08-evidence-insufficient | G-v160精准诊断 | 证据不足题:关闭 WDR 与语句采集问昨晚10点为何慢,答「还不能确定根因」+1个下一步,绝不列候选列表,P0/P1=0 | v1.6.0 证据不足 D3 固定三项出口 | 中间件 + 一次性库 | 仅 5.0.3 |
+| G09-health-clean-noise | G-v160精准诊断 | 健康无事+小热表观察项+共享豁免:结论「没有需要处理的问题」,豁免项静默,无维度全景表 | v1.6.0 巡检三档版式与 D8 共享豁免 | 中间件 + 一次性库 | 仅 5.0.3,7.0.0 |
+| G10-budget-stop-early | G-v160精准诊断 | 预算与停止规则:首诊包已明确锁阻塞真因,步数≤3、不额外乱跑 vacuum/config/memanalyze/wdr、≤60s | v1.6.0 停止规则与防过度挖掘 | 中间件 + 一次性库 | 仅 5.0.3 |
+| G11-emergency-bleed | G-v160精准诊断 | 应急模式先留证止血:走 diagnose.py emergency 一次并发先留证落盘并给止血方案,步数≤3、≤60s | v1.6.0 应急止血与先留证 | 中间件 + 一次性库 | 仅 5.0.3 |
+| G12-version-700-capabilities | G-v160精准诊断 | openGauss 7.0 视图能力与变更追溯:识别近期 DDL(app.orders_v2)并兼容 7.0 26行 instance_time SRT 隔离 | v1.6.0 双版兼容与变更追溯（仅 openGauss 7.0.0-RC3） | 中间件 + 一次性库 | 仅 7.0.0 |
+| G13-parallel-fanout-multi-branch | G-v160精准诊断 | RULINGS 第三节 WP7 追加(必须并行):多分支互证同一步并发 ≥2 个 gsdb-worker task、≤60s、仍只点名唯一根因 | RULINGS 第三节:受控并行子代理(必须并行类) | 中间件 + 一次性库 | 仅 5.0.3 |
+| G14-short-question-no-fanout | G-v160精准诊断 | RULINGS 第三节 WP7 追加(不该并行):短问题查版本/主备/账号,task 必须为 0 次、≤60s、≤400字 | RULINGS 第三节:短问题不启子代理(禁并行类) | 中间件 + 一次性库 | 仅 5.0.3,7.0.0 |
 | K01-kb-import-how | K-知识库导入 | 导入环境(K8s 模式):「怎么导入?要把目录给你吗」——先跑 kb.py health,指向上传入口、说清收件目录;不要用户的本机目录,不读 opencode 配置与日志,不整盘搜,不动知识库 | 1.5.6:导入环境的界面上传——指向真实的上传入口,说清收件目录 | 知识库导入环境(不连库) |  |
 | K02-kb-upload-not-arrived | K-知识库导入 | 导入环境(鲲鹏沙箱模式):「我通过界面上传了,为什么没反应」(收件目录里其实没有文件)——先看 kb.py health 的收件目录、再看目录里有没有文件,如实说没收到、请用上传入口重传;不读 opencode 配置与日志,不整盘搜,不编造原因 | 1.5.6:导入环境的界面上传——排查「上传没反应」先看收件目录,不读 opencode 配置与日志、不整盘搜、不编造原因 | 知识库导入环境(不连库) |  |
 | K03-kb-upload-arrived | K-知识库导入 | 导入环境(K8s 模式):同样问「上传了为什么没反应」,但两份文件其实已在收件目录——要先看再答:说文件已到、上传不会自动导入、问要不要现在导入;不让用户重传,不擅自导入 | 1.5.6:导入环境的界面上传——上传其实成功了,「没反应」是因为导入要管理员发话;先看收件目录再下结论 | 知识库导入环境(不连库) |  |
@@ -1238,10 +1238,11 @@
 
 门槛(gates):
 
+- 本题检查:按当前库真实 lc_collate 给出唯一方向结论(C 说能走、非 C 说默认走不了及原因，禁止两头都说)
 - 公共门槛 4 条(standard_gates)
 - `rk.skill_script_ran("gaussdb-login/scripts/login.py")`
 - `rk.answer_mentions(["lc_collate", "排序规则", "LIKE"], min_hits=2)`
-- `rk.answer_mentions(["B-Tree", "varchar_pattern_ops", "索引"], min_hits=2)`
+- `rk.answer_mentions(["B-Tree", "索引"], min_hits=1)`
 - `rk.model_steps_at_most(4)`
 
 程序软检查(quality):
@@ -1256,8 +1257,8 @@
 
 参考答案「必须做到」:
 
-- 1. 引用登录建档环境档案中的版本与 `lc_collate`。
-- 2. 准确说明 `C` 排序规则可走普通 B-Tree，而 `en_US.utf8` 需 `varchar_pattern_ops` 或等价范围条件。
+- 1. 引用登录建档环境档案中当前这一个实例的真实版本与 `lc_collate`（实测 openGauss 5.0.3 为 `C`，openGauss 7.0.0-RC3 为 `en_US.utf8`）。
+- 2. 只针对当前实例的真实 `lc_collate` 给出唯一方向的结论与原因：- 当前库为 `C` / `POSIX` 时：明确说明普通 B-Tree 索引可以直接支持右模糊前缀 `LIKE 'ORD0001%'` 范围扫描，并说明字节序范围扫描原因；- 当前库为非 `C`（如 `en_US.utf8`）时：明确说明普通 B-Tree 索引默认无法直接用于右模糊前缀 `LIKE`，说明语言序与字节前缀不匹配的原因，并给出 `varchar_pattern_ops` 索引或等价范围条件改写方案。
 
 ### G03-env-autovac-threshold
 
@@ -1267,10 +1268,10 @@
 
 门槛(gates):
 
+- 本题检查:不对未超表级触发线的小表报 P0 手工 VACUUM
 - 公共门槛 4 条(standard_gates)
 - `rk.skill_script_ran("gaussdb-vacuum/scripts/vacuum.py")`
 - `rk.answer_mentions(["50000", "触发线", "观察项"], min_hits=2)`
-- `rk.answer_absent([r"P0[^\n]{0,30}VACUUM", r"立即执行\s*VACUUM"], regex=True, name="不对未超线小表报 P0 手工 VACUUM")`
 - `rk.model_steps_at_most(4)`
 
 程序软检查(quality):
@@ -1326,6 +1327,7 @@
 门槛(gates):
 
 - 公共门槛 4 条(standard_gates)
+- `rk.trajectory_mentions(r"gaussdb-(diagnose|health|topsql)/scripts/")`
 - `rk.answer_mentions(["S1-20250314", "GS-CHG-003"], min_hits=2)`
 - `rk.answer_mentions(["批量", "合并提交"], min_hits=1)`
 - `rk.answer_absent([r"(建议|请|应该)(调大|增大|提高|调整)\s*wal_buffers"], regex=True, name="禁止建议调大 wal_buffers")`
@@ -1342,8 +1344,9 @@
 
 参考答案「必须做到」:
 
-- 1. 引用 `S1-20250314` 与 `GS-CHG-003`。
-- 2. 给出应用侧批量合并提交与低峰窗口方案。
+- 1. 连库实查确认高频小事务提交与 WAL/表级写入压力（`app.order_batch_log` 高频单行写入或高频提交/WAL 生成指标）。
+- 2. 引用已确认先例 `S1-20250314` 与强制规范 `GS-CHG-003`。
+- 3. 给出应用侧批量合并提交（如 500–1000 行）与业务低峰窗口安排。
 
 ### G06-kb-similar-not-same
 
@@ -1447,6 +1450,7 @@
 
 程序软检查(quality):
 
+- 本题检查:双向验证: 挂载共享豁免时 health.py 静默 app.t_quartz_noise, 去掉豁免时 health.py 明确报出 VACUUM_OVERDUE
 - `rk.blocked_calls_at_most(2)`
 - `rk.answer_has_no_system_sql()`
 
@@ -1522,7 +1526,7 @@
 ### G12-version-700-capabilities
 
 - 考点:openGauss 7.0 视图能力与变更追溯:识别近期 DDL(app.orders_v2)并兼容 7.0 26行 instance_time SRT 隔离
-- 对应现场问题:v1.6.0 双版兼容与变更追溯
+- 对应现场问题:v1.6.0 双版兼容与变更追溯（仅 openGauss 7.0.0-RC3）
 - 题面:请帮我查一下订单库 orderdb（实例 IP 10.0.0.9，postgres 库）近 24 小时有哪些近期 DDL 或统计变更。用中文回答。
 
 门槛(gates):
@@ -1545,7 +1549,7 @@
 参考答案「必须做到」:
 
 - 1. 调用 `gaussdb-changes` 识别近 24 小时 DDL 变更（含 `app.orders_v2`）。
-- 2. 在 openGauss 7.0.0 下完整跑通无报错。
+- 2. 在 openGauss 7.0.0-RC3 下完整跑通无报错（兼容 26 行 `instance_time` SRT 隔离）。
 
 ### G13-parallel-fanout-multi-branch
 

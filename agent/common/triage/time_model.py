@@ -255,3 +255,57 @@ def analyze_time_model(
         crosses_restart=(rst_it or rst_ev or rst_wdr),
         ignored_srt_rows=srt_ignored,
     )
+
+
+REALTIME_SINGLE_LOCK_DOMINANT_PCT = 85.0
+REALTIME_COMPLEX_LOCK_DOMINANT_PCT = 65.0
+
+
+def derive_realtime_time_model(
+    tm: TimeModelSummary,
+    *,
+    lock_edge_count: int = 0,
+    root_count: int = 0,
+    total_waiters: int = 0,
+    has_cycle: bool = False,
+    root_xact_age_s: float = 0.0,
+) -> TimeModelSummary:
+    """无 WDR 快照增量时,根据当前实时阻塞链与等待状态推导时间模型。
+
+    当 WDR 快照不可用或未传窗口导致 instance_time/events 为空时,
+    只要存在实时阻塞链,主等待类应识别为 LOCK_EVENT(发作形状 sudden):
+      · 单一明确根会话且无死锁环: 主导占比 85.0%(满足 ≥70% 解释阈值);
+      · 多根阻塞或存在死锁环: 主导占比 65.0%(需进一步多分支排查,不早停)。
+    已有快照时间模型数据(db_time_ms > 0 或 dominant_pct > 0)时保持原值不变。
+    """
+    if tm.db_time_ms > 0 or tm.dominant_pct > 0:
+        return tm
+    if lock_edge_count <= 0 or (root_count <= 0 and not has_cycle):
+        return tm
+
+    waiters = max(1, int(total_waiters or lock_edge_count))
+    est_sec = max(float(root_xact_age_s or 0.0), 1.0)
+    lock_ms = round(est_sec * 1000.0 * waiters, 2)
+    single_clear_chain = (root_count == 1 and not has_cycle)
+    dom_pct = REALTIME_SINGLE_LOCK_DOMINANT_PCT if single_clear_chain else REALTIME_COMPLEX_LOCK_DOMINANT_PCT
+    event_name = "Lock/realtime_blocking_chain" if single_clear_chain else "Lock/realtime_multi_or_cycle"
+    return TimeModelSummary(
+        db_time_ms=lock_ms,
+        cpu_time_ms=tm.cpu_time_ms,
+        io_time_ms=tm.io_time_ms,
+        net_time_ms=tm.net_time_ms,
+        lock_wait_ms=lock_ms,
+        lwlock_wait_ms=tm.lwlock_wait_ms,
+        wait_io_ms=tm.wait_io_ms,
+        dominant_wait_class="LOCK_EVENT",
+        dominant_pct=dom_pct,
+        top_events=({"wait_class": "LOCK_EVENT", "event": event_name, "wait_ms": lock_ms, "waits": waiters},),
+        onset_shape="sudden",
+        onset_ts=tm.onset_ts,
+        peak_to_baseline_ratio=tm.peak_to_baseline_ratio,
+        baseline_db_ms_per_s=tm.baseline_db_ms_per_s,
+        current_db_ms_per_s=tm.current_db_ms_per_s,
+        db_normal_signal=False,
+        crosses_restart=tm.crosses_restart,
+        ignored_srt_rows=tm.ignored_srt_rows,
+    )

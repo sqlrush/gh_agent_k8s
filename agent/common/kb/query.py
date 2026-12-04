@@ -640,9 +640,16 @@ class KbSession:
             if purpose == "profile" and not (q_text or "").strip():
                 return self._profile_preload(key, label, env_ctx)
             eff_topics = tuple(topics) or (self.topics_for_text(q_text) if q_text else ())
+            eff_free_text = free_text or (purpose == "triage")
             refs = self.search(key, label, q_text, objects=env_ctx.query_objects(),
-                               free_text=free_text, topics=eff_topics,
+                               free_text=eff_free_text, topics=eff_topics,
                                env_ctx=env_ctx, include_docsets=include_docsets)
+            # 证据特征先例召回:即使用户仅给短词或换词,只要主等待类/阻塞链/状态/对象/版本特征吻合,
+            # 也稳定带出相似本地案例供对比区分证据。
+            if purpose != "profile":
+                merged_cases = self._merge_feature_precedents(refs.cases, q_text, env_ctx)
+                if merged_cases != refs.cases:
+                    refs = FindingRefs(**{**refs.__dict__, "cases": merged_cases})
             matched = kbdefect.match_defects(
                 self.cfg.kb_dir,
                 product=env_ctx.product,
@@ -659,6 +666,117 @@ class KbSession:
             return FindingRefs(**{**refs.__dict__, "typed": merged_typed})
         finally:
             self.alias = prev_alias
+
+    def _merge_feature_precedents(
+        self,
+        existing: Tuple[Ref, ...],
+        q_text: str,
+        env_ctx: EnvQueryContext,
+    ) -> Tuple[Ref, ...]:
+        """按结构化证据特征(主等待类、信号、对象、版本)补充召回相似本地先例并按环境加权排序。"""
+        cat = self.catalog()
+        if cat is None or self.cfg is None:
+            return existing
+        has_features = bool(
+            env_ctx.dominant_wait_class or env_ctx.signals or env_ctx.wait_events or env_ctx.objects
+        )
+        if not has_features:
+            return existing
+
+        from . import versions as kbversions
+
+        th = self.cfg.thresholds
+        pmeta = env_ctx.profile_meta()
+        q_toks = kbtext.query_tokens(q_text or "")
+        dom_ctx = env_ctx.dominant_wait_class.strip().upper()
+        onset_ctx = env_ctx.onset_shape.strip().lower()
+        sig_terms = tuple(dict.fromkeys(
+            s.strip().lower() for s in (env_ctx.signals + env_ctx.wait_events) if s and s.strip()
+        ))
+        obj_terms = tuple(dict.fromkeys(
+            o.strip().lower() for o in env_ctx.objects if o and o.strip()
+        ))
+
+        by_id: Dict[str, Ref] = {r.id: r for r in existing}
+        today = datetime.date.today().isoformat()
+
+        for entry in cat.of_type("case"):
+            if entry.archived:
+                continue
+            doc_id = f"case:{entry.id}"
+            meta = dict(entry.meta or {})
+            if pmeta:
+                verdict = kbversions.judge(meta, pmeta)
+                if verdict.state == kbversions.NOT_APPLICABLE:
+                    continue
+
+            sections = self._safe(lambda did=doc_id: self.pg.doc_sections(did)) or {} if self.pg else {}
+            body_text = " ".join([
+                entry.title or "",
+                entry.summary or "",
+                " ".join(str(v) for v in sections.values()),
+                " ".join(str(x) for x in (meta.get("signals") or [])),
+                " ".join(str(x) for x in (meta.get("objects") or [])),
+            ])
+            body_low = body_text.lower()
+            body_toks = set(kbtext.tokenize(body_low))
+
+            dom_case = str(meta.get("dominant_wait_class") or "").strip().upper()
+            dom_match = bool(dom_ctx and dom_case and dom_case == dom_ctx)
+
+            q_cov = 0.0
+            if q_toks:
+                q_hits = sum(1 for t in q_toks if t in body_toks)
+                q_cov = q_hits / len(q_toks)
+
+            sig_hits = 0
+            for term in sig_terms:
+                if term in body_low:
+                    sig_hits += 1
+                    continue
+                tt = kbtext.query_tokens(term)
+                if tt and all(tok in body_toks for tok in tt):
+                    sig_hits += 1
+
+            obj_hits = 0
+            for obj in obj_terms:
+                if len(obj) >= 3 and obj in body_low:
+                    obj_hits += 1
+
+            # 门槛:主等待类吻合且存在词汇/信号交集,或同时命中 ≥2 项信号/对象特征且覆盖用户查询
+            feature_ok = (
+                (dom_match and (q_cov >= 0.5 or sig_hits >= 1 or obj_hits >= 1))
+                or (sig_hits >= 2 and (not q_toks or q_cov >= 0.5))
+            )
+            if not feature_ok:
+                continue
+
+            base = (
+                (0.45 if dom_match else 0.0)
+                + min(0.30, q_cov * 0.30)
+                + min(0.25, sig_hits * 0.10 + obj_hits * 0.08)
+                + (0.05 if onset_ctx and str(meta.get("onset_shape") or "").strip().lower() == onset_ctx else 0.0)
+            )
+            w_score = round(kbenv.score_hit(min(1.0, base), "case", meta, env_ctx, today=today), 3)
+            if doc_id not in by_id or w_score > by_id[doc_id].score:
+                by_id[doc_id] = Ref(
+                    id=doc_id,
+                    kind="case",
+                    title=entry.title,
+                    score=w_score,
+                    snippet=(entry.summary or "")[:160],
+                    source=entry.source,
+                    meta=meta,
+                    sections=sections,
+                )
+
+        if not by_id:
+            return existing
+        ranked = sorted(
+            by_id.values(),
+            key=lambda r: (kbsup.fully_superseded(r.meta or {}), -r.score, r.id),
+        )
+        return tuple(ranked[:th.top_case])
 
     def _profile_preload(self, key: str, label: str, env_ctx: EnvQueryContext) -> FindingRefs:
         """建档前置检索:零词法开销拉取本地匹配的 profile/baseline/norm(rule)/errata/defect。"""

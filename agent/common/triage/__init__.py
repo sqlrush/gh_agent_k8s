@@ -38,7 +38,7 @@ from .pack import (
 )
 from .sql_delta import SqlDeltaItem, analyze_sql_deltas, classify_sql_driver, is_maintenance_sql
 from .summary import MAX_SUMMARY_BYTES, render_triage_summary
-from .time_model import TimeModelSummary, analyze_time_model, detect_onset_shape
+from .time_model import TimeModelSummary, analyze_time_model, derive_realtime_time_model, detect_onset_shape
 
 __all__ = [
     "BUDGETS", "BudgetSpec", "StopDecision", "STOP_NONE", "STOP_EXPLAINED", "STOP_DB_NORMAL",
@@ -51,5 +51,5 @@ __all__ = [
     "analyze_lock_chain", "collect_triage", "triage_concurrency",
     "SqlDeltaItem", "analyze_sql_deltas", "classify_sql_driver", "is_maintenance_sql",
     "MAX_SUMMARY_BYTES", "render_triage_summary",
-    "TimeModelSummary", "analyze_time_model", "detect_onset_shape",
+    "TimeModelSummary", "analyze_time_model", "derive_realtime_time_model", "detect_onset_shape",
 ]

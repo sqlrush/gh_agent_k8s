@@ -610,3 +610,164 @@ def test_triage_concurrency_env_clamping():
     assert triage_concurrency({"GSDB_TRIAGE_CONCURRENCY": "invalid"}) == 3
     assert triage_concurrency({"GSDB_TRIAGE_CONCURRENCY": "0"}) == 1
     assert triage_concurrency({"GSDB_TRIAGE_CONCURRENCY": "20"}) == 6
+
+
+# ---------------------------------------------------------------- 8. RULINGS 第八节 #2/#5 回归单测
+
+def test_realtime_single_blocking_chain_derives_lock_model_and_single_plan(tmp_path):
+    """RULINGS 第八节 #2：无 WDR 快照但有单一明确阻塞链且无冲突信号时，得出 LOCK_EVENT + STOP_EXPLAINED + mode=single。"""
+    now_str = _dt.datetime.now(tl.TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+    runner = FakeRunner({
+        "lockwait.chain": [{"sessionid": "200", "block_sessionid": "100"}],
+        "health.long_xact": [{
+            "pid": "100", "sessionid": "100", "application_name": "order-api",
+            "state": "idle in transaction", "xact_age_s": "18.5",
+            "query": "update app.orders set status = 'LOCKED' where id = 42",
+        }],
+        "topsql.top_sql": [{"unique_sql_id": "18485", "query": "select count(*) from app.orders", "calls": "10", "total_sec": "0.03", "avg_ms": "3.0"}],
+        # 刚启动初始化建表(<0.5h)不应视为运行期变更冲突
+        "env.fingerprint": [{"start_time": now_str, "stats_reset": now_str}],
+        "change.recent_ddl": [{"object_type": "r", "schema_name": "app", "object_name": "orders", "mtime": now_str}],
+        "change.recent_stats": [],
+    })
+    pack = collect_triage(
+        runner, query_text="更新卡住", env_profile=_sample_profile(),
+        kb_dir=tmp_path / "no-kb", detail_dir=tmp_path / "details",
+    )
+    assert pack.time_model.dominant_wait_class == "LOCK_EVENT"
+    assert pack.time_model.dominant_pct >= 70.0
+    assert pack.time_model.onset_shape == "sudden"
+    assert pack.stop_decision.should_stop is True
+    assert pack.stop_decision.code == STOP_EXPLAINED
+    assert pack.dispatch_plan is not None and pack.dispatch_plan.mode == "single"
+
+
+def test_realtime_blocking_with_multi_branch_conflict_clues_gives_fanout(tmp_path):
+    """RULINGS 第八节 #2：存在多分支互证线索（运行期近期 DDL 或上线变更互证、多根/死锁）时给 mode=fanout。"""
+    now_str = _dt.datetime.now(tl.TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+    # 场景 A：刚启动库中存在近期 DDL 且用户明确要求上线/近期变更互证（对齐 G13）
+    runner_a = FakeRunner({
+        "lockwait.chain": [{"sessionid": "200", "block_sessionid": "100"}],
+        "health.long_xact": [{"pid": "100", "sessionid": "100", "application_name": "order-api", "state": "idle in transaction", "xact_age_s": "15.0"}],
+        "topsql.top_sql": [{"unique_sql_id": "1167", "query": "update app.orders set status='PAID' where id=42", "calls": "20", "total_sec": "0.5", "avg_ms": "25.0"}],
+        "env.fingerprint": [{"start_time": now_str, "stats_reset": now_str}],
+        "change.recent_ddl": [{"object_type": "r", "schema_name": "app", "object_name": "orders_audit", "mtime": now_str}],
+        "change.recent_stats": [],
+    })
+    pack_a = collect_triage(
+        runner_a, query_text="上线后更新卡顿 锁阻塞 近期变更", env_profile=_sample_profile(),
+        kb_dir=tmp_path / "no-kb", detail_dir=tmp_path / "details",
+    )
+    assert pack_a.time_model.dominant_wait_class == "LOCK_EVENT"
+    assert pack_a.stop_decision.should_stop is False
+    assert pack_a.dispatch_plan is not None and pack_a.dispatch_plan.mode == "fanout"
+    assert {"B_LOCK", "B_CHANGE"} <= {b.id for b in pack_a.dispatch_plan.branches}
+
+    # 场景 B：长稳运行实例（启动于多天前）在运行期出现近期 DDL 变更，即便用户未提变更字眼也触发并行互证
+    runner_b = FakeRunner({
+        "lockwait.chain": [{"sessionid": "200", "block_sessionid": "100"}],
+        "health.long_xact": [{"pid": "100", "sessionid": "100", "application_name": "order-api", "state": "idle in transaction", "xact_age_s": "12.0"}],
+        "topsql.top_sql": [{"unique_sql_id": "2222", "query": "update app.orders set status='PAID'", "calls": "30", "total_sec": "1.2", "avg_ms": "40.0"}],
+        "env.fingerprint": [{"start_time": "2026-11-20 00:00:00", "stats_reset": "2026-11-20 00:00:00"}],
+        "change.recent_ddl": [{"object_type": "i", "schema_name": "app", "object_name": "idx_orders_new", "mtime": now_str}],
+        "change.recent_stats": [],
+    })
+    pack_b = collect_triage(
+        runner_b, query_text="订单更新变慢", env_profile=_sample_profile(),
+        kb_dir=tmp_path / "no-kb", detail_dir=tmp_path / "details",
+    )
+    assert pack_b.stop_decision.should_stop is False
+    assert pack_b.dispatch_plan is not None and pack_b.dispatch_plan.mode == "fanout"
+
+    # 场景 C：死锁环属于复杂锁冲突，不应提前 STOP_EXPLAINED
+    runner_c = FakeRunner({
+        "lockwait.chain": [{"sessionid": "10", "block_sessionid": "20"}, {"sessionid": "20", "block_sessionid": "10"}],
+        "health.long_xact": [],
+        "topsql.top_sql": [{"unique_sql_id": "3333", "query": "update app.orders set status='X'", "calls": "10", "total_sec": "1.0", "avg_ms": "100.0"}],
+        "env.fingerprint": [{"start_time": "2026-11-20 00:00:00", "stats_reset": "2026-11-20 00:00:00"}],
+        "change.recent_ddl": [{"object_type": "r", "schema_name": "app", "object_name": "orders", "mtime": now_str}],
+        "change.recent_stats": [],
+    })
+    pack_c = collect_triage(
+        runner_c, query_text="更新卡住", env_profile=_sample_profile(),
+        kb_dir=tmp_path / "no-kb", detail_dir=tmp_path / "details",
+    )
+    assert pack_c.time_model.dominant_wait_class == "LOCK_EVENT"
+    assert pack_c.stop_decision.should_stop is False
+    assert pack_c.dispatch_plan is not None and pack_c.dispatch_plan.mode == "fanout"
+
+
+def test_triage_short_query_recalls_similar_precedent_via_evidence_features(tmp_path):
+    """RULINGS 第八节 #5：不改案例加关键词，用户仅说短词「锁阻塞」时仍通过证据特征带出相似先例且不误召无关案例。"""
+    kb = tmp_path / "kb_g06"
+    _write(kb / "VERSION", "2026.12")
+    _write(kb / "kb.yaml", "embeddings: {source: none}\n")
+    # 原样复刻 G06 案例（无额外 keywords / signals 字段）
+    _write(kb / "cases" / "S2-20250120-DEMOA-空闲事务持锁阻塞.md", """
+---
+id: S2-20250120-DEMOA-空闲事务持锁阻塞
+title: 空闲事务持锁阻塞订单更新
+system: DEMOA
+occurred_at: "2025-01-20"
+conclusion: 已确认
+source: 演示案例
+versions: ["5.0.*", "505.*"]
+dominant_wait_class: LOCK_EVENT
+onset_shape: sudden
+anti_patterns:
+  - "禁止首选直接断开数据库会话"
+---
+## 现场
+order-api 空闲事务持有行锁导致下游批量更新排队。
+## 判断
+应用在事务边界内调用外部接口超时未提交。
+## 处置
+优先联系应用侧释放连接池。
+""")
+    # 无关干扰案例（WAL 写放大，不同等待类）不应被误召回
+    _write(kb / "cases" / "S1-20250314-DEMOB-高频小事务WAL写放大.md", """
+---
+id: S1-20250314-DEMOB-高频小事务WAL写放大
+title: 高频小事务逐条提交引发 WAL 写入放大
+system: DEMOB
+occurred_at: "2025-03-14"
+conclusion: 已确认
+source: 演示案例
+versions: ["5.0.*", "505.*"]
+dominant_wait_class: IO_EVENT
+onset_shape: gradual
+---
+## 现场
+批处理逐条写入并立即提交触发 WAL 同步刷盘。
+""")
+
+    prof_503 = EnvProfile(
+        instance_key="api-10-0-0-9__postgres",
+        summary_line="openGauss 5.0.3（PG 兼容，主库）",
+        fingerprint=EnvFingerprint(start_time="2026-12-04 10:00:00", stats_reset="2026-12-04 10:00:00"),
+        version_layer=VersionLayer(product="openGauss", major="5.0", patch="5.0.3", compat_mode="PG"),
+        kb_context=KbContext(system="DEMOA"),
+    )
+    now_str = _dt.datetime.now(tl.TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+    runner = FakeRunner({
+        "lockwait.chain": [{"sessionid": "201", "block_sessionid": "101"}],
+        "health.long_xact": [{
+            "pid": "101", "sessionid": "101", "application_name": "settle-worker",
+            "state": "active", "xact_age_s": "22.0",
+            "query": "update app.orders set status = 'SETTLING' where id = 42",
+        }],
+        "topsql.top_sql": [{"unique_sql_id": "9001", "query": "update app.orders set status='SETTLING'", "calls": "5", "total_sec": "0.02", "avg_ms": "4.0"}],
+        "env.fingerprint": [{"start_time": now_str, "stats_reset": now_str}],
+        "change.recent_ddl": [],
+        "change.recent_stats": [],
+    })
+    pack = collect_triage(
+        runner, query_text="锁阻塞", env_profile=prof_503,
+        kb_dir=kb, detail_dir=tmp_path / "details",
+    )
+    ids = [p["id"] for p in pack.kb_hits["precedents"]]
+    assert "S2-20250120-DEMOA-空闲事务持锁阻塞" in ids
+    assert "S1-20250314-DEMOB-高频小事务WAL写放大" not in ids
+    summary = render_triage_summary(pack)
+    assert "S2-20250120-DEMOA-空闲事务持锁阻塞" in summary
+    assert "知识库前置：" in summary

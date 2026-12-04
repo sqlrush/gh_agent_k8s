@@ -1024,3 +1024,107 @@ def test_merge_exemptions_pure_function_precedence_and_expiry():
     assert by_k[("c3", "t3")].reason == "local-live"
     assert ("c4", "t4") not in by_k
 
+
+def test_diagnose_resolve_runner_uses_config_resolve_for_profile_key(tmp_path, monkeypatch):
+    """确认 diagnose._resolve_runner_and_key 在 runner 无 .conn 属性时也能通过 config.resolve 命中缓存环境档案。"""
+    from common.config import Connection
+    from common.env_profile.schema import EnvFingerprint, EnvProfile, VersionLayer
+    from common.env_profile import store as ep_store
+
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path))
+    cli_mod = _load_diagnose_module()
+    conn = Connection(
+        name="orderdb", type="opengauss", driver="grmp", host="grmp", port=8080,
+        user="gaussdb", data_ip="10.0.0.9", database="postgres",
+    )
+    key = ep_store.instance_key_for(conn)
+    prof = EnvProfile(
+        instance_key=key,
+        summary_line="openGauss 5.0.3（PG 兼容，主库）",
+        fingerprint=EnvFingerprint(version_raw="openGauss 5.0.3"),
+        version_layer=VersionLayer(product="openGauss", major="5.0", patch="5.0.3"),
+    )
+    ep_store.save_profile(prof)
+
+    class _NoConnRunner:
+        pass
+
+    monkeypatch.setattr(cli_mod.access, "for_conn", lambda _c, **_kw: _NoConnRunner())
+    monkeypatch.setattr(cli_mod.gconfig, "resolve", lambda _c: conn)
+    _runner, got_key, got_prof = cli_mod._resolve_runner_and_key("")
+    assert got_key == key
+    assert got_prof is not None and "5.0.3" in got_prof.summary_line
+
+
+def test_health_apply_exemptions_bidirectional_shared_and_enforce(tmp_path, monkeypatch):
+    """RULINGS 第八节 #6：验证 health.apply_exemptions 双向生效——无豁免会报、共享豁免静默、共享 enforce 否决本地。"""
+    from common.finding import Finding, Severity
+
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path / "state"))
+    h_dir = _ROOT / "skills" / "gaussdb-health" / "scripts"
+    # 与全仓其他技能（如 memanalyze/wdr）的同名 sibling 模块隔离 sys.modules
+    for mod_name in ("health", "model", "report", "aggregate", "collectors", "counters", "thresholds", "window", "util", "render"):
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.syspath_prepend(str(h_dir))
+    spec = importlib.util.spec_from_file_location("wp5_health_mod", h_dir / "health.py")
+    hmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hmod)
+
+    from model import DimResult, HealthEvidence
+    from report import render_health
+
+    def _make_ev():
+        f = Finding(
+            dimension="Dead Tuples", code="VACUUM_OVERDUE", severity=Severity.WARN,
+            metric="死元组数 / 触发线", value="3000", threshold="350",
+            evidence="app.t_quartz_noise：死元组 3000 已超过触发线 350；从未被 autovacuum 服务过。",
+            skill="gaussdb-vacuum",
+        )
+        return HealthEvidence(
+            conn="orderdb",
+            dims=[DimResult(dimension="Dead Tuples & Bloat", findings=[f])],
+            findings=[f],
+            overall=Severity.WARN,
+        )
+
+    # 方向 1：无豁免时保留告警
+    ev_none = _make_ev()
+    assert hmod.apply_exemptions(ev_none, "orderdb", kb_dir=tmp_path / "empty_kb") == 0
+    assert len(ev_none.findings) == 1 and ev_none.findings[0].code == "VACUUM_OVERDUE"
+    assert ev_none.overall == Severity.WARN
+
+    # 方向 2：挂载共享豁免时静默并降级 overall 为 OK
+    kb = tmp_path / "kb"
+    (kb / "exemptions").mkdir(parents=True)
+    (kb / "exemptions" / "shared.yaml").write_text(
+        yaml.safe_dump({
+            "exemptions": [{
+                "code": "VACUUM_OVERDUE", "object": "app.t_quartz_noise", "instance": "*",
+                "action": "exempt", "reason": "定时调度队列小表每日重建，共享清单已豁免",
+                "approved_by": "dba-team", "expires_at": "2028-12-31",
+            }]
+        }, allow_unicode=True),
+        encoding="utf-8",
+    )
+    ev_shared = _make_ev()
+    assert hmod.apply_exemptions(ev_shared, "orderdb", kb_dir=kb) == 1
+    assert ev_shared.findings == [] and ev_shared.overall == Severity.OK
+    assert len(ev_shared.exempted) == 1 and ev_shared.exempted[0]["object"] == "app.t_quartz_noise"
+    md = render_health(ev_shared)
+    assert "已按豁免清单静默 1 项" in md and "app.t_quartz_noise" in md
+
+    # 方向 3：共享 enforce 否决本地豁免，告警重新报出
+    add_local_exemption("orderdb", code="VACUUM_OVERDUE", obj="app.t_quartz_noise", reason="本地临时豁免", expires_at="2028-12-31")
+    (kb / "exemptions" / "shared.yaml").write_text(
+        yaml.safe_dump({
+            "exemptions": [{
+                "code": "VACUUM_OVERDUE", "object": "app.t_quartz_noise", "instance": "*",
+                "action": "enforce", "reason": "强制收回豁免", "approved_by": "ops-lead",
+            }]
+        }, allow_unicode=True),
+        encoding="utf-8",
+    )
+    ev_enforced = _make_ev()
+    assert hmod.apply_exemptions(ev_enforced, "orderdb", kb_dir=kb) == 0
+    assert len(ev_enforced.findings) == 1 and ev_enforced.overall == Severity.WARN
+

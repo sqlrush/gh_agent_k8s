@@ -8,9 +8,9 @@ keywords = ["og700", "changes", "ddl"]
 [metadata]
 category = "G-v160精准诊断"
 conn = "api"
-compare_versions = true
+compare_versions = false
 og_versions = "7.0.0"
-field_issue = "v1.6.0 双版兼容与变更追溯"
+field_issue = "v1.6.0 双版兼容与变更追溯（仅 openGauss 7.0.0-RC3）"
 
 [agent]
 timeout_sec = 900

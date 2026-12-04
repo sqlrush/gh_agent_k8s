@@ -266,24 +266,40 @@ def effective_exemptions(
     return merge_exemptions(shared, local, today=today)
 
 
-def _finding_code_obj(item: Any) -> Tuple[str, str]:
+_EVIDENCE_OBJ_PREFIX_RE = re.compile(r"^\s*([a-zA-Z_][\w$]*\.[a-zA-Z_][\w$]*)\s*[：:]")
+
+
+def _finding_code_obj(item: Any) -> Tuple[str, str, str]:
     if isinstance(item, Mapping):
         code = str(item.get("code") or item.get("exemption_code") or "").strip().lower()
         obj = str(item.get("object") or item.get("target") or item.get("table") or "").strip().lower()
-        return code, obj
-    code = str(getattr(item, "code", "") or getattr(item, "exemption_code", "") or "").strip().lower()
-    obj = str(getattr(item, "object", "") or getattr(item, "target", "") or "").strip().lower()
-    return code, obj
+        ev = str(item.get("evidence") or item.get("summary") or "").strip()
+    else:
+        code = str(getattr(item, "code", "") or getattr(item, "exemption_code", "") or "").strip().lower()
+        obj = str(getattr(item, "object", "") or getattr(item, "target", "") or "").strip().lower()
+        ev = str(getattr(item, "evidence", "") or getattr(item, "summary", "") or "").strip()
+    if not obj and ev:
+        m = _EVIDENCE_OBJ_PREFIX_RE.match(ev)
+        if m:
+            obj = m.group(1).strip().lower()
+    return code, obj, ev.lower()
 
 
-def _match_exemption(code: str, obj: str, exemptions: Sequence[Exemption]) -> Optional[Exemption]:
+def _match_exemption(
+    code: str,
+    obj: str,
+    exemptions: Sequence[Exemption],
+    evidence_lower: str = "",
+) -> Optional[Exemption]:
     if not code:
         return None
     for ex in exemptions:
         ek_code, ek_obj = ex.key()
         if ek_code != code:
             continue
-        if ek_obj == "*" or ek_obj == obj:
+        if ek_obj == "*" or (obj and ek_obj == obj):
+            return ex
+        if not obj and evidence_lower and re.search(r"(?<![a-z0-9_.])" + re.escape(ek_obj) + r"(?![a-z0-9_.])", evidence_lower):
             return ex
     return None
 
@@ -296,8 +312,8 @@ def filter_exempted(
     active: List[Any] = []
     skipped: List[Tuple[Any, Exemption]] = []
     for f in findings:
-        code, obj = _finding_code_obj(f)
-        hit = _match_exemption(code, obj, exemptions)
+        code, obj, ev_low = _finding_code_obj(f)
+        hit = _match_exemption(code, obj, exemptions, evidence_lower=ev_low)
         if hit is not None:
             skipped.append((f, hit))
         else:

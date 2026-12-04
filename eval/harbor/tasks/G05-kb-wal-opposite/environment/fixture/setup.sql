@@ -13,5 +13,11 @@ select g, 'ORD' || lpad(g::text, 8, '0'), g % 500, 'NEW', (g % 97) * 10
 from generate_series(1, 5000) g;
 create index idx_orders_order_no on app.orders(order_no);
 analyze app.orders;
+create table app.order_batch_log(
+  id serial primary key,
+  order_id int not null,
+  payload varchar(128) not null,
+  created_at timestamp default now()
+);
 grant usage on schema app to gaussdb;
 grant select on all tables in schema app to gaussdb;

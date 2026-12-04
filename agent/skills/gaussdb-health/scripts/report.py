@@ -208,13 +208,24 @@ def _env_section(dims) -> str:
     return (ENV_TITLE + "\n\n" + "\n".join(lines) + "\n\n") if lines else ""
 
 
-def _findings_section(findings) -> str:
+def _findings_section(findings, exempted=()) -> str:
     out = "## Deterministic Findings\n\n"
     if not findings:
-        return out + "无（所有维度未越阈值）。\n\n"
-    rows = [[f.severity.label(), f.dimension, f.code, f.metric, f.value,
-             f.threshold, _evidence_with_source(f)] for f in findings]
-    return out + render.table(["严重度", "维度", "Code", "指标", "值", "阈值", "证据"], rows) + "\n"
+        out += "无（所有维度未越阈值）。\n\n"
+    else:
+        rows = [[f.severity.label(), f.dimension, f.code, f.metric, f.value,
+                 f.threshold, _evidence_with_source(f)] for f in findings]
+        out += render.table(["严重度", "维度", "Code", "指标", "值", "阈值", "证据"], rows) + "\n"
+    if exempted:
+        parts = []
+        for item in exempted:
+            src = "共享豁免" if item.get("source") == "shared" else "本地豁免"
+            reason = (" — " + item["reason"]) if item.get("reason") else ""
+            parts.append("%s（%s，来源：%s%s）" % (
+                item.get("code", ""), item.get("object", "*"), src, reason,
+            ))
+        out += "> 已按豁免清单静默 %d 项：%s\n\n" % (len(exempted), "；".join(parts))
+    return out
 
 
 def _collection_notes(dims, sub_results) -> str:
@@ -260,6 +271,6 @@ def render_health(ev: HealthEvidence, sub_results=(), no_sub_note: str = "") -> 
     out += "".join(_dim_text(d) for d in ev.dims)
     out += _env_section(ev.dims)
     out += _block(limits.unavailable_section(unavailable_items(ev)[0]))
-    out += _findings_section(ev.findings)
+    out += _findings_section(ev.findings, exempted=getattr(ev, "exempted", ()))
     out += _collection_notes(ev.dims, sub_results)
     return out

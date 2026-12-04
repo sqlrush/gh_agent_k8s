@@ -63,11 +63,14 @@ EXEC_ENV=(-e OG5_PASSWORD -e OG5_HOST=host.docker.internal -e OG5_PORT=5433 -e E
 "${DC[@]}" exec -T "${EXEC_ENV[@]}" main /opt/eval/eval-init.sh
 [ "${ENV_ONLY:-0}" = 1 ] && { echo "只检查环境:通过"; exit 0; }
 
-[ -r "$TD/oracle/solve.sh" ] && [ -r "$TD/oracle/answer.md" ] || { echo "这道题还没有标准解(oracle/solve.sh、oracle/answer.md)" >&2; exit 2; }
+ANSWER_FILE="$TD/oracle/answer.md"
+[ -r "$TD/oracle/answer.${EVAL_OG_VERSION}.md" ] && ANSWER_FILE="$TD/oracle/answer.${EVAL_OG_VERSION}.md"
+[ -r "$TD/oracle/solve.sh" ] && [ -r "$ANSWER_FILE" ] || { echo "这道题还没有标准解(oracle/solve.sh、oracle/answer.md)" >&2; exit 2; }
 "${DC[@]}" exec -T -u root main sh -c 'mkdir -p /logs/agent /logs/verifier /oracle && chmod 777 /logs/agent /logs/verifier /oracle'
-for f in "$ROOT/bin/oracle_run.py" "$TD/oracle/solve.sh" "$TD/oracle/answer.md" "$TD/instruction.md"; do
+for f in "$ROOT/bin/oracle_run.py" "$TD/oracle/solve.sh" "$TD/instruction.md"; do
   "${DC[@]}" cp "$f" "main:/oracle/$(basename "$f")" >/dev/null 2>&1
 done
+"${DC[@]}" cp "$ANSWER_FILE" "main:/oracle/answer.md" >/dev/null 2>&1
 "${DC[@]}" cp "$TD/tests" main:/oracle/tests >/dev/null 2>&1
 "${DC[@]}" exec -T -u root main chmod -R a+rX /oracle
 "${DC[@]}" exec -T "${EXEC_ENV[@]}" main python3 -I /oracle/oracle_run.py /oracle/solve.sh /oracle/answer.md \

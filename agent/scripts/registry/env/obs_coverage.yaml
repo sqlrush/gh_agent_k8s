@@ -1,0 +1,25 @@
+# 监控与观测层覆盖度检查:语句历史、落表 gs_asp 时间范围与各库统计重置/实例启动时间。
+# 必须在 postgres 库执行(statement_history 与 gs_asp 仅存于 postgres)。只读。
+name: env.obs_coverage
+description: 观测数据源覆盖度(statement_history、gs_asp 时间跨度及各库统计重置时间)
+readonly: true
+sql: |
+  SELECT 'statement_history' AS src,
+         count(*)::bigint AS row_cnt,
+         COALESCE(to_char(min(start_time), 'YYYY-MM-DD HH24:MI:SS'), '') AS earliest,
+         COALESCE(to_char(max(start_time), 'YYYY-MM-DD HH24:MI:SS'), '') AS latest
+    FROM dbe_perf.statement_history
+  UNION ALL
+  SELECT 'gs_asp',
+         count(*)::bigint,
+         COALESCE(to_char(min(sample_time), 'YYYY-MM-DD HH24:MI:SS'), ''),
+         COALESCE(to_char(max(sample_time), 'YYYY-MM-DD HH24:MI:SS'), '')
+    FROM pg_catalog.gs_asp
+  UNION ALL
+  SELECT concat('stats_reset:', datname::text),
+         numbackends::bigint,
+         COALESCE(to_char(stats_reset, 'YYYY-MM-DD HH24:MI:SS'), ''),
+         to_char(pg_postmaster_start_time(), 'YYYY-MM-DD HH24:MI:SS')
+    FROM pg_stat_database
+   WHERE datname NOT IN ('template0', 'template1')
+   ORDER BY 1;

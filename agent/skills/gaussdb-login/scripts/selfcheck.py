@@ -60,7 +60,7 @@ SWITCHES = (
 # --m-trial 的安全参数:按参数名给值。对象名用不存在的名字(查到 0 行也算通过),计划只取 SELECT 1 的估算计划(不执行)
 TRIAL_OBJECT = "gsdb_selfcheck_probe"
 TRIAL_VALUES = {
-    "limit": "1", "min_bytes": "0", "min_pages": "0", "min_rows": "0",
+    "hours": "24", "limit": "1", "min_bytes": "0", "min_pages": "0", "min_rows": "0",
     "name": TRIAL_OBJECT, "names": "'%s'" % TRIAL_OBJECT, "relname": TRIAL_OBJECT, "tables": "'%s'" % TRIAL_OBJECT,
     "columns": "'id'", "order": "s.calls DESC", "package": "", "schema": "public", "schemas": "'public'",
     "schema_filter": "('pg_catalog','information_schema')", "sql": "SELECT 1",

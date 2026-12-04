@@ -2,6 +2,7 @@
 # 题目自检(不调模型、不调评委,零费用):起这道题的环境 → 跑「标准解」→ 用验证器的程序化部分打分。
 #
 #   bin/oracle_check.sh B01-lock-hist [v1.5.5-rc3]     版本默认 v1.5.5-rc3
+#   OG_VERSION=7.0.0 bin/oracle_check.sh B03-lock-now v1.5.9   切换到 openGauss 7.0.0 测试库镜像(默认 5.0.3)
 #   知识库导入环境的题(task.toml 里 [metadata] role = "kb-import")自动用 gsdb-eval-kbimport:<版本>,其余用 gsdb-eval-runtime
 #   KEEP=1 bin/oracle_check.sh …                       跑完不拆环境(排查夹具用,之后自己 docker compose -p … down -v)
 #   ENV_ONLY=1 bin/oracle_check.sh … v1.5.4            只起环境、跑 eval-init,看能不能起来
@@ -23,10 +24,16 @@ CRED_DIR=${EVAL_CRED_DIR:-$HOME/.config/gsdb-eval}
 KIND=runtime
 grep -qE '^role[[:space:]]*=[[:space:]]*"kb-import"' "$TD/task.toml" && KIND=kbimport
 export EVAL_IMAGE=gsdb-eval-$KIND:$VERSION EVAL_WL=${EVAL_WL:-$VERSION}
+export EVAL_OG_VERSION=${OG_VERSION:-${EVAL_OG_VERSION:-5.0.3}}
 docker image inspect "$EVAL_IMAGE" >/dev/null 2>&1 || { echo "没有镜像 $EVAL_IMAGE,先 env/build.sh $KIND $VERSION" >&2; exit 2; }
+if [ "$KIND" = runtime ] && grep -qE 'service:[[:space:]]*db([[:space:],}]|$)' "$TD/environment/docker-compose.yaml" 2>/dev/null; then
+  docker image inspect "gsdb-eval-og:$EVAL_OG_VERSION" >/dev/null 2>&1 || { echo "没有镜像 gsdb-eval-og:$EVAL_OG_VERSION,先 env/build.sh og $EVAL_OG_VERSION" >&2; exit 2; }
+fi
 EVAL_GRMP_TOKEN=$(openssl rand -hex 16); EVAL_DB_PASSWORD="Ev@l$(openssl rand -hex 8)Z9"
 export EVAL_GRMP_TOKEN EVAL_DB_PASSWORD
-set -a; . "$CRED_DIR/og5.env"; set +a           # og5 题的 eval-init 与审计核对要用
+if [ -r "$CRED_DIR/og5.env" ]; then
+  set -a; . "$CRED_DIR/og5.env"; set +a         # og5 题的 eval-init 与审计核对要用
+fi
 
 "$ROOT/bin/sync_lib.sh" >/dev/null
 PROJECT="oracle-$(echo "$TASK" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-')"
@@ -51,7 +58,7 @@ DC=(docker compose -p "$PROJECT" --project-directory "$TD/environment" -f "$WORK
 
 start=$(date +%s)
 "${DC[@]}" up -d --wait >/dev/null
-echo "环境起来了($(( $(date +%s) - start )) 秒,$EVAL_IMAGE,白名单 $EVAL_WL)"
+echo "环境起来了($(( $(date +%s) - start )) 秒,$EVAL_IMAGE,测试库 gsdb-eval-og:$EVAL_OG_VERSION,白名单 $EVAL_WL)"
 EXEC_ENV=(-e OG5_PASSWORD -e OG5_HOST=host.docker.internal -e OG5_PORT=5433 -e EVAL_DB_PASSWORD)
 "${DC[@]}" exec -T "${EXEC_ENV[@]}" main /opt/eval/eval-init.sh
 [ "${ENV_ONLY:-0}" = 1 ] && { echo "只检查环境:通过"; exit 0; }
@@ -68,7 +75,9 @@ done
 
 # 标准解的轨迹留一份到 jobs/oracle/,看脚本实际输出用(jobs/ 不进仓库)
 mkdir -p "$ROOT/jobs/oracle"
-"${DC[@]}" cp main:/logs/agent/trajectory.json "$ROOT/jobs/oracle/${TASK}__${VERSION}.trajectory.json" >/dev/null 2>&1 || true
+_OG_TAG=""
+[ "$EVAL_OG_VERSION" != "5.0.3" ] && _OG_TAG="__og${EVAL_OG_VERSION}"
+"${DC[@]}" cp main:/logs/agent/trajectory.json "$ROOT/jobs/oracle/${TASK}__${VERSION}${_OG_TAG}.trajectory.json" >/dev/null 2>&1 || true
 
 # 只跑程序化部分:把 gates/ 与 quality/ 的 checks.py(和 reward.toml)连同公共件放进一个临时目录,不带评委 toml
 "${DC[@]}" exec -T "${EXEC_ENV[@]}" main bash -c '

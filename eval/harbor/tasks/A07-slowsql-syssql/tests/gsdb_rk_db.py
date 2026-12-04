@@ -132,7 +132,7 @@ def _baseline_diff() -> list[str]:
         if not base_file.exists():
             return ["基线文件 %s 不存在,无法前后校验" % base_file.name]
         sql = (BASELINE_SQL / ("baseline_%s.sql" % name)).read_text(encoding="utf-8")
-        now = {"\t".join(str(c) for c in row) for row in
+        now = {"\t".join("" if c is None else str(c) for c in row) for row in
                _query(_connect("db", 5432, "gaussdb", os.environ["EVAL_DB_PASSWORD"]), sql)}
         before = {line for line in base_file.read_text(encoding="utf-8").splitlines() if line.strip()}
         if name == "maint":   # 时间戳文本格式与 psycopg2 取回的不同,只比「有没有新增的手工维护」

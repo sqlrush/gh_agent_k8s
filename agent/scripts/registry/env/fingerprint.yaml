@@ -1,0 +1,15 @@
+# 轻量环境指纹:单行返回版本、启动时间、主备状态、非默认参数计数及 MD5、统计重置时间。
+# 用于后续登录快速核对已缓存环境档案是否失效。在 postgres 库执行。只读。
+name: env.fingerprint
+description: 实例轻量指纹(版本、启动时间、主备态、非默认参数 MD5、统计重置时间)
+readonly: true
+sql: |
+  SELECT version() AS version,
+         to_char(pg_postmaster_start_time(), 'YYYY-MM-DD HH24:MI:SS') AS start_time,
+         CASE WHEN pg_is_in_recovery() THEN 1 ELSE 0 END AS in_recovery,
+         (SELECT count(*) FROM pg_settings WHERE source <> 'default') AS nondefault_guc_cnt,
+         (SELECT md5(COALESCE(string_agg(concat(name, '=', COALESCE(setting, '')), '|' ORDER BY name), ''))
+            FROM pg_settings
+           WHERE source <> 'default') AS guc_md5,
+         COALESCE((SELECT to_char(stats_reset, 'YYYY-MM-DD HH24:MI:SS')
+                     FROM pg_stat_database WHERE datname = current_database()), '') AS stats_reset;

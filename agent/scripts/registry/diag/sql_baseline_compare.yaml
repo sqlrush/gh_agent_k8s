@@ -1,0 +1,63 @@
+# 对比故障快照窗与正常基线快照窗的 Top SQL 增量,区分调用次数暴涨与单次耗时恶化,并标记新上榜 SQL。
+# 必须在 postgres 库执行(snapshot schema 仅存于 postgres)。只读。
+name: diag.sql_baseline_compare
+description: 对比当前故障快照窗与基线快照窗的 Top SQL 增量与新上榜识别
+readonly: true
+params:
+  - key: cur_b
+    type: INTEGER
+    description: 故障窗起始快照编号
+  - key: cur_e
+    type: INTEGER
+    description: 故障窗结束快照编号
+  - key: base_b
+    type: INTEGER
+    description: 基线窗起始快照编号
+  - key: base_e
+    type: INTEGER
+    description: 基线窗结束快照编号
+  - key: limit
+    type: INTEGER
+    description: 返回条数上限
+sql: |
+  WITH cur AS (
+      SELECT e.snap_unique_sql_id AS sql_id,
+             max(e.snap_user_name)::text AS user_name,
+             GREATEST(sum(e.snap_n_calls) - COALESCE(sum(b.snap_n_calls), 0), 0)::bigint AS calls,
+             GREATEST(sum(e.snap_db_time) - COALESCE(sum(b.snap_db_time), 0), 0)::bigint AS db_us,
+             GREATEST(sum(e.snap_cpu_time) - COALESCE(sum(b.snap_cpu_time), 0), 0)::bigint AS cpu_us,
+             GREATEST(sum(e.snap_data_io_time) - COALESCE(sum(b.snap_data_io_time), 0), 0)::bigint AS io_us,
+             substr(max(e.snap_query), 1, 120) AS query_sample
+        FROM snapshot.snap_summary_statement e
+        LEFT JOIN snapshot.snap_summary_statement b
+          ON b.snapshot_id = {{cur_b}} AND b.snap_unique_sql_id = e.snap_unique_sql_id AND b.snap_user_name = e.snap_user_name
+       WHERE e.snapshot_id = {{cur_e}}
+       GROUP BY e.snap_unique_sql_id
+  ), base AS (
+      SELECT e.snap_unique_sql_id AS sql_id,
+             GREATEST(sum(e.snap_n_calls) - COALESCE(sum(b.snap_n_calls), 0), 0)::bigint AS calls,
+             GREATEST(sum(e.snap_db_time) - COALESCE(sum(b.snap_db_time), 0), 0)::bigint AS db_us
+        FROM snapshot.snap_summary_statement e
+        LEFT JOIN snapshot.snap_summary_statement b
+          ON b.snapshot_id = {{base_b}} AND b.snap_unique_sql_id = e.snap_unique_sql_id AND b.snap_user_name = e.snap_user_name
+       WHERE e.snapshot_id = {{base_e}}
+       GROUP BY e.snap_unique_sql_id
+  )
+  SELECT c.sql_id,
+         c.user_name,
+         c.calls AS cur_calls,
+         COALESCE(b.calls, 0) AS base_calls,
+         round(c.db_us / 1000.0, 2) AS cur_db_ms,
+         round(COALESCE(b.db_us, 0) / 1000.0, 2) AS base_db_ms,
+         round((c.db_us - COALESCE(b.db_us, 0)) / 1000.0, 2) AS delta_db_ms,
+         round(c.db_us / 1000.0 / NULLIF(c.calls, 0), 2) AS cur_avg_ms,
+         round(COALESCE(b.db_us, 0) / 1000.0 / NULLIF(b.calls, 0), 2) AS base_avg_ms,
+         round(c.cpu_us / 1000.0, 2) AS cur_cpu_ms,
+         round(c.io_us / 1000.0, 2) AS cur_io_ms,
+         CASE WHEN COALESCE(b.calls, 0) = 0 THEN 1 ELSE 0 END AS is_new_sql,
+         c.query_sample
+    FROM cur c
+    LEFT JOIN base b ON b.sql_id = c.sql_id
+   WHERE c.db_us > 0
+   ORDER BY delta_db_ms DESC
+   LIMIT {{limit}};

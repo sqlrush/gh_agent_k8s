@@ -28,14 +28,14 @@ metadata:
      ```
    - 涉及终止根会话或表级 DDL 前，调用 `confirm --ledger <台账路径> --pid <pid>` 或 `--table <表名>` 补充确证与量化风险。
 3. **证据门校验与写作素材（必经）**：直接按首诊包末尾输出的「判断模板」（已带当前台账证据编号 `E1..En` 与命中知识库 ID；已确证核心根因有几个就在 `root_causes` 写几个，按影响排序，禁止带与本次问题无关的 `observations`）填完后提交 `render` 过五道硬校验。校验通过后脚本返回**写作素材（writing brief）**，**不要照抄脚本素材**，由你据此像一位资深 DBA 跟同事把事情讲清楚那样用自然语言写出最终回答——保留轻量小标题做骨架（如 `**根因**`、`**止血（P0）**`、`**根治（P1）**` 或 `**结论**`、`**建议**`、`**下一步**`），每块内写连贯段落讲透实测数字、基线/预期对比、机制与来由，每条建议自然写清做法、理由、做完看什么、代价/风险与「需人工执行」，不用「怎么做：」「为什么是它：」这类逐项标签。若退回（退出码 2）则按提示修正后重交（最多退回 2 次，第 3 次或到 45s 截止线自动按「还不能确定根因」降级收敛）；若涉及高风险 P0 触发同行复核（退出码 3），按检查单完成反证自检后带 `--peer-reviewed` 重交：
-   分别核对每个根因的存在、发生时段、影响量级、因果链，填写能证明该条件的实测编号。同一记录确实包含多种依据时可以复用。逐条核对命中的规范与先例；如实测表明先例不适用，在 `not_adopted_reason` 说明本次情况与原文的区别，并在 `rejected_precedent_evidence_ids` 引用这一区别的实测记录。填写后的判断可从标准输入或文件提交。
-
    ```bash
-   python3 "$GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py" render --ledger "$ledger_path" --judgment "$judgment_path"
+   python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py render --ledger <台账路径> --judgment - <<'JSON'
+   {"status":"confirmed","root_causes":[{"id":"RC1","title":"...","primary_object":"...","impact":"...","app_view":"...","db_mechanism":"...","evidence_ids":["E1"],"confirm_check":{"exists_ids":["E1"],"time_match_ids":["E1"],"magnitude_ids":["E1"],"chain_closed_ids":["E1"]}}],"kb_adoption":{"precedent_matched":false,"precedent_note":"知识库无匹配先例"},"actions":[{"priority":"P0","owner":"app","root_cause_id":"RC1","text":"...","why":"...","verify":"...","risk_reason":"...","evidence_ids":["E1"],"manual":true}]}
+   JSON
    ```
    （数据库无责用 `status="db_normal"` + `db_normal.{summary,key_metrics,handoff_direction}`；证据不足用 `status="inconclusive"` + `inconclusive.{confirmed_so_far,missing_evidence,next_step}` 且不填 P0/P1。）
 4. **深挖对比 / 应急 / 复查 / 回放**：
-   - 时段对比（在本次诊断剩余的采集时间内）：`python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py compare --session <句柄> --ledger <台账路径> --cur-begin <B1> --cur-end <E1> --base-begin <B0> --base-end <E0>`
+   - 时段对比（深挖档，约 30–60s）：`python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py compare --session <句柄> --cur-begin <B1> --cur-end <E1> --base-begin <B0> --base-end <E0>`
    - 应急先留证并止血快查：`python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py emergency --session <句柄>`
    - 处置后定向复查：`python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py recheck --session <句柄>`
    - 用户追问排查过程（零连库）：`python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py trace --session <句柄>`

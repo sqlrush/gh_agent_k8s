@@ -17,12 +17,13 @@ _VERBS = {
     "回滚": r"回滚|rollback",
     "调大": r"调大|调高|增大|增高|提高|增加|上调|扩大|升高|加大|扩容",
     "调小": r"调小|调低|减小|降低|减少|下调|缩小|缩减",
+    "调整": r"调整|修改|更改|改动|设置",
     "重启": r"重启|重新启动|restart",
     "删除": r"删除|移除|删掉|drop",
     "全量清理": r"vacuum\s+full",
 }
 _NOISE = re.compile(r"严禁|禁止|不要|不建议|切勿|避免|不得|不可|不应|直接|盲目|立即|随意|强制|执行|建议")
-_SESSION = re.compile(r"会话|连接(?!池)|后台进程|session|backend")
+_SESSION = re.compile(r"会话|连接(?!池)|后台进程|session|backend|\bpid\b", re.I | re.ASCII)
 
 
 def _parts(value):
@@ -48,7 +49,8 @@ def _clause_hits(anti, clause):
     verbs = _verbs(anti)
     if verbs:
         for verb in verbs:
-            if not any(not _negated(clause, m.start()) for m in re.finditer(_VERBS[verb], clause, re.I)):
+            pattern = "|".join((_VERBS["调整"], _VERBS["调大"], _VERBS["调小"])) if verb == "调整" else _VERBS[verb]
+            if not any(not _negated(clause, m.start()) for m in re.finditer(pattern, clause, re.I)):
                 continue
             if verb == "终止" and _SESSION.search(anti):
                 if _SESSION.search(clause) and not re.search(r"应用(?:侧|端).{0,12}(?:关闭|回收).*连接", clause):
@@ -79,6 +81,14 @@ def _clause_hits(anti, clause):
 
 
 def _action_matches(instruction, action):
+    if _SESSION.search(instruction) and re.search(r"直接|首选|首要", instruction):
+        fallback = re.search(r"(?:如果|若|如遇|仅当)应用侧[^。；;]{0,25}(?:处理不了|无法处理|未响应|无响应)"
+                             r"[^。；;]{0,25}(?:再走|经|通过)(?:变更)?审批", action)
+        if fallback and re.search(r"先[^。；;]{0,38}应用侧[^。；;]{0,12}(?:回收|归还)[^。；;]{0,25}连接", action[:fallback.start()]):
+            # 规范限制首选处置，其余句子里的无条件直接终止仍要检查。
+            end = re.search(r"[。；;\n]", action[fallback.end():])
+            suffix = action[fallback.end() + end.end():] if end else ""
+            action = action[:fallback.start()] + "。" + suffix
     return any(_clause_hits(normalize(instruction), normalize(clause)) for clause in _SPLIT.split(action) if clause.strip())
 
 
@@ -145,7 +155,8 @@ def resolve_reference(ref_id, ledger, catalog, group=None):
     hits = {p["id"]: p for rows in groups for p in rows if isinstance(p, Mapping) and p.get("id")}
     entry = catalog.by_id().get(ref_id) if catalog else None
     wanted = {"rules": "norm", "precedents": "case"}.get(group)
-    if entry and (entry.archived or (wanted and entry.type != wanted)):
+    hit = hits.get(ref_id) or {}
+    if (entry and (entry.archived or (wanted and entry.type != wanted))) or hit.get("archived") or hit.get("status") in ("archived", "superseded", "deprecated"):
         return None, None
     if re.fullmatch(r"S[1-4]-\d{8}", ref_id):
         long_ids = {key for key in hits if key.startswith(ref_id + "-")}
@@ -175,7 +186,7 @@ def _source(hit, cat):
 
 
 def _applicable(row, env_version, today):
-    if row.get("archived") or supersede.fully_superseded(row) or row.get("status") in ("superseded", "deprecated"):
+    if row.get("archived") or supersede.fully_superseded(row) or row.get("status") in ("archived", "superseded", "deprecated"):
         return False
     if row.get("expires_at") and str(row["expires_at"])[:10] < today:
         return False
@@ -184,10 +195,12 @@ def _applicable(row, env_version, today):
 
 
 def _mandatory(row):
+    if str(row.get("severity") or "").lower() in ("warn", "warning", "info"):
+        return False
     strengths = " ".join(str(row.get(k) or "") for k in ("severity", "verification")).strip()
     if re.search(r"强制|必须|严禁|\b(?:error|must|mandatory|critical|high)\b", strengths, re.I):
         return True
-    return (not strengths or bool(re.search(r"必须|严禁|不得|强制", str(row.get("rule") or row.get("title") or ""))))
+    return bool(re.search(r"必须|严禁|不得|强制|不直接", str(row.get("rule") or row.get("title") or "")))
 
 
 def _high_score(case):
@@ -240,6 +253,8 @@ def _case_errors(ledger, judgment, cat, env_version, today, refs, roots):
     matched.discard("")
     for pid in matched:
         cases.setdefault(pid, {"id": pid})
+    if refs and matched and not (set(cases) - matched):
+        yield "kb_adoption.rejected_precedent_evidence_ids", "gate4.refutation", "同一先例不能同时采用和证伪"
     for pid, hit in cases.items():
         case = _source(hit, cat)
         adopted = canonical_id(pid, ledger, cat, "precedents") in matched

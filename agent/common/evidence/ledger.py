@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import datetime as _dt
+import errno
 import fcntl
+import hashlib
 import json
 import pathlib
 import re
@@ -330,6 +332,7 @@ def from_triage_pack(pack: TriagePack, *, triage_summary: str = "", query_text: 
         EvidenceItem(
             id=ev.id,
             source=ev.source,
+            ts=getattr(ev, "ts", ""),
             kind=ev.kind if ev.kind in VALID_KINDS else "inferred",
             category=ev.category,
             metric=ev.metric,
@@ -442,7 +445,20 @@ def save_ledger(ledger: EvidenceLedger) -> pathlib.Path:
 def load_ledger(path_or_id: str, *, instance_key: Optional[str] = None) -> EvidenceLedger:
     """按完整路径或 (instance_key, ledger_id/'latest') 加载台账。"""
     path = _resolve_path(path_or_id, instance_key)
-    return EvidenceLedger.from_dict(json.loads(path.read_text(encoding="utf-8")))
+    ledger = EvidenceLedger.from_dict(json.loads(path.read_text(encoding="utf-8")))
+    if path.parent == _ledger_dir(ledger.instance_key).resolve():
+        return ledger
+    state = _external_state(ledger)
+    if state.is_file():
+        saved = EvidenceLedger.from_dict(json.loads(state.read_text(encoding="utf-8")))
+        return with_retry_count(ledger, max(ledger.retry_count, saved.retry_count))
+    return ledger
+
+
+def _external_state(ledger: EvidenceLedger) -> pathlib.Path:
+    identity = json.dumps([ledger.instance_key, ledger.ledger_id, round(ledger.started_at, 3)])
+    key = hashlib.sha256(identity.encode()).hexdigest()
+    return _ledger_dir(ledger.instance_key) / "external" / (key + ".json")
 
 
 def _resolve_path(path_or_id: str, instance_key: Optional[str]) -> pathlib.Path:
@@ -464,7 +480,7 @@ def update_ledger(path_or_id: str, original: EvidenceLedger,
     with (root / ".update.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         raw = json.loads(path.read_text(encoding="utf-8"))
-        current = EvidenceLedger.from_dict(raw)
+        current = load_ledger(str(path))
         if current.ledger_id != original.ledger_id or current.instance_key != original.instance_key:
             raise ValueError("台账已切换，请重新读取后提交")
         updated = update(current)
@@ -476,6 +492,13 @@ def update_ledger(path_or_id: str, original: EvidenceLedger,
             if not latest.exists() or load_ledger(str(latest)).ledger_id == current.ledger_id:
                 _atomic_write_json(latest, payload)
         else:
-            io_util.atomic_write_0600(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                                      dir_mode=None)
+            state = _external_state(current)
+            _atomic_write_json(state, payload)
+            try:
+                io_util.atomic_write_0600(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                                          dir_mode=None)
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    raise
+                return updated, state
         return updated, path

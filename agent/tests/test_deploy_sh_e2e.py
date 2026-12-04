@@ -42,7 +42,8 @@ def _run(tmp, answers, *args, env_extra=None):
     proc = subprocess.run(
         ["bash", str(_DEPLOY), *args],
         input="\n".join(answers) + "\n",
-        capture_output=True, text=True, cwd=str(_ROOT), env=env, timeout=300)
+        capture_output=True, text=True, cwd=str(_ROOT), env=env,
+        start_new_session=True, timeout=60)
     # 未捕获异常一律是 BUG —— 行方看到的应该是能照做的提示，不是一段栈。
     assert "Traceback" not in proc.stdout + proc.stderr, proc.stdout + proc.stderr
     assert "unbound variable" not in proc.stdout + proc.stderr, \

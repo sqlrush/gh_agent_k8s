@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import re
 import time
 from typing import Dict, List, Optional, Sequence
 
@@ -17,7 +18,7 @@ from ..kb import catalog as kbcatalog
 from ..kb import citestyle
 from . import kb_policy
 from .gate import GateViolation
-from .grounding import mentions, root_ids
+from .grounding import entries, mentions, root_ids
 from .ledger import EvidenceItem, EvidenceLedger
 from .schema import ActionItem, RootCause, StructuredJudgment
 
@@ -127,7 +128,8 @@ def _format_action_brief(act: ActionItem, ledger: EvidenceLedger, *, catalog: Op
         r_bits = [b for b in (
             ("风险%s" % r.level) if r.level else "",
             r.lock_level,
-            ("预计耗时 %s" % r.est_duration) if r.est_duration else "",
+            ("预计耗时 %s（依据所引记录中的同类操作耗时）" % r.est_duration)
+            if r.est_duration and any(r.est_duration in it.summary for it in entries(act.evidence_ids, ledger)) else "",
             ("回滚：%s" % r.rollback_cost) if r.rollback_cost else "",
             ("备机：%s" % r.replication_impact) if r.replication_impact else "",
         ) if b]
@@ -203,7 +205,7 @@ def _partition_timeline(ledger, cited):
 def _excluded_brief(ledger, judgment, cited, unrelated_events):
     names = [f"[{it.id}] " + ("、".join(it.objects) or it.summary) for it in ledger.items if it.id not in cited]
     names.extend(unrelated_events)
-    names.extend(ex.hypothesis for ex in judgment.investigation_trace.excluded if ex.hypothesis)
+    names.extend(f"已排除 {ex.hypothesis} [{ex.evidence_id}]" for ex in judgment.investigation_trace.excluded if ex.hypothesis)
     if not names:
         return []
     return ["", "### 正文禁提的无关、未采用或已排除项", *("- " + n for n in dict.fromkeys(names))]
@@ -270,7 +272,8 @@ def _render_confirmed_brief(
     lines.append("- 内容：把上面实测数字、基线/预期对比、因果链与机制讲透；每条建议自然写清做法、理由、做完看什么、代价/风险及「需人工执行」；数字多需对比可用小表，合法维护语句用代码块。")
     lines.append("- 严禁：不写未确证猜测（「可能是」/候选列表）；不提与本次问题无关的其他发现或全景表；严禁写系统 SQL（如 pg_terminate_backend / pg_* / gs_*）。")
     if judgment.followup_prompt:
-        lines.append("- 可选收尾引导：%s" % judgment.followup_prompt)
+        followup = re.sub(r"[，,]?\s*(?:大约|约需|预计|约)\s*\d+(?:\.\d+)?\s*(?:分钟|秒)", "", judgment.followup_prompt)
+        lines.append("- 可选收尾引导：%s" % followup)
     else:
         lines.append("- 可选收尾：按需一句提示可追问「看排查过程」或继续定向深挖。")
     return "\n".join(lines).rstrip() + "\n"
@@ -380,7 +383,7 @@ def render_writing_brief(
     else:
         brief = _render_health_brief(ledger, judgment, catalog=catalog)
     if judgment.status != "confirmed":
-        brief += "\n".join(_format_kb_brief(judgment, ledger, catalog=catalog)) + "\n"
+        brief = brief.rstrip() + "\n\n" + "\n".join(_format_kb_brief(judgment, ledger, catalog=catalog)) + "\n"
     return _humanize_internal_codes(brief)
 
 
@@ -413,7 +416,7 @@ def render_degraded_inconclusive(
         missing = "还缺少能将具体对象与故障时段、影响联系起来的实测依据"
         next_step = "请补充故障时段对应对象的运行记录，以便核对因果关系。"
 
-    env_str = ledger.env_summary or ledger.instance_key
+    env_str = _humanize_internal_codes(ledger.env_summary or ledger.instance_key)
     win_str = _window_str(ledger)
     lines = [
         "**结论**",

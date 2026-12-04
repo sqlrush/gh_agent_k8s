@@ -201,11 +201,16 @@ def _check_gate1_single_root(
         if any(a.priority in ("P0", "P1") for a in judgment.actions):
             violations.append(GateViolation("actions", "gate1.db_normal_no_high", "数据库侧正常时禁止输出 P0/P1 数据库变更动作"))
 
+    elif judgment.status == "healthy" and (judgment.health_issues or any(a.priority in ("P0", "P1") for a in judgment.actions)):
+        violations.append(GateViolation("actions", "gate1.healthy_no_high", "巡检无待处理异常时不能报告异常或要求紧急处置"))
     elif judgment.status == "issues_found":
         ev_map = ledger.by_id()
         if not judgment.health_issues:
             violations.append(GateViolation("health_issues", "gate1.issues_required", "status=issues_found 必须提供 health_issues 列表"))
         for idx, hi in enumerate(judgment.health_issues):
+            if not hi.title or not hi.impact or not hi.action or _SYS_SQL_RE.search(hi.action):
+                violations.append(GateViolation(f"health_issues[{idx}]", "gate1.issue_fields",
+                                                "请交代实测异常、影响与安全的处置建议"))
             if not hi.evidence_ids or any(not _is_measured_confirmed(eid, ev_map) for eid in hi.evidence_ids):
                 violations.append(GateViolation(
                     "health_issues[%d].evidence_ids" % idx, "gate1.issue_evidence",
@@ -530,19 +535,25 @@ def _check_d6_unlisted_param(
 
 def _check_action_support(act, field, roots, status, ledger, violations):
     root = next((r for r in roots if r.id == act.root_cause_id), None)
-    if (status == "confirmed" or act.root_cause_id) and root is None:
+    # 旧格式允许低优先级的只读观察或可观测性提示省略处置卡。实际变更不能借低优先级省略依据。
+    observes = bool(set(re.findall(r"[a-z][a-z0-9_]*", act.text.lower())) & guc_policy.OBSERVABILITY.keys())
+    note = act.priority in ("P2", "INFO") and (observes or re.search(
+        r"可观测|监控|采集|跟踪开关|观察|继续关注", act.text)) and not re.search(
+        r"重启|终止|结束会话|回收连接|建索引|\b(?:vacuum|alter|drop)\b", act.text, re.I)
+    binding = status == "confirmed" and not note
+    if (binding or act.root_cause_id) and root is None:
         violations.append(GateViolation(field + ".root_cause_id", "gate3.action_unlinked_root",
                                         "请指明建议所针对的已确证根因"))
     measured = set(ledger.measured_confirmed_ids())
     if (set(act.evidence_ids) - measured or
-            (not act.evidence_ids and (status == "confirmed" or act.priority in ("P0", "P1")))):
+            (not act.evidence_ids and (binding or act.priority in ("P0", "P1")))):
         violations.append(GateViolation(field + ".evidence_ids", "gate3.high_evidence",
                                         "建议须引用真实且已确证的实测证据"))
     if root is not None:
         error = grounding.action_scope_error(act, root, ledger)
         if error:
             violations.append(GateViolation(field, "gate3.action_scope", error))
-    if status == "confirmed" or act.priority in ("P0", "P1"):
+    if binding or act.priority in ("P0", "P1"):
         card = act.risk
         risk = act.risk_reason or (card and (card.rollback_cost or card.replication_impact
                                             or card.lock_level or card.est_duration))

@@ -40,11 +40,11 @@ _MECHANISMS = (
 _LOCK_MODE = re.compile(r"\b(?:Access(?:Share|Exclusive)|Row(?:Share|Exclusive)|Share(?:UpdateExclusive|RowExclusive)?|Exclusive)Lock\b", re.I)
 _NEGATIVE = re.compile(r"(?:未发现|未见|不存在|没有|无|未|并非|排除|不是)\s*(?:任何|发生|明显|出现|正在|造成)?")
 _PLACEHOLDER = re.compile(r'<[^<>]{1,100}>')
-_EMPTY_DETAIL = re.compile(r'[.。…—\-]+|待(?:填(?:写)?|补充|核实)|略|同上|TODO|TBD', re.I)
+_EMPTY_DETAIL = re.compile(r'[.。…—\-]+|待(?:填(?:写)?|补充|核实|定)|略|同上|N/?A|TODO|TBD', re.I)
 _SPECULATION = re.compile(
     r'候选(?:原因|根因)|(?:可能|可疑)(?:的)?(?:原因|根因)|可能性包括|以下几种可能|可能有以下几点|'
     r'(?<!不)可能(?:是|为|由|因|存在)|(?:不能|无法|难以|不)排除|疑似|怀疑|猜测|推测|'
-    r'大概(?:是|由)|大概率|或许|也许|很可能|尚不确定.{0,12}可能|'
+    r'(?:大概|估计|多半)(?:是|由)|大概率|或许|也许|很可能|尚不确定.{0,12}可能|'
     r'(?:原因|根因)(?:尚未确定|不确定|可能|疑为)|\b(?:possibly|suspected|might be)\b', re.I)
 
 
@@ -72,6 +72,8 @@ def prose_errors(judgment, ledger):
             yield field, "gate1.no_candidate_list", "描述含有未确证原因，请只保留已核实的事实"
         if _PLACEHOLDER.search(text) or _EMPTY_DETAIL.fullmatch(text.strip()):
             yield field, "gate1.placeholder", "请用本次证据替换判断模板中的占位符"
+        if field.startswith("actions") and re.search(r"(?:逐一|轮流|依次|逐个)(?:尝试|试)", text):
+            yield field, "gate3.alternatives", "请针对实测根因选择处置，存在取舍时交代适用条件"
         if any(eid not in by_id for eid in _REFERENCE.findall(text)):
             yield field, "gate2.measured_only", "文字中引用了台账不存在的证据编号"
 
@@ -143,10 +145,13 @@ def _supports_object(root, rows):
     return False
 
 
-def _named_facts(text, rows):
+def _named_facts(text, rows, environment=""):
     facts = " ".join(item_text(i) for i in rows)
     for obj in identifiers(text):
         if names_object(obj, facts):
+            continue
+        if re.search(r"(?:排序规则|lc_collate)\s*[=:：为]?\s*[\x60「']?" + re.escape(obj) +
+                     r"(?![a-z0-9_.])", environment, re.I):
             continue
         number = re.fullmatch(r"(?:pid|会话号?|进程号)\s*[=:：]?\s*(\d+)", obj)
         if number and any(number[1] in it.objects for it in rows):
@@ -190,6 +195,12 @@ def _positive_link(summary):
 
 
 def _timely(item, ledger):
+    if re.search(r"(?:症状|阻塞|延迟|卡顿).{0,30}(?:早于|先于).{0,18}(?:事务|持锁|变更)", item.summary):
+        return False
+    times = re.search(r"(?:阻塞|延迟|卡顿|症状)(?:始于|开始于?)\s*(\d\d?:\d\d).{0,42}"
+                      r"(?:直到|晚至)\s*(\d\d?:\d\d).{0,8}才", item.summary)
+    if times and clock_time.fromisoformat(times[1].zfill(5)) < clock_time.fromisoformat(times[2].zfill(5)):
+        return False
     if item.ts:
         return _in_window(item.ts, ledger.eval_window)
     times = [e["ts"] for e in ledger.timeline if e.get("evidence_id") == item.id and e.get("ts")]
@@ -298,8 +309,8 @@ def _metric_amounts(it):
         unit = "毫秒/秒"
     elif "pct" in metric or "ratio" in metric:
         unit = "%"
-    elif metric.endswith(("_ms", "_sec", "_s", "_bytes")):
-        unit = {"ms": "ms", "sec": "s", "s": "s", "bytes": "b"}[metric.rsplit("_", 1)[1]]
+    elif metric.endswith(("_ms", "_sec", "_s", "_seconds", "_bytes")):
+        unit = {"ms": "ms", "sec": "s", "s": "s", "seconds": "s", "bytes": "b"}[metric.rsplit("_", 1)[1]]
     elif re.search(r"rows|tup", metric):
         unit = "行"
     elif "pages" in metric:
@@ -352,7 +363,7 @@ def _root_claim_errors(root, ledger, common):
     values = (root.title, root.impact, root.app_view, root.db_mechanism, root.mechanism, *root.evidence_points)
     direct = entries(ids, ledger)
     for value in values:
-        foreign = _named_facts(value, direct)
+        foreign = _named_facts(value, direct, common)
         if foreign:
             yield "root_causes", "gate2.unsupported_object", f"所引实测记录没有涉及对象 {foreign}"
     yield from _check_numbers(values, "root_causes", direct, common)
@@ -378,15 +389,18 @@ def claim_errors(judgment, ledger, catalog):
             if root.id == act.root_cause_id:
                 ids.update(root_ids(root))
         used.update(ids)
-        values = (act.text, act.why, act.verify, act.risk_reason, act.rollback, *act.kb_conditions)
+        target = re.sub(r"(?<!已经)(?<!已)(?:应当?|预期|目标是)?(?:降为|降至|回到|归于)\s*0\s*(?:个|条)?",
+                        "回到目标", act.verify)
+        values = (act.text, act.why, target, act.risk_reason, act.rollback, *act.kb_conditions)
         if act.risk:
-            values += tuple(s for _, s in strings(act.risk.to_dict()))
+            values += tuple(s for key, s in strings(act.risk.to_dict()) if key != "est_duration")
         advice_context = common + " " + _kb_context(kb_ids | {act.kb_ref_id}, ledger, catalog)
         yield from _check_numbers(values, "actions", entries(ids, ledger), advice_context)
     for issue in judgment.health_issues:
         yield from _check_numbers((issue.title, issue.impact, issue.action), "health_issues",
                                   entries(issue.evidence_ids, ledger), common)
-    rest = [judgment.data_interpretation, judgment.mechanism_notes, judgment.followup_prompt]
+    rest = [judgment.data_interpretation, judgment.mechanism_notes,
+            re.sub(r"(?:大约|约需|预计|约)\s*\d+(?:\.\d+)?\s*(?:分钟|秒)", "", judgment.followup_prompt)]
     for part in (judgment.db_normal, judgment.inconclusive, *judgment.observations):
         if part:
             rest.extend(text for _, text in strings(part.to_dict()))

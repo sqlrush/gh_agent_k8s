@@ -10,7 +10,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 VALID_STATUSES = ("confirmed", "inconclusive", "db_normal", "healthy", "issues_found")
@@ -326,7 +326,7 @@ class ActionItem:
             text=str(data.get("text") or "").strip(),
             evidence_ids=_str_tuple(data.get("evidence_ids")),
             target=str(data.get("target") or "").strip(),
-            manual=data.get("manual") is True or ("manual" not in data and "需人工执行" in str(data.get("text") or "")),
+            manual=data.get("manual", True) is True,
             kb_ref_id=str(data.get("kb_ref_id") or "").strip(),
             kb_conditions=_str_tuple(data.get("kb_conditions")),
             risk=ActionRiskCard.from_dict(
@@ -502,23 +502,26 @@ class StructuredJudgment:
         raw = list(self.root_causes)
         if not raw and self.root_cause is not None:
             raw = [self.root_cause]
+        reserved = {rc.id for rc in raw if rc.id}
         out: list[RootCause] = []
         for i, rc in enumerate(raw, 1):
             if rc.id:
                 out.append(rc)
             else:
-                out.append(RootCause(
-                    title=rc.title, app_view=rc.app_view, db_mechanism=rc.db_mechanism,
-                    primary_object=rc.primary_object, evidence_ids=rc.evidence_ids,
-                    confirm_check=rc.confirm_check, id=f"RC{i}",
-                    impact=rc.impact, mechanism=rc.mechanism, evidence_points=rc.evidence_points,
-                ))
+                while f"RC{i}" in reserved:
+                    i += 1
+                reserved.add(f"RC{i}")
+                out.append(replace(rc, id=f"RC{i}"))
         return tuple(out)
 
     def confirmed_root_causes(self) -> Tuple[RootCause, ...]:
         roots = self._primary_roots()
         if self.secondary_cause is not None:
-            return roots + (self.secondary_cause.as_root(f"RC{len(roots) + 1}"),)
+            index = len(roots) + 1
+            occupied = {r.id for r in roots}
+            while f"RC{index}" in occupied:
+                index += 1
+            return roots + (self.secondary_cause.as_root(f"RC{index}"),)
         return roots
 
     def to_dict(self) -> Dict[str, Any]:

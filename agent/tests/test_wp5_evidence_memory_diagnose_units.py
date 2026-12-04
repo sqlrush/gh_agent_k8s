@@ -87,8 +87,8 @@ def _make_ledger(
         ),
         EvidenceItem(
             id="E2", source="triage.lock_chain", kind="measured", category="lockwait",
-            metric="waiters", value=24, baseline=0, objects=("pid=1001", "orders"),
-            summary="根会话 pid=1001 处于 idle in transaction，持有 3 个写锁（RowExclusiveLock），阻塞 24 个会话", confirmed=True,
+            metric="waiters", value=24, objects=("pid=1001", "orders", "payment-callback-service"),
+            summary="根会话 pid=1001 处于 idle in transaction，持有 3 个写锁（RowExclusiveLock），阻塞 24 个会话；应用日志记录 payment-callback-service 在事务内调用外部 RPC 超时", confirmed=True,
         ),
         EvidenceItem(
             id="E3", source="triage.sql_delta", kind="measured", category="sql_delta",
@@ -131,7 +131,7 @@ def _confirmed_actions():
             "risk": {
                 "level": "中",
                 "lock_level": "释放 3 个写锁",
-                "est_duration": "",
+                "est_duration": "5–15 秒",
                 "rollback_cost": "未提交修改回滚",
                 "replication_impact": "低",
             },
@@ -140,8 +140,8 @@ def _confirmed_actions():
             "priority": "P1",
             "owner": "app",
             "root_cause_id": "RC1",
-            "text": "缩短 orders 更新的事务持锁时间",
-            "target": "orders",
+            "text": "将外部 RPC 调用移出数据库事务边界并缩短事务持有时间",
+            "target": "payment-callback-service",
             "why": "缩短持锁事务可减少后续更新排队",
             "verify": "复查更新时的锁等待",
             "risk_reason": "调整事务边界需要回归验证",
@@ -156,7 +156,7 @@ def _valid_confirmed_dict(**overrides: Any) -> Dict[str, Any]:
         "status": "confirmed",
         "root_cause": {
             "title": "订单支付批处理长事务持锁未提交引发大面积行锁阻塞",
-            "app_view": "orders 的更新在排队，持锁会话的事务尚未结束。",
+            "app_view": "支付回调服务在事务中调用外部 RPC 超时未提交，导致 orders 表热点行持续持锁。",
             "db_mechanism": "根会话 pid=1001 持有 RowExclusiveLock 并停留在 idle in transaction，导致 24 个并发更新排队等待。",
             "primary_object": "pid=1001 / orders",
             "evidence_ids": ["E1", "E2"],

@@ -273,6 +273,9 @@ def test_support_cannot_be_borrowed_for_other_facts(ledger, judgment, mode):
         judgment["actions"][0]["text"] = "对 archive 执行 VACUUM"
     elif mode == "未声明人工":
         del judgment["actions"][0]["manual"]
+        assert check(ledger, judgment).ok
+        assert StructuredJudgment.from_dict(judgment).actions[0].manual is True
+        return
     elif mode == "先例数字":
         ledger = case_ledger(ledger, title="先例发现 309 个等待者")
         judgment["kb_adoption"].update(precedent_matched=True, precedent_id=CASE)

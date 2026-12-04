@@ -20,6 +20,7 @@ _LIBRARIES: Tuple[Tuple[re.Pattern, str, str], ...] = tuple((re.compile(p), lib,
     (r"PD-\d{4}", "产品文档库", OFFICIAL_COLOR),          # 本行导入的产品文档也是「产品官方说法」
     (r"GS-[A-Z]{2,4}-\d{3}", "本行规范库", CUSTOMER_COLOR),
     (r"S[1-4]-\d{8}-[A-Za-z0-9_]+-.*", "本行案例库", CUSTOMER_COLOR),
+    (r"S[1-4]-\d{8}", "案例库", CUSTOMER_COLOR),
     (r"RB-[A-Z]{2,4}-\d{3}", "处置手册库", CUSTOMER_COLOR),
     (r"KD-\d{4}", "已知缺陷库", CUSTOMER_COLOR),
     (r"BL-[A-Z0-9_]+-[A-Z0-9_]+", "本行基线库", CUSTOMER_COLOR),

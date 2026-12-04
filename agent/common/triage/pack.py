@@ -286,8 +286,9 @@ def _kb_hits_from_result(res: kbquery.QueryResult) -> Dict[str, List[Dict[str, A
             "anti_patterns": list(c.meta.get("anti_patterns") or []),
             "related_runbooks": list(c.meta.get("related_runbooks") or []),
         })
-    for cl in item.clauses[:3]:
-        out["rules"].append({"id": cl.short_id, "title": cl.title, "score": cl.score})
+    for cl in item.clauses:
+        out["rules"].append({"id": cl.short_id, "title": cl.title, "score": cl.score,
+                             **kbquery.rule_metadata(cl)})
     for r in item.typed:
         if r.kind == "runbook":
             out["runbooks"].append({"id": r.short_id, "title": r.title, "score": r.score})
@@ -315,6 +316,26 @@ def _persist_detail(instance_key: str, pack_id: str, payload: Dict[str, Any], de
         return ""
 
 
+def _add_time_model(add, tm):
+    if tm.db_time_ms > 0 or tm.dominant_pct > 0:
+        if tm.source_kind == "derived":
+            wait_part = ("，最长已等 %.1fs" % tm.realtime_max_wait_s) if tm.realtime_max_wait_s > 0 else ""
+            add("triage.time_model", "time_model",
+                "实时采样显示 %d/%d 个活跃会话处于锁等待（占 %.1f%%%s，发作形状=%s；无快照总耗时增量）"
+                % (tm.realtime_waiting_sessions, max(tm.realtime_active_sessions, tm.realtime_waiting_sessions),
+                   tm.dominant_pct, wait_part, tm.onset_shape),
+                metric="realtime_lock_wait_ratio_pct", value=tm.dominant_pct,
+                contribution_pct=tm.dominant_pct, objects=(tm.dominant_wait_class,))
+        else:
+            add("triage.time_model", "time_model",
+                "主瓶颈类 %s 占 %.1f%%（数据库总耗时 %.1f ms，发作形状=%s）" % (tm.dominant_wait_class, tm.dominant_pct, tm.db_time_ms, tm.onset_shape),
+                metric="dominant_wait_pct", value=tm.dominant_pct,
+                contribution_pct=tm.dominant_pct, objects=(tm.dominant_wait_class,))
+    elif tm.db_normal_signal:
+        add("triage.time_model", "time_model", "数据库时间模型无显著上升(处于低负载或接近基线)",
+            metric="db_time_ms", value=tm.db_time_ms)
+
+
 def _build_evidence(
     tm: tmodel.TimeModelSummary,
     locks: LockChainSummary,
@@ -326,24 +347,7 @@ def _build_evidence(
     def add(source: str, category: str, summary: str, **kw: Any) -> None:
         items.append(TriageEvidence(id="E%d" % (len(items) + 1), source=source, category=category, summary=summary, **kw))
 
-    if tm.db_time_ms > 0 or tm.dominant_pct > 0:
-        if tm.source_kind == "derived":
-            wait_part = ("，最长已等 %.1fs" % tm.realtime_max_wait_s) if tm.realtime_max_wait_s > 0 else ""
-            add("triage.time_model", "time_model",
-                "实时采样显示 %d/%d 个活跃会话处于锁等待（占 %.1f%%%s，发作形状=%s；无快照总耗时增量）"
-                % (tm.realtime_waiting_sessions, max(tm.realtime_active_sessions, tm.realtime_waiting_sessions),
-                   tm.dominant_pct, wait_part, tm.onset_shape),
-                metric="realtime_lock_wait_ratio_pct", value=tm.dominant_pct, baseline=tm.baseline_db_ms_per_s,
-                contribution_pct=tm.dominant_pct, objects=(tm.dominant_wait_class,))
-        else:
-            add("triage.time_model", "time_model",
-                "主瓶颈类 %s 占 %.1f%%（数据库总耗时 %.1f ms，发作形状=%s）" % (tm.dominant_wait_class, tm.dominant_pct, tm.db_time_ms, tm.onset_shape),
-                metric="dominant_wait_pct", value=tm.dominant_pct, baseline=tm.baseline_db_ms_per_s,
-                contribution_pct=tm.dominant_pct, objects=(tm.dominant_wait_class,))
-    elif tm.db_normal_signal:
-        add("triage.time_model", "time_model", "数据库时间模型无显著上升(处于低负载或接近基线)",
-            metric="db_time_ms", value=tm.db_time_ms, baseline=tm.baseline_db_ms_per_s)
-
+    _add_time_model(add, tm)
     if locks.root_sessions:
         r0 = locks.root_sessions[0]
         age_txt = ("，持续 %.1fs" % float(r0["xact_age_s"])) if float(r0.get("xact_age_s") or 0.0) > 0 else ""
@@ -374,6 +378,9 @@ def _build_evidence(
             % (chg.hours, len(chg.ddl_items), len(chg.stats_items), len(chg.config_diffs),
                ", 含实例重启" if chg.restarted_within_window else ""),
             metric="change_count", value=len(chg.ddl_items) + len(chg.config_diffs))
+    if tm.current_db_ms_per_s is not None and tm.baseline_db_ms_per_s is not None:
+        add("triage.time_model", "time_model", "数据库总耗时速率（毫秒/秒）",
+            metric="db_ms_per_s", value=tm.current_db_ms_per_s, baseline=tm.baseline_db_ms_per_s)
     return tuple(items)
 
 

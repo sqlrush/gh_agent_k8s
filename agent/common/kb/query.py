@@ -49,6 +49,7 @@ from .feature_recall import (
     is_strong_token,
     relevance,
     result_to_dict,
+    rule_metadata,
     rrf,
 )
 from .indexer import read_state

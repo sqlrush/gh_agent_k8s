@@ -95,15 +95,19 @@ def build_judgment_template(pack: TriagePack) -> dict:
     根据首诊包已落账的实测证据编号(E1..En)、停止规则与本地知识库命中自动预填关键字段，
     避免模型盲猜字段名导致证据门首次提交退回。
     """
-    ev_ids = [ev.id for ev in pack.evidence if ev.id] or ["E1"]
-    e1 = [ev_ids[0]]
+    measured = [ev for ev in pack.evidence if ev.id and ev.kind == "measured" and ev.confirmed]
+    cause = next((ev for ev in measured if ev.source == "triage.lock_chain"), None)
+    timing = next((ev for ev in measured if ev.category == "time_model"), None)
+    cause_ids = [cause.id] if cause else []
+    time_ids = [timing.id] if timing and cause and timing.metric in ("realtime_lock_wait_ratio_pct",
+                "dominant_wait_pct") and pack.time_model.dominant_wait_class == "LOCK_EVENT" else []
     precs = pack.kb_hits.get("precedents") or []
     rules = pack.kb_hits.get("rules") or []
     kb_tpl: dict = {
         "precedent_matched": None if precs else False,
         "precedent_id": str(precs[0].get("id") or "") if precs else "",
         "precedent_note": "<先核对区分证据后再改precedent_matched为true/false并写理由>" if precs else "知识库无匹配先例",
-        "adopted_rule_ids": [str(r.get("id")) for r in rules[:2] if r.get("id")],
+        "adopted_rule_ids": [str(r.get("id")) for r in rules if r.get("id")],
     }
     if pack.stop_decision.code == "STOP_DB_NORMAL":
         return {
@@ -115,6 +119,15 @@ def build_judgment_template(pack: TriagePack) -> dict:
             },
             "kb_adoption": kb_tpl,
         }
+    if not measured:
+        return {"status": "inconclusive", "kb_adoption": kb_tpl,
+                "inconclusive": {"confirmed_so_far": "本次没有已确认的实测记录",
+                                 "missing_evidence": "缺少故障时段的实测数据",
+                                 "next_step": "请补充故障时段的运行记录"}}
+    return _confirmed_template(cause_ids, time_ids, kb_tpl)
+
+
+def _confirmed_template(cause_ids, time_ids, kb_tpl):
     return {
         "status": "confirmed",
         "root_causes": [
@@ -125,12 +138,12 @@ def build_judgment_template(pack: TriagePack) -> dict:
                 "impact": "<该根因造成的影响大小>",
                 "app_view": "<应用视角一句话>",
                 "db_mechanism": "<数据库机制一句话>",
-                "evidence_ids": ev_ids[:2],
+                "evidence_ids": list(dict.fromkeys(cause_ids + time_ids)),
                 "confirm_check": {
-                    "exists_ids": e1,
-                    "time_match_ids": e1,
-                    "magnitude_ids": e1,
-                    "chain_closed_ids": e1,
+                    "exists_ids": cause_ids,
+                    "time_match_ids": time_ids,
+                    "magnitude_ids": time_ids or cause_ids,
+                    "chain_closed_ids": cause_ids,
                 },
             }
         ],
@@ -144,7 +157,7 @@ def build_judgment_template(pack: TriagePack) -> dict:
                 "why": "<为何选该做法>",
                 "verify": "<做完看哪个指标回到多少>",
                 "risk_reason": "<风险代价与原因>",
-                "evidence_ids": e1,
+                "evidence_ids": cause_ids,
                 "manual": True,
             }
         ],

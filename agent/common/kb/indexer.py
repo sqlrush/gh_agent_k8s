@@ -136,11 +136,12 @@ def rule_docs(kb: pathlib.Path) -> List[Tuple[spg.DocRow, List[spg.ChunkRow]]]:
                 str(e.get("rationale") or ""), str(e.get("criteria") or ""),
                 " ".join(str(k) for k in keywords) if isinstance(keywords, list) else str(keywords),
             ) if s)
+            meta = {k: e[k] for k in ("severity", "verification", "versions", "action_conditions", "check", "rule")
+                    if k in e}
+            meta.update(file=str(path.relative_to(kb)), keywords=keywords)
             doc = spg.DocRow(id=f"rule:{rid}", kind="rule", title=str(e.get("rule") or rid),
                              source=str(e.get("source") or str(path.relative_to(kb))), version="",
-                             meta={"severity": e.get("severity"), "check": e.get("check"),
-                                   "file": str(path.relative_to(kb)), "keywords": keywords},
-                             content_hash=_hash(content))
+                             meta=meta, content_hash=_hash(content + json.dumps(meta, ensure_ascii=False, sort_keys=True, default=str)))
             out.append((doc, [_chunk(doc.id, 0, "条款", content,
                                      signal_tokens=kbtext.tokenize(" ".join(map(str, keywords))))]))
     return out

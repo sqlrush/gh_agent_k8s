@@ -17,13 +17,14 @@ from __future__ import annotations
 import datetime as _dt
 import pathlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .. import guc_policy
 from ..kb import catalog as kbcatalog
 from ..kb import supersede as kbsup
 from ..kb import versions as kbversions
+from . import grounding, kb_policy
 from .ledger import EvidenceItem, EvidenceLedger
 from .schema import (
     VALID_PRIORITIES,
@@ -34,17 +35,7 @@ from .schema import (
 
 MAX_RETRIES = 2
 MAX_OBSERVATIONS = 5
-HIGH_SCORE_PRECEDENT = 0.45
-
-# 未确证原因 / 候选列表措辞拦截(允许已确证的多个根因,但严禁未确证猜测与候选列表)
-_CANDIDATE_LIST_PATTERNS = (
-    re.compile(r"可能原因\s*[12一二]"),
-    re.compile(r"候选原因"),
-    re.compile(r"可能是.{1,40}也可能是"),
-    re.compile(r"(?:原因|根因)\s*(?:可能|大概|或许|怀疑)是"),
-    re.compile(r"尚不确定.{0,12}可能"),
-    re.compile(r"可能有以下几点|以下几种可能"),
-)
+HIGH_SCORE_PRECEDENT = kb_policy.HIGH_SCORE_PRECEDENT
 
 # 根因标题里点名具体对象的常见形态(若 primary_object 为空时的兜底识别)
 _CONCRETE_OBJ_RE = re.compile(
@@ -64,9 +55,6 @@ _SYS_SQL_RE = re.compile(
 _NON_ACTION_FACT_RE = re.compile(
     r"^(?:当前(?:环境|实例|版本|主备|备机)|实例(?:为|采用|运行在)|系统版本(?:为|是))",
 )
-
-# 强制规范判定词
-_MANDATORY_RULE_RE = re.compile(r"强制|必须|严禁|must|mandatory|critical|high", re.I)
 
 # D6 动作里表达适用条件的标记词(用于条目未声明结构化 action_conditions 时的兜底核对)
 _CONDITION_MARKER_RE = re.compile(r"仅当|前提|适用(?:于|条件)|需先|满足.{1,20}时|变更窗口|业务低峰|停机窗口")
@@ -172,21 +160,7 @@ def _find_kb_record(
     ledger: EvidenceLedger,
 ) -> Tuple[Optional[kbcatalog.Entry], Optional[Mapping[str, Any]]]:
     """在 catalog 与 ledger.kb_hits 中查找知识库条目。"""
-    key = ref_id.strip()
-    if not key:
-        return None, None
-    entry = cat.find(key) if cat is not None else None
-    hit: Optional[Mapping[str, Any]] = None
-    for rows in ledger.kb_hits.values():
-        if not isinstance(rows, list):
-            continue
-        for r in rows:
-            if isinstance(r, Mapping) and str(r.get("id") or "").strip() == key:
-                hit = r
-                break
-        if hit is not None:
-            break
-    return entry, hit
+    return kb_policy.resolve_reference(ref_id, ledger, cat)
 
 
 # ---------------------------------------------------------------- 门 1: 已确证核心根因闸(不限个数,禁未确证与无关发现)
@@ -217,69 +191,10 @@ def _check_gate1_single_root(
             "观察项共 %d 条,超过上限 %d 条" % (len(judgment.observations), MAX_OBSERVATIONS),
         ))
 
-    ev_map = ledger.by_id()
-
     if judgment.status == "confirmed":
-        roots = judgment.confirmed_root_causes()
-        if not roots:
-            violations.append(GateViolation(
-                "root_causes", "gate1.missing_root",
-                "status=confirmed 必须提供至少 1 个已确证核心根因(root_causes 或 root_cause)",
-            ))
-        for idx, rc in enumerate(roots):
-            prefix = "root_causes[%d]" % idx if len(roots) > 1 else "root_cause"
-            if not rc.title:
-                violations.append(GateViolation(prefix + ".title", "gate1.missing_root", "核心根因缺少标题(title)"))
-                continue
-            if not rc.primary_object and not _CONCRETE_OBJ_RE.search(rc.title):
-                violations.append(GateViolation(
-                    prefix + ".primary_object", "gate1.primary_object_required",
-                    "核心根因必须点名到具体对象(会话号/应用/SQL/表/变更/排序规则等),不能只写笼统类别",
-                ))
-            if not rc.app_view:
-                violations.append(GateViolation(prefix + ".app_view", "gate1.app_view", "根因缺少应用视角说明(app_view)"))
-            if not rc.db_mechanism:
-                violations.append(GateViolation(prefix + ".db_mechanism", "gate1.db_mechanism", "根因缺少数据库机制说明(db_mechanism)"))
-            if not rc.evidence_ids:
-                violations.append(GateViolation(prefix + ".evidence_ids", "gate1.evidence_ids", "根因必须引用至少 1 条实测证据编号"))
-            combined = "%s %s %s %s" % (rc.title, rc.app_view, rc.db_mechanism, rc.mechanism)
-            for pat in _CANDIDATE_LIST_PATTERNS:
-                if pat.search(combined):
-                    violations.append(GateViolation(
-                        prefix, "gate1.no_candidate_list",
-                        "根因描述包含未确证猜测或候选列表措辞(%s);未确证原因不得出现在已确证结论中" % pat.pattern,
-                    ))
-                    break
-
-        # 兼容旧调用方传 secondary_cause 时校验实测证据(不再设 30% 硬门槛)
-        sc = judgment.secondary_cause
-        if sc is not None and sc.title:
-            if not sc.evidence_ids or any(
-                (eid not in ev_map) or (not ev_map[eid].confirmed) or (ev_map[eid].kind != "measured")
-                for eid in sc.evidence_ids
-            ):
-                violations.append(GateViolation(
-                    "secondary_cause.evidence_ids", "gate1.secondary_evidence",
-                    "附加已确证根因必须全部引用台账中已证实的实测证据(kind=measured, confirmed=True)",
-                ))
-
+        _check_confirmed_roots(judgment, ledger.by_id(), violations)
     elif judgment.status == "inconclusive":
-        inc = judgment.inconclusive
-        if inc is None:
-            violations.append(GateViolation("inconclusive", "gate1.inconclusive_fields", "status=inconclusive 必须提供 inconclusive 三项"))
-        else:
-            if not inc.confirmed_so_far:
-                violations.append(GateViolation("inconclusive.confirmed_so_far", "gate1.inconclusive_fields", "缺少 confirmed_so_far(已确认到哪一步)"))
-            if not inc.missing_evidence:
-                violations.append(GateViolation("inconclusive.missing_evidence", "gate1.inconclusive_fields", "缺少 missing_evidence(还差哪一样证据)"))
-            if not inc.next_step:
-                violations.append(GateViolation("inconclusive.next_step", "gate1.inconclusive_fields", "缺少 next_step(一个下一步动作)"))
-        high = [a for a in judgment.actions if a.priority in ("P0", "P1")]
-        if high:
-            violations.append(GateViolation("actions", "gate1.inconclusive_no_high", "证据不足时禁止输出 P0/P1 处置动作"))
-        if len(judgment.actions) > 1:
-            violations.append(GateViolation("actions", "gate1.inconclusive_one_step", "证据不足时最多允许 1 条下一步排查动作"))
-
+        _check_inconclusive(judgment, violations)
     elif judgment.status == "db_normal":
         if judgment.db_normal is None or not judgment.db_normal.summary:
             violations.append(GateViolation("db_normal", "gate1.db_normal_summary", "status=db_normal 必须填写 db_normal.summary"))
@@ -287,14 +202,69 @@ def _check_gate1_single_root(
             violations.append(GateViolation("actions", "gate1.db_normal_no_high", "数据库侧正常时禁止输出 P0/P1 数据库变更动作"))
 
     elif judgment.status == "issues_found":
+        ev_map = ledger.by_id()
         if not judgment.health_issues:
             violations.append(GateViolation("health_issues", "gate1.issues_required", "status=issues_found 必须提供 health_issues 列表"))
         for idx, hi in enumerate(judgment.health_issues):
-            if not hi.evidence_ids or any(eid not in ev_map or not ev_map[eid].confirmed for eid in hi.evidence_ids):
+            if not hi.evidence_ids or any(not _is_measured_confirmed(eid, ev_map) for eid in hi.evidence_ids):
                 violations.append(GateViolation(
                     "health_issues[%d].evidence_ids" % idx, "gate1.issue_evidence",
                     "巡检异常「%s」必须引用台账中真实已证实的证据编号" % hi.title,
                 ))
+
+
+def _check_confirmed_roots(judgment, ev_map, violations):
+    roots = judgment.confirmed_root_causes()
+    if not roots:
+        violations.append(GateViolation(
+            "root_causes", "gate1.missing_root",
+            "status=confirmed 必须提供至少 1 个已确证核心根因(root_causes 或 root_cause)",
+        ))
+    for idx, rc in enumerate(roots):
+        prefix = "root_causes[%d]" % idx if len(roots) > 1 else "root_cause"
+        if not rc.title:
+            violations.append(GateViolation(prefix + ".title", "gate1.missing_root", "核心根因缺少标题(title)"))
+            continue
+        if not rc.primary_object and not _CONCRETE_OBJ_RE.search(rc.title):
+            violations.append(GateViolation(
+                prefix + ".primary_object", "gate1.primary_object_required",
+                "核心根因必须点名到具体对象(会话号/应用/SQL/表/变更/排序规则等),不能只写笼统类别",
+            ))
+        if not rc.app_view:
+            violations.append(GateViolation(prefix + ".app_view", "gate1.app_view", "根因缺少应用视角说明(app_view)"))
+        if not rc.db_mechanism:
+            violations.append(GateViolation(prefix + ".db_mechanism", "gate1.db_mechanism", "根因缺少数据库机制说明(db_mechanism)"))
+        if not rc.evidence_ids:
+            violations.append(GateViolation(prefix + ".evidence_ids", "gate1.evidence_ids", "根因必须引用至少 1 条实测证据编号"))
+    # 兼容旧调用方传 secondary_cause 时校验实测证据(不再设 30% 硬门槛)
+    sc = judgment.secondary_cause
+    if sc is not None and sc.title:
+        if not sc.evidence_ids or any(
+            (eid not in ev_map) or (not ev_map[eid].confirmed) or (ev_map[eid].kind != "measured")
+            for eid in sc.evidence_ids
+        ):
+            violations.append(GateViolation(
+                "secondary_cause.evidence_ids", "gate1.secondary_evidence",
+                "附加已确证根因必须全部引用台账中已证实的实测证据(kind=measured, confirmed=True)",
+            ))
+
+
+def _check_inconclusive(judgment, violations):
+    inc = judgment.inconclusive
+    if inc is None:
+        violations.append(GateViolation("inconclusive", "gate1.inconclusive_fields", "status=inconclusive 必须提供 inconclusive 三项"))
+    else:
+        if not inc.confirmed_so_far:
+            violations.append(GateViolation("inconclusive.confirmed_so_far", "gate1.inconclusive_fields", "缺少 confirmed_so_far(已确认到哪一步)"))
+        if not inc.missing_evidence:
+            violations.append(GateViolation("inconclusive.missing_evidence", "gate1.inconclusive_fields", "缺少 missing_evidence(还差哪一样证据)"))
+        if not inc.next_step:
+            violations.append(GateViolation("inconclusive.next_step", "gate1.inconclusive_fields", "缺少 next_step(一个下一步动作)"))
+    high = [a for a in judgment.actions if a.priority in ("P0", "P1")]
+    if high:
+        violations.append(GateViolation("actions", "gate1.inconclusive_no_high", "证据不足时禁止输出 P0/P1 处置动作"))
+    if len(judgment.actions) > 1:
+        violations.append(GateViolation("actions", "gate1.inconclusive_one_step", "证据不足时最多允许 1 条下一步排查动作"))
 
 
 # ---------------------------------------------------------------- 门 2: 确证四条件闸
@@ -317,6 +287,10 @@ def _check_gate2_confirm_four(
     ev_map = ledger.by_id()
     for idx, rc in enumerate(roots):
         prefix = "root_causes[%d]" % idx if len(roots) > 1 else "root_cause"
+        for field, detail in grounding.proof_errors(rc, ledger):
+            violations.append(GateViolation(f"{prefix}.{field}", "gate2.causal_support", detail))
+        if any(ex.hypothesis == rc.title for ex in judgment.investigation_trace.excluded):
+            violations.append(GateViolation(prefix, "gate2.excluded", "该根因已在本次诊断中排除"))
         bad_rc = [eid for eid in rc.evidence_ids if not _is_measured_confirmed(eid, ev_map)]
         if bad_rc:
             violations.append(GateViolation(
@@ -554,6 +528,30 @@ def _check_d6_unlisted_param(
     return None
 
 
+def _check_action_support(act, field, roots, status, ledger, violations):
+    root = next((r for r in roots if r.id == act.root_cause_id), None)
+    if (status == "confirmed" or act.root_cause_id) and root is None:
+        violations.append(GateViolation(field + ".root_cause_id", "gate3.action_unlinked_root",
+                                        "请指明建议所针对的已确证根因"))
+    measured = set(ledger.measured_confirmed_ids())
+    if (set(act.evidence_ids) - measured or
+            (not act.evidence_ids and (status == "confirmed" or act.priority in ("P0", "P1")))):
+        violations.append(GateViolation(field + ".evidence_ids", "gate3.high_evidence",
+                                        "建议须引用真实且已确证的实测证据"))
+    if root is not None:
+        error = grounding.action_scope_error(act, root, ledger)
+        if error:
+            violations.append(GateViolation(field, "gate3.action_scope", error))
+    if status == "confirmed" or act.priority in ("P0", "P1"):
+        card = act.risk
+        risk = act.risk_reason or (card and (card.rollback_cost or card.replication_impact
+                                            or card.lock_level or card.est_duration))
+        for key, value in (("why", act.why), ("verify", act.verify), ("risk_reason", risk), ("manual", act.manual)):
+            if not value:
+                violations.append(GateViolation(f"{field}.{key}", "gate3.action_elements",
+                                                f"建议缺少理由、验证方式、风险代价或人工执行说明，请补齐 {key}"))
+
+
 def _check_gate3_actions_and_guc(
     ledger: EvidenceLedger,
     judgment: StructuredJudgment,
@@ -562,9 +560,7 @@ def _check_gate3_actions_and_guc(
     today: str,
     violations: List[GateViolation],
 ) -> None:
-    ev_map = ledger.by_id()
     roots = judgment.confirmed_root_causes() if judgment.status == "confirmed" else ()
-    valid_root_ids = {r.id for r in roots if r.id}
 
     for idx, act in enumerate(judgment.actions):
         fld = "actions[%d]" % idx
@@ -579,154 +575,42 @@ def _check_gate3_actions_and_guc(
             violations.append(GateViolation(fld + ".text", "gate3.no_sys_sql", "处置动作严禁输出系统 SQL 或内部函数调用"))
 
         is_high = act.priority in ("P0", "P1")
+        _check_action_support(act, fld, roots, judgment.status, ledger, violations)
         if is_high:
-            if judgment.status == "confirmed" and roots:
-                if act.root_cause_id and act.root_cause_id not in valid_root_ids:
-                    violations.append(GateViolation(
-                        fld + ".root_cause_id", "gate3.action_unlinked_root",
-                        "高优建议挂钩的根因编号 %s 不在已确证根因列表 %s 中"
-                        % (act.root_cause_id, sorted(valid_root_ids)),
-                    ))
-                elif len(roots) > 1 and not act.root_cause_id:
-                    violations.append(GateViolation(
-                        fld + ".root_cause_id", "gate3.action_unlinked_root",
-                        "存在多个已确证根因(%s)时,每条 %s 建议必须通过 root_cause_id 标明对应哪个根因"
-                        % (",".join(sorted(valid_root_ids)), act.priority),
-                    ))
-            if not act.evidence_ids:
-                violations.append(GateViolation(
-                    fld + ".evidence_ids", "gate3.high_evidence",
-                    "%s 动作必须引用台账中已证实的证据编号" % act.priority,
-                ))
-            else:
-                bad = [eid for eid in act.evidence_ids if eid not in ev_map or not ev_map[eid].confirmed]
-                has_measured = any(_is_measured_confirmed(eid, ev_map) for eid in act.evidence_ids)
-                if bad or not has_measured:
-                    violations.append(GateViolation(
-                        fld + ".evidence_ids", "gate3.high_evidence",
-                        "%s 动作必须引用台账真实已证实的实测证据(无效项: %s)" % (act.priority, ", ".join(bad) or "无实测证据"),
-                    ))
             if _NON_ACTION_FACT_RE.match(act.text) and not act.target:
                 violations.append(GateViolation(
                     fld + ".text", "gate3.no_env_fact_in_high",
                     "禁止把环境事实说明编入 %s 处置动作" % act.priority,
                 ))
 
-        # 参数治理核验:清单内静态拦截不动,清单外走 D6 四条件
-        for param, _sent, reason in guc_policy.violations(act.text):
-            pcat = guc_policy.CATEGORY.get(param)
-            if pcat is not None:
-                violations.append(GateViolation(
-                    fld + ".text", "gate3.guc_policy",
-                    "参数 %s 违反写法红线: %s" % (param, reason),
-                ))
-            else:
-                v = _check_d6_unlisted_param(idx, act, param, cat, ledger, env_version, today)
-                if v is not None:
-                    violations.append(v)
-
-        # C 类可观测开关禁止编进 P0/P1(即使写了「需运维开启」也只能进 P2/INFO)
-        if is_high:
-            low_text = act.text.lower()
-            for obs_p in guc_policy.OBSERVABILITY:
-                if re.search(r"\b" + re.escape(obs_p) + r"\b", low_text):
-                    violations.append(GateViolation(
-                        fld + ".priority", "gate3.no_obs_switch_in_high",
-                        "可观测开关 %s 严禁编入 %s 处置,请降级到 P2/INFO 监控建议" % (obs_p, act.priority),
-                    ))
-                    break
+        _check_action_parameters(idx, act, cat, ledger, env_version, today, violations)
 
 
-# ---------------------------------------------------------------- 门 4: KB 采用与反向禁令闸
-
-def _anti_pattern_hit(anti: str, action_text: str) -> bool:
-    """判断一条动作正文是否撞上先例的 anti_pattern 禁忌做法。"""
-    clean_anti = re.sub(r"^(?:禁止|不要|严禁|切勿|避免|不可)", "", anti.strip()).strip()
-    if not clean_anti:
-        return False
-    low_act = action_text.lower()
-    if clean_anti.lower() in low_act:
-        return True
-    # 拆词(连续中文字段或英文标识符 ≥3 字符):若关键动作词命中 ≥2 个(或唯一长词命中)则判撞上
-    tokens = [t.lower() for t in re.findall(r"[a-zA-Z_][a-zA-Z0-9_]{2,}|[\u4e00-\u9fff]{2,}", clean_anti)]
-    tokens = [t for t in tokens if t not in ("直接", "盲目", "随意", "强行", "立即", "业务", "数据库", "操作")]
-    if not tokens:
-        return False
-    hits = [t for t in tokens if t in low_act]
-    return len(hits) >= min(2, len(tokens))
-
-
-def _check_gate4_kb_and_anti_patterns(
-    ledger: EvidenceLedger,
-    judgment: StructuredJudgment,
-    violations: List[GateViolation],
-) -> None:
-    kb_ad = judgment.kb_adoption
-    precs = [r for r in (ledger.kb_hits.get("precedents") or ()) if isinstance(r, Mapping)]
-    rules = [r for r in (ledger.kb_hits.get("rules") or ()) if isinstance(r, Mapping)]
-    ev_map = ledger.by_id()
-
-    if not kb_ad.precedent_matched and not kb_ad.precedent_note:
-        violations.append(GateViolation(
-            "kb_adoption.precedent_note", "gate4.precedent_note",
-            "未匹配历史先例时必须在 kb_adoption.precedent_note 中明确说明(如「知识库无匹配先例」)",
-        ))
-
-    # 高分已确认先例未采用须写理由
-    high_precs = [
-        p for p in precs
-        if str(p.get("conclusion") or "").strip() == "已确认"
-        and float(p.get("score") or 0.0) >= HIGH_SCORE_PRECEDENT
-    ]
-    for p in high_precs:
-        pid = str(p.get("id") or "").strip()
-        adopted = kb_ad.precedent_matched and kb_ad.precedent_id == pid
-        if not adopted and not kb_ad.not_adopted_reason:
+def _check_action_parameters(idx, act, cat, ledger, env_version, today, violations):
+    fld = f"actions[{idx}]"
+    # 参数治理核验:清单内静态拦截不动,清单外走 D6 四条件
+    for param, _sent, reason in guc_policy.violations(act.text):
+        pcat = guc_policy.CATEGORY.get(param)
+        if pcat is not None:
             violations.append(GateViolation(
-                "kb_adoption.not_adopted_reason", "gate4.precedent_not_adopted",
-                "高分已确认先例 %s 未被采用,必须在 kb_adoption.not_adopted_reason 说明不采用理由" % pid,
+                fld + ".text", "gate3.guc_policy",
+                "参数 %s 违反写法红线: %s" % (param, reason),
             ))
-            break
+        else:
+            v = _check_d6_unlisted_param(idx, act, param, cat, ledger, env_version, today)
+            if v is not None:
+                violations.append(v)
 
-    # 强制规范未采用须写理由
-    for r in rules:
-        rid = str(r.get("id") or "").strip()
-        sev = str(r.get("severity") or r.get("verification") or "")
-        if rid and _MANDATORY_RULE_RE.search(sev):
-            if rid not in kb_ad.adopted_rule_ids and not kb_ad.not_adopted_reason:
+    # C 类可观测开关禁止编进 P0/P1(即使写了「需运维开启」也只能进 P2/INFO)
+    if act.priority in ("P0", "P1"):
+        low_text = act.text.lower()
+        for obs_p in guc_policy.OBSERVABILITY:
+            if re.search(r"\b" + re.escape(obs_p) + r"\b", low_text):
                 violations.append(GateViolation(
-                    "kb_adoption.not_adopted_reason", "gate4.rule_not_adopted",
-                    "命中强制规范 %s 但未列入 adopted_rule_ids,须说明不采用理由" % rid,
+                    fld + ".priority", "gate3.no_obs_switch_in_high",
+                    "可观测开关 %s 严禁编入 %s 处置,请降级到 P2/INFO 监控建议" % (obs_p, act.priority),
                 ))
                 break
-
-    # 反向禁令(anti_patterns):除非用已证实实测证据证伪先例,否则拦住
-    refuted_with_evidence = bool(
-        kb_ad.not_adopted_reason
-        and kb_ad.rejected_precedent_evidence_ids
-        and all(_is_measured_confirmed(eid, ev_map) for eid in kb_ad.rejected_precedent_evidence_ids)
-    )
-    active_precs = [
-        p for p in precs
-        if (kb_ad.precedent_matched and str(p.get("id") or "") == kb_ad.precedent_id)
-        or (str(p.get("conclusion") or "") == "已确认" and float(p.get("score") or 0.0) >= HIGH_SCORE_PRECEDENT)
-    ]
-    for p in active_precs:
-        pid = str(p.get("id") or "").strip()
-        antis = p.get("anti_patterns") or ()
-        if isinstance(antis, str):
-            antis = (antis,)
-        for anti in antis:
-            anti_s = str(anti).strip()
-            if not anti_s:
-                continue
-            for idx, act in enumerate(judgment.actions):
-                if _anti_pattern_hit(anti_s, act.text) and not refuted_with_evidence:
-                    violations.append(GateViolation(
-                        "actions[%d].text" % idx, "gate4.anti_pattern",
-                        "动作触发已命中先例 %s 的反向禁令「%s」;若先例不适用须提供实测证伪证据"
-                        % (pid, anti_s),
-                    ))
 
 
 # ---------------------------------------------------------------- 门 5: 引用真实性闸
@@ -737,10 +621,11 @@ def _check_gate5_ref_authenticity(
     cat: Optional[kbcatalog.Catalog],
     violations: List[GateViolation],
 ) -> None:
-    hit_ids = set(ledger.kb_hit_ids())
     refs: List[Tuple[str, str]] = []
     if judgment.kb_adoption.precedent_id:
         refs.append(("kb_adoption.precedent_id", judgment.kb_adoption.precedent_id))
+    for i, pid in enumerate(judgment.kb_adoption.adopted_precedent_ids):
+        refs.append((f"kb_adoption.adopted_precedent_ids[{i}]", pid))
     for i, rid in enumerate(judgment.kb_adoption.adopted_rule_ids):
         refs.append(("kb_adoption.adopted_rule_ids[%d]" % i, rid))
     for i, act in enumerate(judgment.actions):
@@ -748,9 +633,11 @@ def _check_gate5_ref_authenticity(
             refs.append(("actions[%d].kb_ref_id" % i, act.kb_ref_id))
 
     for fld, ref_id in refs:
-        exists_in_cat = cat is not None and cat.find(ref_id) is not None
-        exists_in_hits = ref_id in hit_ids
-        if not exists_in_cat and not exists_in_hits:
+        group = None
+        if fld.startswith("kb_adoption"):
+            group = "rules" if "adopted_rule_ids" in fld else "precedents"
+        entry, hit = kb_policy.resolve_reference(ref_id, ledger, cat, group)
+        if entry is None and hit is None:
             violations.append(GateViolation(
                 fld, "gate5.fake_kb_ref",
                 "知识库引用编号 %s 在本地知识库与本次检索命中中均不存在,禁止编造引用" % ref_id,
@@ -777,7 +664,25 @@ def validate(
     _check_gate1_single_root(ledger, judgment, violations)
     _check_gate2_confirm_four(ledger, judgment, violations)
     _check_gate3_actions_and_guc(ledger, judgment, cat, env_ver, day, violations)
-    _check_gate4_kb_and_anti_patterns(ledger, judgment, violations)
+    violations.extend(GateViolation(*v) for v in kb_policy.adoption_errors(ledger, judgment, cat, env_ver, day))
+    violations.extend(GateViolation(*v) for v in grounding.prose_errors(judgment, ledger))
+    violations.extend(GateViolation(*v) for v in grounding.claim_errors(judgment, ledger, cat))
+    roots = judgment.confirmed_root_causes()
+    if judgment.root_cause is not None and judgment.root_causes:
+        legacy, first = judgment.root_cause, judgment.root_causes[0]
+        if replace(legacy, id=legacy.id or "RC1") != replace(first, id=first.id or "RC1"):
+            violations.append(GateViolation("root_cause", "gate1.conflicting_roots", "新旧字段对同一根因的描述冲突"))
+    if len({r.id for r in roots}) != len(roots):
+        violations.append(GateViolation("root_causes", "gate2.duplicate_id", "根因编号必须唯一"))
+    if len(ledger.by_id()) != len(ledger.items):
+        violations.append(GateViolation("ledger.items", "gate2.duplicate_id", "台账证据编号为空或重复"))
+    if judgment.health_issues and judgment.status != "issues_found":
+        violations.append(GateViolation("health_issues", "gate1.issue_status", "当前状态不能附带巡检异常"))
+    if judgment.status != "confirmed" and roots:
+        violations.append(GateViolation("root_causes", "gate1.status", "该结论状态不能同时提交已确证根因"))
+    for ex in judgment.investigation_trace.excluded:
+        if ex.evidence_id and ex.evidence_id not in ledger.by_id():
+            violations.append(GateViolation("investigation_trace.excluded", "gate5.fake_evidence", "排除依据不存在"))
     _check_gate5_ref_authenticity(ledger, judgment, cat, violations)
 
     ok = len(violations) == 0

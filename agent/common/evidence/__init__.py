@@ -11,6 +11,7 @@ from .ledger import (
     merge_branch_results,
     parse_branch_result,
     save_ledger,
+    update_ledger,
     with_retry_count,
 )
 from .pack import ConclusionPack, build_pack, load_latest, render_trace, save_pack
@@ -52,5 +53,5 @@ __all__ = [
     "append_items", "build_critic_checklist", "build_pack", "elapsed_since_start", "from_triage_pack",
     "is_past_render_deadline", "load_latest", "load_ledger", "merge_branch_results", "needs_peer_review",
     "parse_branch_result", "render_degraded_inconclusive", "render_judgment", "render_trace",
-    "render_writing_brief", "save_ledger", "save_pack", "validate", "with_retry_count",
+    "render_writing_brief", "save_ledger", "save_pack", "validate", "update_ledger", "with_retry_count",
 ]

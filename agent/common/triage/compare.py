@@ -248,7 +248,7 @@ def collect_compare(
     out, _timed_out = io_util.run_daemon_tasks(
         jobs,
         max_workers=4,
-        timeout_s=max(1.0, float(timeout_s)),
+        timeout_s=timeout_s,
         on_error=lambda k, exc: SafeResult(script=k, ok=False, error=str(exc)[:200]),
         on_timeout=lambda k, budget: SafeResult(script=k, ok=False, skipped_reason="单项超时(%.0fs)" % budget),
     )

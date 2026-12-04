@@ -375,12 +375,7 @@ action_conditions:
     return kb
 
 
-def test_r1_04_d6_real_disk_kb_adversarial_cases(tmp_path):
-    """覆盖 S14a/S14b/M12 全部 8 个真实磁盘 KB 对抗场景。"""
-    kb = _build_real_d6_kb(tmp_path)
-    cat = kbcatalog.load(kb)
-    old_id = "S2-20240501-PAY-旧版调大random_page_cost"
-    anti_id = "S2-20250601-PAY-禁止盲调内存参数反例"
+def _d6_judge(cat):
     prof = EnvProfile(
         instance_key="pay__db",
         fingerprint=EnvFingerprint(version_raw="PostgreSQL 9.2.4 (GaussDB Kernel 505.2.1 build 123)"),
@@ -389,8 +384,8 @@ def test_r1_04_d6_real_disk_kb_adversarial_cases(tmp_path):
     ledger = EvidenceLedger(
         ledger_id="L-D6", instance_key="pay__db", env_summary="505.2.1", started_at=time.time(),
         items=(
-            EvidenceItem(id="E1", source="triage.time_model", kind="measured", summary="CPU 占比 80%", confirmed=True),
-            EvidenceItem(id="E2", source="triage.sql_delta", kind="measured", summary="全表扫描耗时 12s", confirmed=True),
+            EvidenceItem(id="E1", source="triage.time_model", kind="measured", summary="CPU 占比 80%", ts="10:02", confirmed=True),
+            EvidenceItem(id="E2", source="triage.sql_delta", kind="measured", summary="orders 过滤列缺索引，全表扫描耗时 12s", objects=("orders",), confirmed=True),
         ),
     )
 
@@ -403,9 +398,21 @@ def test_r1_04_d6_real_disk_kb_adversarial_cases(tmp_path):
                 "confirm_check": {"exists_ids": ["E2"], "time_match_ids": ["E1"], "magnitude_ids": ["E1"], "chain_closed_ids": ["E2"]},
             },
             "kb_adoption": {"precedent_matched": False, "precedent_note": "已核对"},
-            "actions": [action],
+            "actions": [{"root_cause_id": "RC1", "why": "验证替代计划", "verify": "复查扫描耗时",
+                         "risk_reason": "参数会影响其他计划", **action}],
         }
         return validate(ledger, StructuredJudgment.from_dict(data), env_profile=prof, catalog=cat)
+
+    return _judge
+
+
+def test_r1_04_d6_real_disk_kb_adversarial_cases(tmp_path):
+    """覆盖 S14a/S14b/M12 全部 8 个真实磁盘 KB 对抗场景。"""
+    kb = _build_real_d6_kb(tmp_path)
+    cat = kbcatalog.load(kb)
+    old_id = "S2-20240501-PAY-旧版调大random_page_cost"
+    anti_id = "S2-20250601-PAY-禁止盲调内存参数反例"
+    _judge = _d6_judge(cat)
 
     # ① 图边 superseded_by 案例必须拦截(S14a)
     r1 = _judge({"priority": "P1", "owner": "dba", "text": "评估调整 random_page_cost", "evidence_ids": ["E2"], "manual": True, "kb_ref_id": old_id, "kb_conditions": ["仅限夜间批量窗口"]})

@@ -72,13 +72,13 @@ def _make_ledger(
         ),
         EvidenceItem(
             id="E2", source="triage.lock_chain", kind="measured", category="lockwait",
-            metric="waiters", value=24, objects=("pid=1001", "orders"),
-            summary="根会话 pid=1001 处于 idle in transaction 阻塞 24 个会话", confirmed=True,
+            metric="waiters", value=24, baseline=0, objects=("pid=1001", "orders"),
+            summary="根会话 pid=1001 处于 idle in transaction，持有 3 个写锁（RowExclusiveLock），阻塞 24 个会话", confirmed=True,
         ),
         EvidenceItem(
             id="E3", source="triage.sql_delta", kind="measured", category="sql_delta",
             metric="db_time", value=12000, contribution_pct=35.0, objects=("sql_8899",),
-            summary="关联订单更新语句 sql_8899 耗时增幅 35%", confirmed=True,
+            summary="报表语句 sql_8899 在 orders 上全表扫描，耗时增幅 35%", ts="10:02:00", confirmed=True,
         ),
         EvidenceItem(
             id="E4", source="model.guess", kind="inferred", category="guess",
@@ -101,12 +101,47 @@ def _make_ledger(
     )
 
 
+def _confirmed_actions():
+    return [
+        {
+            "priority": "P0",
+            "owner": "dba",
+            "root_cause_id": "RC1",
+            "text": "与业务确认后由 DBA 断开阻塞根会话 pid=1001 以恢复排队写入",
+            "target": "pid=1001",
+            "why": "释放该空闲事务持有的行锁即可立即放行下游排队请求",
+            "verify": "等锁会话数回到 0",
+            "evidence_ids": ["E2"],
+            "manual": True,
+            "risk": {
+                "level": "中",
+                "lock_level": "释放 3 个写锁",
+                "est_duration": "",
+                "rollback_cost": "未提交修改回滚",
+                "replication_impact": "低",
+            },
+        },
+        {
+            "priority": "P1",
+            "owner": "app",
+            "root_cause_id": "RC1",
+            "text": "缩短 orders 更新的事务持锁时间",
+            "target": "orders",
+            "why": "缩短持锁事务可减少后续更新排队",
+            "verify": "复查更新时的锁等待",
+            "risk_reason": "调整事务边界需要回归验证",
+            "evidence_ids": ["E2"],
+            "manual": True,
+        },
+    ]
+
+
 def _valid_confirmed_dict(**overrides: Any) -> Dict[str, Any]:
     base: Dict[str, Any] = {
         "status": "confirmed",
         "root_cause": {
             "title": "订单支付批处理长事务持锁未提交引发大面积行锁阻塞",
-            "app_view": "支付回调服务在事务中调用外部 RPC 超时未提交，导致 orders 表热点行持续持锁。",
+            "app_view": "orders 的更新在排队，持锁会话的事务尚未结束。",
             "db_mechanism": "根会话 pid=1001 持有 RowExclusiveLock 并停留在 idle in transaction，导致 24 个并发更新排队等待。",
             "primary_object": "pid=1001 / orders",
             "evidence_ids": ["E1", "E2"],
@@ -121,35 +156,7 @@ def _valid_confirmed_dict(**overrides: Any) -> Dict[str, Any]:
             "precedent_matched": False,
             "precedent_note": "本地知识库无匹配历史先例",
         },
-        "actions": [
-            {
-                "priority": "P0",
-                "owner": "dba",
-                "root_cause_id": "RC1",
-                "text": "与业务确认后由 DBA 断开阻塞根会话 pid=1001 以恢复排队写入",
-                "target": "pid=1001",
-                "why": "释放该空闲事务持有的行锁即可立即放行下游排队请求",
-                "verify": "等锁会话数回到 0",
-                "evidence_ids": ["E2"],
-                "manual": True,
-                "risk": {
-                    "level": "中",
-                    "lock_level": "释放 3 个写锁",
-                    "est_duration": "5–15 秒",
-                    "rollback_cost": "未提交修改回滚",
-                    "replication_impact": "低",
-                },
-            },
-            {
-                "priority": "P1",
-                "owner": "app",
-                "root_cause_id": "RC1",
-                "text": "将外部 RPC 调用移出数据库事务边界并缩短事务持有时间",
-                "target": "payment-callback-service",
-                "evidence_ids": ["E2"],
-                "manual": True,
-            },
-        ],
+        "actions": _confirmed_actions(),
         "investigation_trace": {
             "triage_summary": "主等待类 LOCK_EVENT 78.5%",
             "branches_run": ["B1:gaussdb-lockwait"],
@@ -401,6 +408,8 @@ def test_gate3_p2_obs_switch_allowed_and_env_fact_in_p1_blocked():
     ok_p2 = _valid_confirmed_dict(actions=[
         {"priority": "P2", "owner": "ops", "text": "当前缺慢语句采集数据，需运维开启 track_stmt_stat_level 才能监控后续慢 SQL"},
     ])
+    ok_p2["actions"][0].update(root_cause_id="RC1", evidence_ids=["E2"], why="采集等待语句明细",
+                               verify="查看本次等待语句是否入库", risk_reason="跟踪会占用存储", manual=True)
     assert validate(_make_ledger(), StructuredJudgment.from_dict(ok_p2)).ok
 
     bad_env_fact = _valid_confirmed_dict(actions=[
@@ -423,6 +432,11 @@ def test_gate3_d6_norm_and_runbook_allowed_and_unknown_env_version_blocked():
         "evidence_ids": ["E3"], "manual": True,
         "kb_ref_id": "RB-MEM-001", "kb_conditions": ["仅限夜间报表会话"],
     }])
+    data["root_cause"] = {"title": "报表扫描耗时", "primary_object": "sql_8899",
+                          "db_mechanism": "全表扫描", "app_view": "报表变慢", "evidence_ids": ["E3"],
+                          "confirm_check": {k: ["E3"] for k in data["root_cause"]["confirm_check"]}}
+    data["actions"][0].update(root_cause_id="RC1", why="对照报表计划", verify="复查报表耗时",
+                              risk_reason="会影响同一会话的其他计划")
     assert validate(_make_ledger(), StructuredJudgment.from_dict(data), env_profile={"version": "505.2"}, catalog=cat).ok
     res_no_ver = validate(_make_ledger(), StructuredJudgment.from_dict(data), env_profile=None, catalog=cat)
     assert any(v.rule == "gate3.guc_d6_version_unknown" for v in res_no_ver.violations)
@@ -484,6 +498,8 @@ def test_triage_judgment_template_passes_gate_on_first_try(tmp_path, monkeypatch
     tpl["root_causes"][0]["app_view"] = "order-api 开启事务后未提交"
     tpl["root_causes"][0]["db_mechanism"] = "未提交行锁阻塞后续 UPDATE"
     tpl["actions"][0]["text"] = "请应用侧排查并重启 order-api 异常连接，需人工执行"
+    tpl["root_causes"][0]["impact"] = "后续写入等待"
+    tpl["actions"][0].update(why="释放事务持有的锁", verify="复查等锁写入", risk_reason="事务将回滚")
     jfile = tmp_path / "j.json"
     jfile.write_text(json.dumps(tpl, ensure_ascii=False), encoding="utf-8")
     assert cli_mod.main(["render", "--ledger", payload["ledger_file"], "--judgment", str(jfile)]) == 0

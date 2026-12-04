@@ -134,15 +134,15 @@ def test_peer_review_triggers_on_high_risk_p0_and_passes_after_reviewed(tmp_path
     led = EvidenceLedger(
         ledger_id="L-PR", instance_key="inst__db", env_summary="505.2", started_at=time.time(),
         items=(
-            EvidenceItem(id="E1", source="triage", kind="measured", summary="LOCK_EVENT 82%", confirmed=True),
-            EvidenceItem(id="E2", source="triage", kind="measured", summary="pid=1001 持有 80 写锁", confirmed=True),
+            EvidenceItem(id="E1", source="triage", kind="measured", summary="LOCK_EVENT 82%", ts="10:01", confirmed=True),
+            EvidenceItem(id="E2", source="triage", kind="measured", summary="pid=1001 持有 80 写锁，阻塞写入", objects=("pid=1001",), confirmed=True),
         ),
     )
     lpath = save_ledger(led)
     jdict = {
         "status": "confirmed",
         "root_cause": {
-            "title": "批量入账长事务持锁未提交",
+            "title": "批量入账长事务持锁未提交", "primary_object": "pid=1001",
             "app_view": "批处理未分批提交导致核心表行锁排队",
             "db_mechanism": "pid=1001 持 80 写锁阻塞业务更新",
             "evidence_ids": ["E1", "E2"],
@@ -152,6 +152,7 @@ def test_peer_review_triggers_on_high_risk_p0_and_passes_after_reviewed(tmp_path
         "actions": [{
             "priority": "P0", "owner": "dba", "text": "评估后终止阻塞根会话 pid=1001", "target": "pid=1001",
             "evidence_ids": ["E2"], "manual": True,
+            "root_cause_id": "RC1", "why": "释放排队写入需要的锁", "verify": "核对阻塞链是否消失",
             "risk": {"level": "高", "rollback_cost": "大规模回滚", "peer_review_required": True},
         }],
     }

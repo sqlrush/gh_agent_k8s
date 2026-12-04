@@ -9,6 +9,7 @@ import pathlib
 import stat
 import sys
 import time
+from dataclasses import replace
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -86,13 +87,13 @@ def _make_ledger(
         ),
         EvidenceItem(
             id="E2", source="triage.lock_chain", kind="measured", category="lockwait",
-            metric="waiters", value=24, objects=("pid=1001", "orders"),
-            summary="根会话 pid=1001 处于 idle in transaction 阻塞 24 个会话", confirmed=True,
+            metric="waiters", value=24, baseline=0, objects=("pid=1001", "orders"),
+            summary="根会话 pid=1001 处于 idle in transaction，持有 3 个写锁（RowExclusiveLock），阻塞 24 个会话", confirmed=True,
         ),
         EvidenceItem(
             id="E3", source="triage.sql_delta", kind="measured", category="sql_delta",
             metric="db_time", value=12000, contribution_pct=35.0, objects=("sql_8899",),
-            summary="关联订单更新语句 sql_8899 耗时增幅 35%", confirmed=True,
+            summary="报表语句 sql_8899 在 orders 上全表扫描，过滤列无索引，耗时增幅 35%", ts="10:02:00", confirmed=True,
         ),
         EvidenceItem(
             id="E4", source="model.guess", kind="inferred", category="guess",
@@ -115,12 +116,47 @@ def _make_ledger(
     )
 
 
+def _confirmed_actions():
+    return [
+        {
+            "priority": "P0",
+            "owner": "dba",
+            "root_cause_id": "RC1",
+            "text": "与业务确认后由 DBA 断开阻塞根会话 pid=1001 以恢复排队写入",
+            "target": "pid=1001",
+            "why": "释放该空闲事务持有的行锁即可立即放行下游排队请求",
+            "verify": "等锁会话数回到 0",
+            "evidence_ids": ["E2"],
+            "manual": True,
+            "risk": {
+                "level": "中",
+                "lock_level": "释放 3 个写锁",
+                "est_duration": "",
+                "rollback_cost": "未提交修改回滚",
+                "replication_impact": "低",
+            },
+        },
+        {
+            "priority": "P1",
+            "owner": "app",
+            "root_cause_id": "RC1",
+            "text": "缩短 orders 更新的事务持锁时间",
+            "target": "orders",
+            "why": "缩短持锁事务可减少后续更新排队",
+            "verify": "复查更新时的锁等待",
+            "risk_reason": "调整事务边界需要回归验证",
+            "evidence_ids": ["E2"],
+            "manual": True,
+        },
+    ]
+
+
 def _valid_confirmed_dict(**overrides: Any) -> Dict[str, Any]:
     base: Dict[str, Any] = {
         "status": "confirmed",
         "root_cause": {
             "title": "订单支付批处理长事务持锁未提交引发大面积行锁阻塞",
-            "app_view": "支付回调服务在事务中调用外部 RPC 超时未提交，导致 orders 表热点行持续持锁。",
+            "app_view": "orders 的更新在排队，持锁会话的事务尚未结束。",
             "db_mechanism": "根会话 pid=1001 持有 RowExclusiveLock 并停留在 idle in transaction，导致 24 个并发更新排队等待。",
             "primary_object": "pid=1001 / orders",
             "evidence_ids": ["E1", "E2"],
@@ -135,35 +171,7 @@ def _valid_confirmed_dict(**overrides: Any) -> Dict[str, Any]:
             "precedent_matched": False,
             "precedent_note": "本地知识库无匹配历史先例",
         },
-        "actions": [
-            {
-                "priority": "P0",
-                "owner": "dba",
-                "root_cause_id": "RC1",
-                "text": "与业务确认后由 DBA 断开阻塞根会话 pid=1001 以恢复排队写入",
-                "target": "pid=1001",
-                "why": "释放该空闲事务持有的行锁即可立即放行下游排队请求",
-                "verify": "等锁会话数回到 0",
-                "evidence_ids": ["E2"],
-                "manual": True,
-                "risk": {
-                    "level": "中",
-                    "lock_level": "释放 3 个写锁",
-                    "est_duration": "5–15 秒",
-                    "rollback_cost": "未提交修改回滚",
-                    "replication_impact": "低",
-                },
-            },
-            {
-                "priority": "P1",
-                "owner": "app",
-                "root_cause_id": "RC1",
-                "text": "将外部 RPC 调用移出数据库事务边界并缩短事务持有时间",
-                "target": "payment-callback-service",
-                "evidence_ids": ["E2"],
-                "manual": True,
-            },
-        ],
+        "actions": _confirmed_actions(),
         "investigation_trace": {
             "triage_summary": "主等待类 LOCK_EVENT 78.5%",
             "branches_run": ["B1:gaussdb-lockwait"],
@@ -330,6 +338,8 @@ def test_gate1_allows_multiple_confirmed_root_causes_and_enforces_four_condition
             {"priority": "P1", "owner": "dba", "root_cause_id": "RC2", "text": "在 orders(customer_id) 在线建索引", "evidence_ids": ["E3"], "manual": True},
         ],
     }
+    multi_ok["actions"][0].update(why="释放行锁", verify="复查写入等待", risk_reason="未提交修改会回滚")
+    multi_ok["actions"][1].update(why="减少扫描", verify="复查查询计划", risk_reason="索引占用空间")
     res_ok = validate(_make_ledger(), StructuredJudgment.from_dict(multi_ok))
     assert res_ok.ok, [v.to_dict() for v in res_ok.violations]
 
@@ -350,7 +360,14 @@ def test_gate1_secondary_cause_requires_measured_evidence_without_30pct_cap():
     ok_data = _valid_confirmed_dict(secondary_cause={
         "title": "热点订单查询索引缺失导致全表扫描", "contribution_pct": 18.0, "evidence_ids": ["E3"],
     })
-    assert validate(_make_ledger(), StructuredJudgment.from_dict(ok_data)).ok
+    # 单报一个比例仍不可确证；保留这个旧输入作为反例。
+    assert not validate(_make_ledger(), StructuredJudgment.from_dict(ok_data)).ok
+    ok_data["secondary_cause"].update(primary_object="sql_8899", app_view="报表变慢", db_mechanism="全表扫描",
+                                      confirm_check={k: ["E3"] for k in ok_data["root_cause"]["confirm_check"]})
+    ledger = _make_ledger()
+    ledger = replace(ledger, items=tuple(replace(it, contribution_pct=18.0) if it.id == "E3" else it
+                                         for it in ledger.items))
+    assert validate(ledger, StructuredJudgment.from_dict(ok_data)).ok
 
     inferred_ev = _valid_confirmed_dict(secondary_cause={
         "title": "猜测诱因", "contribution_pct": 40.0, "evidence_ids": ["E4"],
@@ -432,8 +449,9 @@ def test_gate2_rejects_missing_inferred_or_unconfirmed_evidence(bad_eid):
 def test_gate3_allows_more_than_three_linked_actions_and_blocks_bad_root_id():
     # 第十节取消 P0+P1<=3 数量死上限，只要均挂钩已确证根因并引实测证据即放行
     data = _valid_confirmed_dict(actions=[
-        {"priority": "P1", "owner": "dba", "root_cause_id": "RC1", "text": f"动作{i}", "evidence_ids": ["E2"], "manual": True}
-        for i in range(4)
+        {"priority": "P1", "owner": "dba", "root_cause_id": "RC1", "text": step, "evidence_ids": ["E2"],
+         "why": "缩短持锁时间", "verify": "复查阻塞链", "risk_reason": "需要协调应用变更", "manual": True}
+        for step in ("定位持锁请求", "核对事务边界", "补齐异常回滚", "复核等待链")
     ])
     res_ok = validate(_make_ledger(), StructuredJudgment.from_dict(data))
     assert res_ok.ok, [v.to_dict() for v in res_ok.violations]
@@ -493,6 +511,11 @@ def test_gate3_d6_unlisted_param_allowed_when_all_four_conditions_met():
             "kb_conditions": ["仅限报表批次会话", "需在业务低峰验证执行计划"],
         }
     ])
+    data["root_cause"] = {"title": "报表语句扫描耗时", "primary_object": "sql_8899",
+                          "db_mechanism": "报表执行计划扫描 orders", "app_view": "报表执行变慢",
+                          "evidence_ids": ["E3"], "confirm_check": {k: ["E3"] for k in data["root_cause"]["confirm_check"]}}
+    data["actions"][0].update(root_cause_id="RC1", target="sql_8899", why="验证替代的计划",
+                              verify="复核报表耗时", risk_reason="改变会话内其他查询的执行计划")
     res = validate(
         _make_ledger(), StructuredJudgment.from_dict(data),
         env_profile={"version": "505.2.1"}, catalog=cat, today="2026-12-04",
@@ -576,7 +599,8 @@ def test_gate3_d6_blocks_official_docset_unconfirmed_superseded_expired_version_
 
 def test_gate4_high_score_precedent_not_adopted_requires_reason():
     ledger = _make_ledger(kb_hits={
-        "precedents": [{"id": "S1-20260901-PAY-01", "conclusion": "已确认", "score": 0.82, "anti_patterns": []}],
+        "precedents": [{"id": "S1-20260901-PAY-01", "conclusion": "已确认", "score": 0.82, "anti_patterns": [],
+                        "distinguishing_evidence": "持锁会话 state=active"}],
         "rules": [], "runbooks": [], "defects": [], "docs": [],
     })
     res = validate(ledger, StructuredJudgment.from_dict(_valid_confirmed_dict()))
@@ -584,6 +608,9 @@ def test_gate4_high_score_precedent_not_adopted_requires_reason():
 
     data_ok = _valid_confirmed_dict()
     data_ok["kb_adoption"]["not_adopted_reason"] = "本例为外部 RPC 挂起所致，与先例批量作业锁冲突场景不同"
+    assert not validate(ledger, StructuredJudgment.from_dict(data_ok)).ok
+    data_ok["kb_adoption"].update(not_adopted_reason="实测持锁会话为 idle in transaction",
+                                  rejected_precedent_evidence_ids=["E2"])
     assert validate(ledger, StructuredJudgment.from_dict(data_ok)).ok
 
 
@@ -612,6 +639,8 @@ def test_gate4_anti_pattern_blocks_unless_refuted_with_measured_evidence():
         "text": "建议立即对 orders 执行 VACUUM FULL 回收空间",
         "evidence_ids": ["E2"], "manual": True,
     }]
+    data["actions"][0].update(root_cause_id="RC1", why="回收表空间", verify="核对表体积",
+                              risk_reason="维护期间会阻塞写入")
     res = validate(ledger, StructuredJudgment.from_dict(data))
     assert any(v.rule == "gate4.anti_pattern" for v in res.violations)
 
@@ -622,6 +651,9 @@ def test_gate4_anti_pattern_blocks_unless_refuted_with_measured_evidence():
         "not_adopted_reason": "当前实测已处于停机维护窗，非业务高峰",
         "rejected_precedent_evidence_ids": ["E1"],
     }
+    assert not validate(ledger, StructuredJudgment.from_dict(data)).ok
+    ledger = append_items(ledger, [EvidenceItem("", "维护记录", "当前为停机维护窗", metric="window", value="停机维护窗")])
+    data["kb_adoption"]["rejected_precedent_evidence_ids"] = [ledger.items[-1].id]
     assert validate(ledger, StructuredJudgment.from_dict(data)).ok
 
 
@@ -643,7 +675,9 @@ def test_render_confirmed_outputs_writing_brief_with_measured_numbers_and_hides_
     assert "需人工执行" in brief and "释放 3 个写锁" in brief
     assert "不要照抄本素材" in brief and "逐项标签" in brief
     assert "看排查过程" in brief
-    assert "磁盘 IO 瓶颈" not in brief  # investigation_trace 绝不进写作素材
+    body, excluded = brief.split("### 正文禁提", 1)
+    assert "磁盘 IO 瓶颈" not in body and "磁盘 IO 瓶颈" in excluded
+    assert "IO 等待占比不足 2%" not in brief  # 排查过程详情仍只在回放时展开
 
 
 def test_render_db_normal_writing_brief_contains_metrics_and_guidance():
@@ -657,7 +691,8 @@ def test_render_db_normal_writing_brief_contains_metrics_and_guidance():
         "kb_adoption": {"precedent_matched": False, "precedent_note": "无匹配先例"},
     })
     brief = render_judgment(_make_ledger(), judgment)
-    assert "数据库侧正常" in brief and "DB_TIME=12ms/s" in brief and "应用连接池" in brief
+    assert "数据库侧正常" in brief and "数据库总耗时=12ms/s" in brief and "应用连接池" in brief
+    assert "DB_TIME" not in brief
 
 
 def test_d3_retry_escalation_and_degraded_template():

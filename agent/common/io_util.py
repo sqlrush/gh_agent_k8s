@@ -12,7 +12,7 @@ import queue
 import threading
 import time
 import uuid
-from typing import Callable, Dict, Mapping, Tuple, TypeVar
+from typing import Callable, Dict, Mapping, Optional, Tuple, TypeVar
 
 T = TypeVar("T")
 
@@ -21,15 +21,16 @@ def atomic_write_0600(
     path: pathlib.Path,
     content: str,
     *,
-    dir_mode: int = 0o700,
+    dir_mode: Optional[int] = 0o700,
 ) -> pathlib.Path:
     """以 0600 权限无 TOCTOU 竞态原子写入 UTF-8 文件。"""
     target = pathlib.Path(path)
-    target.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
-    try:
-        os.chmod(target.parent, dir_mode)
-    except OSError:
-        pass
+    if dir_mode is not None:
+        target.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
+        try:
+            os.chmod(target.parent, dir_mode)
+        except OSError:
+            pass
     data = content.encode("utf-8")
     tmp = target.with_name(
         ".%s.%d.%d.%s.tmp" % (target.name, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
@@ -53,6 +54,21 @@ def atomic_write_0600(
         raise
 
 
+def _run_queued_tasks(work_q, done_q, deadline, on_error) -> None:
+    while True:
+        if time.monotonic() >= deadline:
+            return
+        try:
+            name, fn = work_q.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            val = fn()
+        except Exception as exc:  # noqa: BLE001 — 单项异常转交调用方降级
+            val = on_error(name, exc)
+        done_q.put((name, val))
+
+
 def run_daemon_tasks(
     tasks: Mapping[str, Callable[[], T]],
     *,
@@ -65,7 +81,7 @@ def run_daemon_tasks(
     items = list(tasks.items())
     if not items:
         return {}, ()
-    budget_s = max(0.05, float(timeout_s))
+    budget_s = max(0.0, float(timeout_s))
     deadline = time.monotonic() + budget_s
     worker_cnt = max(1, min(int(max_workers), len(items)))
 
@@ -74,22 +90,9 @@ def run_daemon_tasks(
     for pair in items:
         work_q.put(pair)
 
-    def _worker() -> None:
-        while True:
-            if time.monotonic() >= deadline:
-                return
-            try:
-                name, fn = work_q.get_nowait()
-            except queue.Empty:
-                return
-            try:
-                val = fn()
-            except Exception as exc:  # noqa: BLE001 — 单项异常转交调用方降级
-                val = on_error(name, exc)
-            done_q.put((name, val))
-
     for i in range(worker_cnt):
-        t = threading.Thread(target=_worker, name="gsdb-daemon-%d" % i, daemon=True)
+        t = threading.Thread(target=_run_queued_tasks, args=(work_q, done_q, deadline, on_error),
+                             name="gsdb-daemon-%d" % i, daemon=True)
         t.start()
 
     results: Dict[str, T] = {}

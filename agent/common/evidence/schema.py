@@ -116,14 +116,23 @@ class RootCause:
 
 @dataclass(frozen=True)
 class SecondaryCause:
-    """已证实的次因(硬门槛:占比 ≥30% 且全引台账实测证据)。"""
+    """旧版附加根因入口，独立成因与主列表使用相同的确证条件。"""
     title: str
     contribution_pct: Optional[float] = None
     evidence_ids: Tuple[str, ...] = ()
+    primary_object: str = ""
+    app_view: str = ""
+    db_mechanism: str = ""
+    confirm_check: ConfirmCheck = field(default_factory=ConfirmCheck)
+    id: str = ""
+
+    def as_root(self, default_id: str) -> RootCause:
+        return RootCause(self.title, self.app_view, self.db_mechanism, self.primary_object,
+                         self.evidence_ids, self.confirm_check, self.id or default_id)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "title": self.title,
+            **self.as_root(self.id).to_dict(),
             "contribution_pct": self.contribution_pct,
             "evidence_ids": list(self.evidence_ids),
         }
@@ -132,6 +141,11 @@ class SecondaryCause:
     def from_dict(cls, data: Mapping[str, Any]) -> "SecondaryCause":
         return cls(
             title=str(data.get("title") or "").strip(),
+            id=str(data.get("id") or "").strip(),
+            primary_object=str(data.get("primary_object") or "").strip(),
+            app_view=str(data.get("app_view") or "").strip(),
+            db_mechanism=str(data.get("db_mechanism") or "").strip(),
+            confirm_check=ConfirmCheck.from_dict(data.get("confirm_check")),
             contribution_pct=_opt_float(data.get("contribution_pct")),
             evidence_ids=_str_tuple(data.get("evidence_ids")),
         )
@@ -193,6 +207,12 @@ class KbAdoption:
     not_adopted_reason: str = ""
     defect_verdict: str = ""
     rejected_precedent_evidence_ids: Tuple[str, ...] = ()
+    adopted_precedent_ids: Tuple[str, ...] = ()
+
+    def matched_ids(self) -> Tuple[str, ...]:
+        if not self.precedent_matched:
+            return ()
+        return tuple(dict.fromkeys(filter(None, (self.precedent_id, *self.adopted_precedent_ids))))
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -203,19 +223,21 @@ class KbAdoption:
             "not_adopted_reason": self.not_adopted_reason,
             "defect_verdict": self.defect_verdict,
             "rejected_precedent_evidence_ids": list(self.rejected_precedent_evidence_ids),
+            **({"adopted_precedent_ids": list(self.adopted_precedent_ids)} if self.adopted_precedent_ids else {}),
         }
 
     @classmethod
     def from_dict(cls, data: Optional[Mapping[str, Any]]) -> "KbAdoption":
         d = data or {}
         return cls(
-            precedent_matched=bool(d.get("precedent_matched", False)),
+            precedent_matched=d.get("precedent_matched") is True,
             precedent_id=str(d.get("precedent_id") or "").strip(),
             precedent_note=str(d.get("precedent_note") or "").strip(),
             adopted_rule_ids=_str_tuple(d.get("adopted_rule_ids")),
             not_adopted_reason=str(d.get("not_adopted_reason") or "").strip(),
             defect_verdict=str(d.get("defect_verdict") or "").strip(),
             rejected_precedent_evidence_ids=_str_tuple(d.get("rejected_precedent_evidence_ids")),
+            adopted_precedent_ids=_str_tuple(d.get("adopted_precedent_ids")),
         )
 
 
@@ -304,7 +326,7 @@ class ActionItem:
             text=str(data.get("text") or "").strip(),
             evidence_ids=_str_tuple(data.get("evidence_ids")),
             target=str(data.get("target") or "").strip(),
-            manual=bool(data.get("manual", True)),
+            manual=data.get("manual") is True or ("manual" not in data and "需人工执行" in str(data.get("text") or "")),
             kb_ref_id=str(data.get("kb_ref_id") or "").strip(),
             kb_conditions=_str_tuple(data.get("kb_conditions")),
             risk=ActionRiskCard.from_dict(
@@ -475,7 +497,7 @@ class StructuredJudgment:
     mechanism_notes: str = ""
     followup_prompt: str = ""
 
-    def confirmed_root_causes(self) -> Tuple[RootCause, ...]:
+    def _primary_roots(self) -> Tuple[RootCause, ...]:
         """返回按影响排序的已确证核心根因列表(统一兼容 root_causes 列表与旧 root_cause 单对象),自动补齐 RC1..RCn。"""
         raw = list(self.root_causes)
         if not raw and self.root_cause is not None:
@@ -493,8 +515,14 @@ class StructuredJudgment:
                 ))
         return tuple(out)
 
+    def confirmed_root_causes(self) -> Tuple[RootCause, ...]:
+        roots = self._primary_roots()
+        if self.secondary_cause is not None:
+            return roots + (self.secondary_cause.as_root(f"RC{len(roots) + 1}"),)
+        return roots
+
     def to_dict(self) -> Dict[str, Any]:
-        roots = self.confirmed_root_causes()
+        roots = self._primary_roots()
         out: Dict[str, Any] = {
             "status": self.status,
             "root_cause": self.root_cause.to_dict() if self.root_cause else (roots[0].to_dict() if len(roots) == 1 else None),

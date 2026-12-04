@@ -30,6 +30,7 @@ from common.config import ConfigError  # noqa: E402
 from common.env_profile import store as ep_store  # noqa: E402
 from common.evidence import (  # noqa: E402
     DEFAULT_RENDER_DEADLINE_S,
+    MAX_RETRIES, GateViolation,
     EvidenceItem,
     StructuredJudgment,
     append_items,
@@ -48,7 +49,7 @@ from common.evidence import (  # noqa: E402
     save_ledger,
     save_pack,
     validate,
-    with_retry_count,
+    update_ledger, with_retry_count,
 )
 from common.grmp.safe_call import SafeResult, format_unavailable, safe_run  # noqa: E402
 from common.kb import catalog as kbcatalog  # noqa: E402
@@ -141,7 +142,8 @@ def _cmd_triage(args: argparse.Namespace) -> int:
         timeout_s=max(1.0, float(args.timeout if args.timeout is not None else 10.0)),
     )
     summary_txt = tsummary.render_triage_summary(pack)
-    ledger = from_triage_pack(pack, triage_summary=summary_txt.splitlines()[0] if summary_txt else "")
+    ledger = from_triage_pack(pack, triage_summary=summary_txt.splitlines()[0] if summary_txt else "",
+                              query_text=args.query or "")
     ledger_path = save_ledger(ledger)
     if args.format == "json":
         print(json.dumps({
@@ -163,8 +165,7 @@ def _cmd_merge_branches(args: argparse.Namespace) -> int:
         return 2
     branches = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
     before = len(ledger.items)
-    updated = merge_branch_results(ledger, branches)
-    path = save_ledger(updated)
+    updated, path = update_ledger(args.ledger, ledger, lambda current: merge_branch_results(current, branches))
     elapsed = elapsed_since_start(updated)
     remain = max(0.0, DEFAULT_RENDER_DEADLINE_S - elapsed)
     truncated = [b.branch_id for b in updated.branches[-len(branches):] if b.truncated]
@@ -198,20 +199,24 @@ def _profile_has_standby(profile: Any) -> bool:
     return False
 
 
-def _cmd_confirm(args: argparse.Namespace) -> int:
-    try:
-        ledger = load_ledger(args.ledger, instance_key=args.instance_key)
-        runner, _key, profile = _resolve_runner_and_key(args.conn, timeout=getattr(args, "timeout", None))
-    except (OSError, ConfigError, access.AccessError) as exc:
-        print("error: %s" % exc, file=sys.stderr)
-        return 2
+def _collection_budget(ledger, timeout):
+    requested = max(1.0, float(timeout if timeout is not None else 10.0))
+    if ledger is None or ledger.started_at <= 0:
+        return requested
+    return min(requested, max(0.0, DEFAULT_RENDER_DEADLINE_S - elapsed_since_start(ledger)))
 
-    new_items: List[EvidenceItem] = []
-    risks: List[Dict[str, Any]] = []
-    skipped: List[str] = []
-    past_deadline = is_past_render_deadline(ledger)
-    timeout_s = max(1.0, float(args.timeout if getattr(args, "timeout", None) is not None else 10.0))
 
+def _skip_collection(args) -> int:
+    message = "已到本次采集截止时间，请根据已有证据形成结论。"
+    if getattr(args, "format", "json") == "json":
+        print(json.dumps({"ledger_file": args.ledger, "added_evidence": [], "risks": [],
+                          "skipped": [message], "past_deadline": True}, ensure_ascii=False))
+    else:
+        print(message)
+    return 0
+
+
+def _confirm_jobs(args, runner):
     jobs: Dict[str, Callable[[], SafeResult]] = {}
     if args.pid is not None:
         jobs["clues"] = lambda: safe_run(runner, "lockwait.root_clues", {"pid": int(args.pid), "limit": 15})
@@ -226,22 +231,21 @@ def _cmd_confirm(args: argparse.Namespace) -> int:
             names_arg = ",".join(clean_tables)
             jobs["table"] = lambda: safe_run(runner, "diag.table_impact", {"names": names_arg})
 
-    res_map, _timed = io_util.run_daemon_tasks(
-        jobs,
-        max_workers=3,
-        timeout_s=timeout_s,
-        on_error=lambda k, exc: SafeResult(script=k, ok=False, error=str(exc)[:200]),
-        on_timeout=lambda k, b: SafeResult(script=k, ok=False, skipped_reason="单项超时(%.0fs)" % b),
-    )
-    skipped.extend(format_unavailable(list(res_map.values())))
+    return jobs
 
+
+def _confirm_findings(args, profile, res_map):
+    new_items: List[EvidenceItem] = []
+    risks: List[Dict[str, Any]] = []
     if "clues" in res_map and res_map["clues"].ok and res_map["clues"].rows:
         sess_row = res_map["clues"].rows[0]
         new_items.append(EvidenceItem(
             id="", source="confirm.root_clues", kind="measured", category="lockwait",
             metric="root_session", value=int(args.pid), objects=(f"pid={args.pid}",),
-            summary="阻塞根会话 pid=%d app=%s state=%s dur=%ss"
-            % (args.pid, sess_row.get("app_name") or "-", sess_row.get("state") or "-", sess_row.get("dur_sec") or 0),
+            summary="阻塞根会话 pid=%d %s" % (args.pid, " ".join(
+                f"{label}={sess_row[key]}{unit}" for key, label, unit in
+                (("app_name", "app", ""), ("state", "state", ""), ("dur_sec", "dur", "s"))
+                if sess_row.get(key) not in (None, ""))),
             confirmed=True,
         ))
     if "risk" in res_map and res_map["risk"].ok and res_map["risk"].rows:
@@ -249,8 +253,8 @@ def _cmd_confirm(args: argparse.Namespace) -> int:
         risks.append(card.to_dict())
         new_items.append(EvidenceItem(
             id="", source="confirm.xact_rollback_risk", kind="measured", category="risk",
-            metric="rollback_risk", value=card.level, objects=(f"pid={args.pid}",),
-            summary="终止会话 pid=%d 风险=%s(%s)" % (args.pid, card.level, card.rollback_cost[:64]),
+            metric="rollback_observation", value=dict(res_map["risk"].rows[0]), objects=(f"pid={args.pid}",),
+            summary="会话 pid=%d 的事务与持锁采样" % args.pid,
             confirmed=True,
         ))
     if "table" in res_map and res_map["table"].ok and res_map["table"].rows:
@@ -262,21 +266,42 @@ def _cmd_confirm(args: argparse.Namespace) -> int:
             new_items.append(EvidenceItem(
                 id="", source="confirm.table_impact", kind="measured", category="table",
                 metric="table_impact", value=row.get("total_bytes"), objects=(tname,),
-                summary="表 %s 体积=%sB 死元组=%s 外键=%s/%s %s风险=%s" % (
-                    tname, row.get("total_bytes", 0), row.get("n_dead_tup", 0),
-                    row.get("fk_in_cnt", 0), row.get("fk_out_cnt", 0), args.ddl_action, card.level,
-                ),
+                summary="表 %s %s" % (tname, "，".join(
+                    f"{label}={row[key]}" for key, label in (("total_bytes", "字节数"),
+                    ("n_dead_tup", "死元组"), ("fk_in_cnt", "引用外键数"), ("fk_out_cnt", "引用其他表的外键数"))
+                    if row.get(key) not in (None, ""))),
                 confirmed=True,
             ))
+    return new_items, risks
 
-    updated = append_items(ledger, new_items)
-    path = save_ledger(updated)
+
+def _cmd_confirm(args: argparse.Namespace) -> int:
+    try:
+        ledger = load_ledger(args.ledger, instance_key=args.instance_key)
+        timeout_s = _collection_budget(ledger, args.timeout)
+        if not timeout_s:
+            return _skip_collection(args)
+        runner, _key, profile = _resolve_runner_and_key(args.conn, timeout=timeout_s)
+    except (OSError, ValueError, ConfigError, access.AccessError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+    jobs = _confirm_jobs(args, runner)
+    timeout_s = _collection_budget(ledger, args.timeout)
+    if not timeout_s:
+        return _skip_collection(args)
+    results, _timed = io_util.run_daemon_tasks(
+        jobs, max_workers=3, timeout_s=timeout_s,
+        on_error=lambda k, exc: SafeResult(script=k, ok=False, error=str(exc)[:200]),
+        on_timeout=lambda k, b: SafeResult(script=k, ok=False, skipped_reason="单项超时(%.0fs)" % b),
+    )
+    new_items, risks = _confirm_findings(args, profile, results)
+    updated, path = update_ledger(args.ledger, ledger, lambda current: append_items(current, new_items))
     print(json.dumps({
         "ledger_file": str(path),
-        "added_evidence": [it.to_dict() for it in updated.items[len(ledger.items):]],
+        "added_evidence": [it.to_dict() for it in updated.items[-len(new_items):]] if new_items else [],
         "risks": risks,
-        "skipped": skipped,
-        "past_deadline": past_deadline,
+        "skipped": format_unavailable(list(results.values())),
+        "past_deadline": is_past_render_deadline(ledger),
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -284,15 +309,22 @@ def _cmd_confirm(args: argparse.Namespace) -> int:
 def _cmd_render(args: argparse.Namespace) -> int:
     try:
         ledger = load_ledger(args.ledger, instance_key=args.instance_key)
-        raw = _read_json_input(args.judgment)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, TypeError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
-    if not isinstance(raw, Mapping):
-        print("error: judgment JSON 必须是对象", file=sys.stderr)
+    if ledger.retry_count > MAX_RETRIES:
+        return _degrade(ledger, (), "已用完修正机会")
+    try:
+        raw = _read_json_input(args.judgment)
+        if not isinstance(raw, Mapping):
+            raise ValueError("判断必须是 JSON 对象")
+        judgment = StructuredJudgment.from_dict(raw)
+    except OSError as exc:
+        print("error: %s" % exc, file=sys.stderr)
         return 2
-
-    judgment = StructuredJudgment.from_dict(raw)
+    except (ValueError, TypeError, AttributeError):
+        violation = GateViolation("judgment", "gate1.format", "判断格式无效，请检查字段类型")
+        return _return_judgment(args, ledger, (violation,))
     profile = ep_store.load_profile(ledger.instance_key)
     cat = _load_kb_catalog(args.kb)
     res = validate(ledger, judgment, env_profile=profile, catalog=cat)
@@ -310,20 +342,29 @@ def _cmd_render(args: argparse.Namespace) -> int:
         print(md, end="")
         return 0
 
-    past_deadline = is_past_render_deadline(ledger, deadline_s=float(args.deadline))
-    if res.must_degrade or past_deadline:
-        reason = "已达 45s 渲染截止线仍未通过证据门" if past_deadline else "连续校验未通过触发 D3 降级模板"
-        md = render_degraded_inconclusive(ledger, res.violations, reason=reason)
-        pack = build_pack(ledger, md, judgment=judgment, degraded=True, degrade_reason=reason)
-        save_pack(pack)
-        mem_store.record_conclusion(ledger.instance_key, pack)
-        print(md, end="")
-        return 0
+    return _return_judgment(args, ledger, res.violations)
 
-    bumped = with_retry_count(ledger, ledger.retry_count + 1)
-    save_ledger(bumped)
-    lines = ["证据门校验未通过（第 %d 次退回，还剩 %d 次修正机会）：" % (bumped.retry_count, max(0, 2 - bumped.retry_count))]
-    for v in res.violations:
+
+def _degrade(ledger, violations, reason):
+    md = render_degraded_inconclusive(ledger, violations, reason=reason)
+    pack = build_pack(ledger, md, degraded=True, degrade_reason=reason)
+    save_pack(pack)
+    mem_store.record_conclusion(ledger.instance_key, pack)
+    print(md, end="")
+    return 0
+
+
+def _return_judgment(args, ledger, violations):
+    if is_past_render_deadline(ledger, deadline_s=float(args.deadline)):
+        return _degrade(ledger, violations, "采集时间已到")
+    attempts = MAX_RETRIES + 1
+    bumped, _ = update_ledger(args.ledger, ledger, lambda current: with_retry_count(
+        current, min(attempts, current.retry_count + 1)))
+    if bumped.retry_count >= attempts:
+        return _degrade(bumped, violations, "已用完修正机会")
+    lines = ["证据门校验未通过（第 %d 次退回，还剩 %d 次修正机会）：" % (
+        bumped.retry_count, attempts - bumped.retry_count)]
+    for v in violations:
         lines.append("- [%s] %s: %s" % (v.rule, v.field, v.message))
     print("\n".join(lines), file=sys.stderr)
     return 2
@@ -397,25 +438,31 @@ def _persist_incident(inst_key: str, payload: Mapping[str, Any]) -> pathlib.Path
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
-    try:
-        runner, _key, _profile = _resolve_runner_and_key(args.conn, timeout=args.timeout)
-    except (ConfigError, access.AccessError) as exc:
-        print("error: %s" % exc, file=sys.stderr)
-        return 2
     if args.cur_end <= args.cur_begin or args.base_end <= args.base_begin:
         print("error: 快照编号必须满足 cur_end > cur_begin 且 base_end > base_begin", file=sys.stderr)
         return 2
+    try:
+        ledger = load_ledger(args.ledger, instance_key=args.instance_key) if args.ledger else None
+        timeout = _collection_budget(ledger, args.timeout)
+        if not timeout:
+            return _skip_collection(args)
+        runner, _key, _profile = _resolve_runner_and_key(args.conn, timeout=timeout)
+    except (OSError, ValueError, ConfigError, access.AccessError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+    timeout = _collection_budget(ledger, args.timeout)
+    if not timeout:
+        return _skip_collection(args)
     report = tcompare.collect_compare(
         runner,
         cur_begin=int(args.cur_begin), cur_end=int(args.cur_end),
         base_begin=int(args.base_begin), base_end=int(args.base_end),
-        timeout_s=max(1.0, float(args.timeout if args.timeout is not None else 10.0)),
+        timeout_s=timeout,
     )
-    if args.ledger:
+    if ledger is not None:
         try:
-            led = load_ledger(args.ledger, instance_key=args.instance_key)
-            save_ledger(append_items(led, report.evidence))
-        except OSError as exc:
+            update_ledger(args.ledger, ledger, lambda current: append_items(current, report.evidence))
+        except (OSError, ValueError) as exc:
             print("warn: 追加台账失败(%s)" % exc, file=sys.stderr)
     if args.format == "json":
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
@@ -579,7 +626,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "compare": _cmd_compare,
         "emergency": _cmd_emergency,
     }
-    return dispatch[args.cmd](args)
+    try:
+        return dispatch[args.cmd](args)
+    except (OSError, ValueError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

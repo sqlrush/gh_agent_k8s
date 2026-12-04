@@ -198,6 +198,12 @@ def finding_label(f: Any) -> str:
     return f"{label} {getattr(f, 'code', '')}" + (f"({detail})" if detail else "")
 
 
+def rule_metadata(ref: Ref) -> Dict[str, Any]:
+    """保留规则原文及其来源声明的强度、适用条件。"""
+    return {k: ref.meta[k] for k in ("severity", "verification", "rule", "versions", "action_conditions")
+            if ref.meta.get(k)}
+
+
 def result_to_dict(result: Any) -> Dict[str, Any]:
     """JSON 形态(skill 的 --json 输出与 kb.py query --json 共用),随报告落盘可事后核对。"""
     return {
@@ -205,7 +211,8 @@ def result_to_dict(result: Any) -> Dict[str, Any]:
         "elapsed_ms": result.elapsed_ms,
         "items": [{
             "key": it.key, "label": it.label,
-            "clauses": [{"id": r.id, "title": r.title, "score": r.score, "source": r.source} for r in it.clauses],
+            "clauses": [{"id": r.id, "title": r.title, "score": r.score, "source": r.source,
+                         **rule_metadata(r)} for r in it.clauses],
             "cases": [{
                 "id": r.id, "title": r.title, "score": r.score, "source": r.source,
                 "conclusion": r.meta.get("conclusion"), "action": r.sections.get("处置", ""),

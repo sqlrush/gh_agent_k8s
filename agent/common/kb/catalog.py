@@ -175,7 +175,12 @@ def _case_entries(kb: pathlib.Path, topics: Sequence[kbtopics.Topic]) -> List[En
             id=c.id, type=kbtypes.CASE, title=c.title, summary=case_summary(c),
             file=c.path.relative_to(kb).as_posix(), topics=tops, topics_inferred=not declared,
             verification=c.conclusion, source=c.source, as_of=c.occurred_at, evidence=c.evidence,
-            meta={"system": c.system, "signals": list(c.signals), "occurred_at": c.occurred_at,
+            meta={"system": c.system, "signals": list(c.signals), "objects": list(c.objects),
+                  "occurred_at": c.occurred_at, "conclusion": c.conclusion,
+                  "versions": list(c.versions), "compat_mode": c.compat_mode,
+                  "dominant_wait_class": c.dominant_wait_class, "onset_shape": c.onset_shape,
+                  "anti_patterns": list(c.anti_patterns), "related_runbooks": list(c.related_runbooks),
+                  "action_conditions": list(c.action_conditions), "expires_at": c.expires_at,
                   "sections": dict(c.sections)}))
     return out
 

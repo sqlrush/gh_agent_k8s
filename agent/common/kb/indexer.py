@@ -204,7 +204,13 @@ def case_docs(cases: Sequence[kbcases.Case], kb: pathlib.Path,
                                "confidence": c.confidence, "severity": c.severity, "engine": c.engine,
                                "objects": list(c.objects), "signals": list(c.signals), "rules": list(c.rules),
                                "primary_factor": c.primary_factor, "file": str(c.path.relative_to(kb)),
-                               "topics": list(c.topics), **_superseded_meta(info_by_case.get(c.id))},
+                               "topics": list(c.topics),
+                               "versions": list(c.versions), "compat_mode": c.compat_mode,
+                               "dominant_wait_class": c.dominant_wait_class, "onset_shape": c.onset_shape,
+                               "anti_patterns": list(c.anti_patterns),
+                               "related_runbooks": list(c.related_runbooks),
+                               "action_conditions": list(c.action_conditions), "expires_at": c.expires_at,
+                               **_superseded_meta(info_by_case.get(c.id))},
                          content_hash=c.content_hash + (f":{kbsup.info_hash(info_by_case[c.id])}"
                                                         if c.id in info_by_case else ""))
         out.append((doc, chunks))

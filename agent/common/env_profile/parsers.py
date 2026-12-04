@@ -21,14 +21,16 @@ from .schema import (
 
 PARAM_GROUPS: Dict[str, Tuple[str, ...]] = {
     "memory": (
-        "max_process_memory", "shared_buffers", "work_mem",
+        "max_process_memory", "shared_buffers", "work_mem", "query_mem",
         "maintenance_work_mem", "temp_buffers", "wal_buffers",
     ),
     "connection": (
-        "max_connections", "enable_thread_pool", "thread_pool_attr", "session_timeout",
+        "max_connections", "sysadmin_reserved_connections",
+        "enable_thread_pool", "thread_pool_attr", "session_timeout",
     ),
     "autovacuum": (
-        "autovacuum", "autovacuum_max_workers", "autovacuum_naptime",
+        "autovacuum", "autovacuum_mode", "track_counts", "enable_ustore",
+        "autovacuum_max_workers", "autovacuum_naptime",
         "autovacuum_vacuum_threshold", "autovacuum_vacuum_scale_factor",
         "autovacuum_analyze_threshold", "autovacuum_analyze_scale_factor",
     ),
@@ -161,6 +163,9 @@ def parse_version_layer(
     raw_ver = fp.version_raw if fp else ""
     in_rec = fp.in_recovery if fp else False
     caps: Dict[str, bool] = {}
+    db_collates: Dict[str, str] = {}
+    db_compats: Dict[str, str] = {}
+    db_tz = ""
     if probe_res.ok:
         for r in probe_res.rows:
             item = str(r.get("item") or "").strip()
@@ -169,8 +174,16 @@ def parse_version_layer(
                 raw_ver = val
             elif item == "in_recovery":
                 in_rec = to_bool(val)
+            elif item == "timezone" and val:
+                db_tz = val
+            elif item.startswith("db_collate:") and val:
+                db_collates[item[len("db_collate:"):].lower()] = val
+            elif item.startswith("db_compat:") and val:
+                db_compats[item[len("db_compat:"):].lower()] = val.upper()
             elif item.startswith(("rel:", "col:", "func:")):
                 caps[item] = True
+    target_db = (getattr(conn, "route_db", "") or getattr(conn, "database", "") or "postgres").strip().lower()
+    target_collate = db_collates.get(target_db) or db_collates.get("postgres") or ""
     privs = AccountPrivs()
     if priv_res.ok and priv_res.rows:
         p = priv_res.rows[0]
@@ -181,7 +194,7 @@ def parse_version_layer(
             "replication": p.get("is_replication"), "can_dbe_perf": p.get("can_dbe_perf"),
             "can_snapshot": p.get("can_snapshot"), "member_of": p.get("member_of"),
         })
-    compat = str(getattr(conn, "compat", "") or "").strip().upper()
+    compat = str(getattr(conn, "compat", "") or "").strip().upper() or db_compats.get(target_db, "")
     lctn = str(getattr(conn, "lctn", "") or "").strip()
     if settings_res is not None and settings_res.ok:
         for r in settings_res.rows:
@@ -198,6 +211,7 @@ def parse_version_layer(
         lctn=lctn,
         role=role, account=privs.rolname or str(getattr(conn, "user", "") or ""),
         privs=privs, capabilities=caps, verified_on=VERIFIED_ON_NOTE,
+        db_collate=target_collate, db_timezone=db_tz,
     )
 
 
@@ -238,14 +252,17 @@ def parse_config_layer(
                 if r.get("bytes") not in (None, ""):
                     db_size = to_int(r.get("bytes"))
                 break
-    tables = tuple(
-        {
+    tables_list: List[Dict[str, Any]] = []
+    for r in (tables_res.rows if tables_res.ok else ()):
+        entry: Dict[str, Any] = {
             "schema": str(r.get("schema_name") or ""), "table": str(r.get("table_name") or ""),
             "total_bytes": to_int(r.get("total_bytes")), "n_live_tup": to_int(r.get("n_live_tup")),
             "n_dead_tup": to_int(r.get("n_dead_tup")), "reloptions": str(r.get("reloptions") or ""),
         }
-        for r in (tables_res.rows if tables_res.ok else ())
-    )
+        if "est_rows" in r and r.get("est_rows") not in (None, ""):
+            entry["est_rows"] = to_int(r.get("est_rows"))
+        tables_list.append(entry)
+    tables = tuple(tables_list)
     apps = tuple(
         {
             "datname": str(r.get("datname") or ""), "usename": str(r.get("usename") or ""),
@@ -254,9 +271,10 @@ def parse_config_layer(
         }
         for r in (apps_res.rows if apps_res.ok else ())
     )
+    repl_mode = ("primary_standby" if standbys else "single_node") if repl_res.ok else "unknown"
     return ConfigLayer(
         os_runtime=parse_os_runtime(os_res),
-        replication={"mode": "primary_standby" if standbys else "single_node", "standbys": standbys[:8], "slots": slots[:16]},
+        replication={"mode": repl_mode, "standbys": standbys[:8], "slots": slots[:16]},
         storage={"db_size_bytes": db_size, "disk_free_bytes": None},
         top_tables=tables,
         apps=apps,
@@ -313,16 +331,19 @@ def parse_monitor_layer(
                 stmt = {"rows": to_int(r.get("row_cnt")), "earliest": r.get("earliest") or "", "latest": r.get("latest") or ""}
             elif src == "gs_asp":
                 asp = {"rows": to_int(r.get("row_cnt")), "earliest": r.get("earliest") or "", "latest": r.get("latest") or ""}
-    wdr: Dict[str, Any] = {"enabled": False, "total_snaps": 0}
-    if wdr_cov_res.ok and wdr_cov_res.rows:
+    if not wdr_cov_res.ok:
+        wdr: Dict[str, Any] = {"enabled": None, "status": "unknown", "total_snaps": 0}
+    elif wdr_cov_res.rows:
         r = wdr_cov_res.rows[0]
         total = to_int(r.get("total_snaps"))
         wdr = {
-            "enabled": total > 0, "total_snaps": total,
+            "enabled": total > 0, "status": "ok", "total_snaps": total,
             "min_snap": to_int(r.get("min_snap_id")), "max_snap": to_int(r.get("max_snap_id")),
             "earliest": str(r.get("earliest_ts") or ""), "latest": str(r.get("latest_ts") or ""),
             "snaps_24h": to_int(r.get("snaps_24h")), "snaps_7d": to_int(r.get("snaps_7d")),
         }
+    else:
+        wdr = {"enabled": False, "status": "ok", "total_snaps": 0}
     baselines = compute_wdr_baselines(wdr_series_res.rows if (wdr_series_res and wdr_series_res.ok) else ())
     return MonitorLayer(wdr=wdr, statement_history=stmt, gs_asp=asp, baselines=baselines, skipped_items=tuple(skipped))
 
@@ -364,8 +385,11 @@ def format_login_summary(profile: EnvProfile, *, from_cache: bool = False) -> st
         elif cpus:
             extra_bits.append("%dC" % int(cpus))
         snaps = to_int(profile.monitor_layer.wdr.get("total_snaps", 0))
+        wdr_status = str(profile.monitor_layer.wdr.get("status") or "")
         if snaps > 0:
             extra_bits.append("WDR %d 快照" % snaps)
+        elif wdr_status == "unknown":
+            extra_bits.append("WDR 状态未知（采集降级）")
         elif profile.monitor_layer.wdr:
             extra_bits.append("WDR 未开启或无快照")
         suffix = ("（%s）" % "，".join(extra_bits)) if extra_bits else ""
@@ -376,7 +400,16 @@ def format_login_summary(profile: EnvProfile, *, from_cache: bool = False) -> st
     exp = profile.expectations
     beh_parts: List[str] = []
     if exp.sort_spill_threshold_mb is not None:
-        beh_parts.append("排序落盘线 work_mem≈%.0fMB" % exp.sort_spill_threshold_mb)
+        mb = exp.sort_spill_threshold_mb
+        if mb < 1.0:
+            mem_txt = "%.0fKB" % (mb * 1024.0)
+        elif mb == int(mb):
+            mem_txt = "%.0fMB" % mb
+        else:
+            mem_txt = "%.2fMB" % mb
+        qmem = profile.param_layer.get("query_mem")
+        qnote = ("（受 query_mem=%s 联动限制）" % qmem) if (qmem and qmem not in ("0", "0kB", "0MB")) else ""
+        beh_parts.append("排序落盘线 work_mem≈%s%s" % (mem_txt, qnote))
     if exp.conn_queue_threshold is not None:
         beh_parts.append("连接上限 %d" % exp.conn_queue_threshold)
     if exp.like_prefix_btree_usable is not None:

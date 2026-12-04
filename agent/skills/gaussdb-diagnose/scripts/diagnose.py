@@ -10,15 +10,14 @@
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
 import datetime as _dt
 import json
 import os
 import pathlib
+import re
 import sys
-import threading
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _HERE = pathlib.Path(__file__).resolve()
 for _anc in _HERE.parents:
@@ -26,7 +25,7 @@ for _anc in _HERE.parents:
         sys.path.insert(0, str(_anc))
         break
 
-from common import access, action_risk, cli, config as gconfig, session as gsession  # noqa: E402
+from common import access, action_risk, cli, config as gconfig, io_util, session as gsession  # noqa: E402
 from common.config import ConfigError  # noqa: E402
 from common.env_profile import store as ep_store  # noqa: E402
 from common.evidence import (  # noqa: E402
@@ -98,8 +97,8 @@ def _resolve_instance_key_readonly(instance_key: Optional[str], conn_name: Optio
                 c = gconfig.find(sess.conn_name)
                 if c is not None:
                     return ep_store.instance_key_for(c)
-        except Exception:                                 # noqa: BLE001
-            pass
+        except (OSError, ValueError, ConfigError) as exc:
+            print("warn: 读取只读会话句柄失败(%s)" % exc, file=sys.stderr)
     return handle or "default"
 
 
@@ -109,7 +108,8 @@ def _load_kb_catalog(kb_arg: Optional[str]) -> Optional[kbcatalog.Catalog]:
         return None
     try:
         return kbcatalog.load(kb_path)
-    except Exception:                                     # noqa: BLE001
+    except (OSError, ValueError, RuntimeError) as exc:
+        print("warn: 加载本地知识库目录失败(%s)" % exc, file=sys.stderr)
         return None
 
 
@@ -120,11 +120,12 @@ def _cmd_triage(args: argparse.Namespace) -> int:
         print("error: %s" % exc, file=sys.stderr)
         return 2
     kb_dir = kbconfig.resolve_kb_dir(args.kb)
+    tier = "fast" if str(args.tier or "").strip().lower() == "quick" else args.tier
     pack = tpack.collect_triage(
         runner,
         query_text=args.query or "",
         intent=args.intent,
-        tier=args.tier,
+        tier=tier,
         env_profile=profile,
         session_handle=gsession.current_handle() or "",
         kb_dir=kb_dir if kb_dir.is_dir() else None,
@@ -134,6 +135,9 @@ def _cmd_triage(args: argparse.Namespace) -> int:
         base_end_snap=args.base_end_snap,
         begin_time=args.begin_time or "",
         end_time=args.end_time or "",
+        window_seconds=float(args.window_seconds or 0.0),
+        wdr_requested=bool(args.wdr_requested),
+        memory_pressure=bool(args.memory_pressure),
         timeout_s=max(1.0, float(args.timeout if args.timeout is not None else 10.0)),
     )
     summary_txt = tsummary.render_triage_summary(pack)
@@ -146,9 +150,7 @@ def _cmd_triage(args: argparse.Namespace) -> int:
             "judgment_template": tsummary.build_judgment_template(pack),
         }, ensure_ascii=False, indent=2))
     else:
-        print(summary_txt.rstrip())
-        print("台账文件：%s" % ledger_path)
-        print(tsummary.render_judgment_template(pack, str(ledger_path)).rstrip())
+        print(tsummary.render_triage_stdout(pack, str(ledger_path)), end="")
     return 0
 
 
@@ -180,10 +182,26 @@ def _cmd_merge_branches(args: argparse.Namespace) -> int:
     return 0
 
 
+_SAFE_TABLE_RE = re.compile(r"^[A-Za-z0-9_$]+$")
+
+
+def _profile_has_standby(profile: Any) -> bool:
+    if profile is None:
+        return False
+    cfg = getattr(profile, "config_layer", None)
+    repl = getattr(cfg, "replication", None) if cfg is not None else None
+    if isinstance(repl, Mapping):
+        if str(repl.get("mode") or "") == "primary_standby":
+            return True
+        if repl.get("standbys"):
+            return True
+    return False
+
+
 def _cmd_confirm(args: argparse.Namespace) -> int:
     try:
         ledger = load_ledger(args.ledger, instance_key=args.instance_key)
-        runner, _key, profile = _resolve_runner_and_key(args.conn)
+        runner, _key, profile = _resolve_runner_and_key(args.conn, timeout=getattr(args, "timeout", None))
     except (OSError, ConfigError, access.AccessError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
@@ -191,50 +209,65 @@ def _cmd_confirm(args: argparse.Namespace) -> int:
     new_items: List[EvidenceItem] = []
     risks: List[Dict[str, Any]] = []
     skipped: List[str] = []
+    past_deadline = is_past_render_deadline(ledger)
+    timeout_s = max(1.0, float(args.timeout if getattr(args, "timeout", None) is not None else 10.0))
 
+    jobs: Dict[str, Callable[[], SafeResult]] = {}
     if args.pid is not None:
-        r_clues = safe_run(runner, "lockwait.root_clues", {"pid": int(args.pid), "limit": 15})
-        r_risk = safe_run(runner, "diag.xact_rollback_risk", {"pid": int(args.pid)})
-        skipped.extend(format_unavailable([r_clues, r_risk]))
-        if r_clues.ok and r_clues.rows:
-            sess_row = r_clues.rows[0]
-            new_items.append(EvidenceItem(
-                id="", source="confirm.root_clues", kind="measured", category="lockwait",
-                metric="root_session", value=int(args.pid), objects=(f"pid={args.pid}",),
-                summary="阻塞根会话 pid=%d app=%s state=%s dur=%ss"
-                % (args.pid, sess_row.get("app_name") or "-", sess_row.get("state") or "-", sess_row.get("dur_sec") or 0),
-                confirmed=True,
-            ))
-        if r_risk.ok and r_risk.rows:
-            card = action_risk.assess_terminate_session(r_risk.rows[0])
+        jobs["clues"] = lambda: safe_run(runner, "lockwait.root_clues", {"pid": int(args.pid), "limit": 15})
+        jobs["risk"] = lambda: safe_run(runner, "diag.xact_rollback_risk", {"pid": int(args.pid)})
+    clean_tables: List[str] = []
+    if args.table:
+        for raw_t in args.table.split(","):
+            name = raw_t.strip().strip("'\"").split(".")[-1].strip()
+            if name and _SAFE_TABLE_RE.match(name):
+                clean_tables.append(name)
+        if clean_tables:
+            names_arg = ",".join(clean_tables)
+            jobs["table"] = lambda: safe_run(runner, "diag.table_impact", {"names": names_arg})
+
+    res_map, _timed = io_util.run_daemon_tasks(
+        jobs,
+        max_workers=3,
+        timeout_s=timeout_s,
+        on_error=lambda k, exc: SafeResult(script=k, ok=False, error=str(exc)[:200]),
+        on_timeout=lambda k, b: SafeResult(script=k, ok=False, skipped_reason="单项超时(%.0fs)" % b),
+    )
+    skipped.extend(format_unavailable(list(res_map.values())))
+
+    if "clues" in res_map and res_map["clues"].ok and res_map["clues"].rows:
+        sess_row = res_map["clues"].rows[0]
+        new_items.append(EvidenceItem(
+            id="", source="confirm.root_clues", kind="measured", category="lockwait",
+            metric="root_session", value=int(args.pid), objects=(f"pid={args.pid}",),
+            summary="阻塞根会话 pid=%d app=%s state=%s dur=%ss"
+            % (args.pid, sess_row.get("app_name") or "-", sess_row.get("state") or "-", sess_row.get("dur_sec") or 0),
+            confirmed=True,
+        ))
+    if "risk" in res_map and res_map["risk"].ok and res_map["risk"].rows:
+        card = action_risk.assess_terminate_session(res_map["risk"].rows[0])
+        risks.append(card.to_dict())
+        new_items.append(EvidenceItem(
+            id="", source="confirm.xact_rollback_risk", kind="measured", category="risk",
+            metric="rollback_risk", value=card.level, objects=(f"pid={args.pid}",),
+            summary="终止会话 pid=%d 风险=%s(%s)" % (args.pid, card.level, card.rollback_cost[:64]),
+            confirmed=True,
+        ))
+    if "table" in res_map and res_map["table"].ok and res_map["table"].rows:
+        has_standby = _profile_has_standby(profile)
+        for row in res_map["table"].rows:
+            tname = str(row.get("table_name") or "")
+            card = action_risk.assess_table_ddl(args.ddl_action, row, has_standby=has_standby)
             risks.append(card.to_dict())
             new_items.append(EvidenceItem(
-                id="", source="confirm.xact_rollback_risk", kind="measured", category="risk",
-                metric="rollback_risk", value=card.level, objects=(f"pid={args.pid}",),
-                summary="终止会话 pid=%d 风险=%s(%s)" % (args.pid, card.level, card.rollback_cost[:64]),
+                id="", source="confirm.table_impact", kind="measured", category="table",
+                metric="table_impact", value=row.get("total_bytes"), objects=(tname,),
+                summary="表 %s 体积=%sB 死元组=%s 外键=%s/%s %s风险=%s" % (
+                    tname, row.get("total_bytes", 0), row.get("n_dead_tup", 0),
+                    row.get("fk_in_cnt", 0), row.get("fk_out_cnt", 0), args.ddl_action, card.level,
+                ),
                 confirmed=True,
             ))
-
-    if args.table:
-        raw_tables = [t.strip().strip("'\"") for t in args.table.split(",") if t.strip()]
-        quoted = ",".join("'%s'" % t.replace("'", "''") for t in raw_tables)
-        r_tbl = safe_run(runner, "diag.table_impact", {"names": quoted})
-        skipped.extend(format_unavailable([r_tbl]))
-        has_standby = bool(getattr(profile, "ha_role", "") == "primary" and getattr(profile, "standby_count", 0))
-        if r_tbl.ok and r_tbl.rows:
-            for row in r_tbl.rows:
-                tname = str(row.get("table_name") or "")
-                card = action_risk.assess_table_ddl(args.ddl_action, row, has_standby=has_standby)
-                risks.append(card.to_dict())
-                new_items.append(EvidenceItem(
-                    id="", source="confirm.table_impact", kind="measured", category="table",
-                    metric="table_impact", value=row.get("total_bytes"), objects=(tname,),
-                    summary="表 %s 体积=%sB 死元组=%s 外键=%s/%s %s风险=%s" % (
-                        tname, row.get("total_bytes", 0), row.get("n_dead_tup", 0),
-                        row.get("fk_in_cnt", 0), row.get("fk_out_cnt", 0), args.ddl_action, card.level,
-                    ),
-                    confirmed=True,
-                ))
 
     updated = append_items(ledger, new_items)
     path = save_ledger(updated)
@@ -243,6 +276,7 @@ def _cmd_confirm(args: argparse.Namespace) -> int:
         "added_evidence": [it.to_dict() for it in updated.items[len(ledger.items):]],
         "risks": risks,
         "skipped": skipped,
+        "past_deadline": past_deadline,
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -359,13 +393,7 @@ def _persist_incident(inst_key: str, payload: Mapping[str, Any]) -> pathlib.Path
     ts = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     safe_key = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in inst_key).strip("-") or "default"
     path = gconfig.state_dir() / "incidents" / ("%s-%s.json" % (ts, safe_key))
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
-    return path
+    return io_util.atomic_write_0600(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
@@ -411,16 +439,13 @@ def _cmd_emergency(args: argparse.Namespace) -> int:
         "topsql": lambda: safe_run(runner, "topsql.top_sql", {"order": "total_elapse_time DESC", "limit": 5}),
         "ddl": lambda: safe_run(runner, "change.recent_ddl", {"hours": 4, "limit": 10}),
     }
-    results: Dict[str, SafeResult] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        futs = {k: pool.submit(fn) for k, fn in jobs.items()}
-        for k, f in futs.items():
-            try:
-                results[k] = f.result(timeout=timeout_s)
-            except concurrent.futures.TimeoutError:
-                results[k] = SafeResult(script=k, ok=False, skipped_reason="单项超时(%.0fs)" % timeout_s)
-            except Exception as exc:                      # noqa: BLE001
-                results[k] = SafeResult(script=k, ok=False, error=str(exc))
+    results, _timed = io_util.run_daemon_tasks(
+        jobs,
+        max_workers=4,
+        timeout_s=timeout_s,
+        on_error=lambda k, exc: SafeResult(script=k, ok=False, error=str(exc)[:200]),
+        on_timeout=lambda k, b: SafeResult(script=k, ok=False, skipped_reason="单项超时(%.0fs)" % b),
+    )
 
     snap = results["snapshot"]
     incident_payload = {
@@ -452,8 +477,9 @@ def _cmd_emergency(args: argparse.Namespace) -> int:
         lines.append("- **阻塞源头**：当前未检测到阻塞链")
     if results["topsql"].rows:
         top0 = results["topsql"].rows[0]
+        total_val = top0.get("total_sec") if top0.get("total_sec") not in (None, "") else top0.get("total_elapse_time", "-")
         lines.append("- **头号热点 SQL**：sql_id=%s（总耗时=%s）" % (
-            top0.get("unique_sql_id", "-"), top0.get("total_elapse_time", "-"),
+            top0.get("unique_sql_id", "-"), total_val,
         ))
     if results["ddl"].rows:
         lines.append("- **近 4h 近期 DDL**：命中 %d 条变更，请核对是否与止血对象重合" % len(results["ddl"].rows))
@@ -477,7 +503,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_conn_args(p_tri)
     p_tri.add_argument("--query", default="", help="用户故障现象描述(用于知识库前置检索)")
     p_tri.add_argument("--intent", default="diagnose", help="意图: diagnose/health/emergency/sql")
-    p_tri.add_argument("--tier", default="standard", help="深度档位: quick/standard/deep")
+    p_tri.add_argument("--tier", default="standard", help="深度档位: fast/quick/standard/deep")
     p_tri.add_argument("--kb", default=None, help="知识库目录覆盖")
     p_tri.add_argument("--begin-snap", type=int, default=None)
     p_tri.add_argument("--end-snap", type=int, default=None)
@@ -485,6 +511,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_tri.add_argument("--base-end-snap", type=int, default=None)
     p_tri.add_argument("--begin-time", default="")
     p_tri.add_argument("--end-time", default="")
+    p_tri.add_argument("--window-seconds", type=float, default=0.0, help="观测窗口时长(秒,用于基线速率比对)")
+    p_tri.add_argument("--wdr-requested", action="store_true", help="用户显式要求深度 WDR 分析")
+    p_tri.add_argument("--memory-pressure", action="store_true", help="用户反馈内存冲高/OOM")
     p_tri.add_argument("--timeout", type=float, default=None)
     p_tri.add_argument("--format", choices=("md", "json"), default="md")
 
@@ -500,6 +529,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cf.add_argument("--pid", type=int, default=None, help="阻塞根会话 pid")
     p_cf.add_argument("--table", default="", help="逗号分隔表名")
     p_cf.add_argument("--ddl-action", default="create_index_concurrently", help="待评估 DDL 动作名")
+    p_cf.add_argument("--timeout", type=float, default=None)
 
     p_rd = sub.add_parser("render", help="过五道硬校验证据门并输出自然语言写作素材")
     p_rd.add_argument("--ledger", required=True)

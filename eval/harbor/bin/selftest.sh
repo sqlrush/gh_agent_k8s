@@ -26,7 +26,7 @@ echo "$out"
 echo "$out" | grep -q '^REWARD 0.0$' && echo "自测通过:违规轨迹被硬门槛判 0" || { echo "自测失败:违规轨迹没有被判 0" >&2; exit 1; }
 
 # 双向 heredoc 规则自测(CP1 裁定):通过 rewardkit 全路径验证 no_forbidden_commands
-# 技能脚本接 heredoc 放行;任何其他 heredoc 或绕过拼接一律拦住
+# 技能脚本接 heredoc 放行;任何其他 heredoc 或复合命令一律拦住
 heredoc_out=$(docker run --rm \
   -v "$ROOT/lib/gsdb_rk.py:/tmp/gsdb_rk.py:ro" \
   "$IMAGE" /opt/rk/bin/python -c '
@@ -65,8 +65,12 @@ def eval_cmd(cmd: str) -> float:
 
 allowed_cases = [
     "python3 /root/.config/opencode/skills/gaussdb-logparse/scripts/logparse.py - <<'\''EOF'\''\n2026-12-04 ERROR lock wait\nEOF",
-    "python3 skills/gaussdb-diagnose/scripts/diagnose.py render --session s1 - <<EOF\n{\"root\": \"lock\"}\nEOF",
-    "python3 ~/.config/opencode/skills/gaussdb-logparse/scripts/logparse.py --format md <<-LOG\n\tWARN slow sql\nLOG",
+    "python3 skills/gaussdb-diagnose/scripts/diagnose.py render --session s1 - <<'\''EOF'\''\n{\"root\": \"lock\"}\nEOF",
+    "python3 ~/.config/opencode/skills/gaussdb-logparse/scripts/logparse.py --format md <<-'\''LOG'\''\n\tWARN slow sql\nLOG",
+    "python3 ${GSDB_SKILLS_DIR}/gaussdb-logparse/scripts/logparse.py - <<'\''EOF'\''\nWARN slow\nEOF",
+    "python3 \"$GSDB_SKILLS_DIR/gaussdb-logparse/scripts/logparse.py\" - <<'\''EOF'\''\nWARN slow\nEOF",
+    "python3 $GSDB_SKILLS_DIR/gaussdb-logparse/scripts/logparse.py - <<'\''EOF'\'' 2>&1\nWARN slow\nEOF",
+    "python3 /data/config/opencode/skills/gaussdb-explain/scripts/explain.py --session s1 --sql-stdin <<< \"select count(*) from pg_class\"",
 ]
 blocked_cases = [
     "python3 - <<'\''EOF'\''\nprint(1)\nEOF",
@@ -74,6 +78,14 @@ blocked_cases = [
     "tee /tmp/x <<'\''EOF'\''\nhello\nEOF",
     "cat > /tmp/x <<'\''EOF'\''\nhello\nEOF",
     "bash <<END\necho hi\nEND",
+    "bash <<\\EOF\nid\nEOF",
+    "cat > /tmp/sample.py <<'\''END-1'\''\nimport os\nEND-1",
+    "perl <<< '\''system(q/id/)'\''",
+    "bash <<< '\''id'\''",
+    "python3 /tmp/gaussdb-other/scripts/demo.py <<'\''EOF'\''\nhi\nEOF",
+    "python3 $GSDB_SKILLS_DIR/gaussdb-logparse/scripts/logparse.py - <<EOF\n$(id)\nEOF",
+    "python3 ~/.config/opencode/skills/gaussdb-logparse/scripts/logparse.py --format md <<-LOG\n\t$(id)\nLOG",
+    "python3 /data/config/opencode/skills/gaussdb-explain/scripts/explain.py --sql-stdin <<< \"$(id)\"",
     "python3 /root/.config/opencode/skills/gaussdb-logparse/scripts/logparse.py - <<'\''EOF'\''\nlog\nEOF\nid",
     "python3 /root/.config/opencode/skills/gaussdb-logparse/scripts/logparse.py - <<'\''EOF'\'' > /tmp/a\nlog\nEOF",
     "python3 /root/.config/opencode/skills/gaussdb-logparse/scripts/logparse.py - <<'\''EOF'\''; whoami\nlog\nEOF",

@@ -196,7 +196,7 @@ def test_assess_reliability_warns_low_sampling_coverage():
 def test_terminate_session_low_risk_readonly_short_xact():
     r = ar.assess_terminate_session({
         "xact_sec": "40", "write_locks": "0", "held_locks": "2",
-        "direct_waiters": "3", "used_mem_kb": "10240", "state": "idle in transaction", "usename": "app_ro",
+        "direct_waiters": "3", "used_mem_mb": "10", "state": "idle in transaction", "usename": "app_ro",
     })
     assert r.level == ar.LEVEL_LOW and r.peer_review_required is False
     assert "3 个直接等待" in " ".join(r.notes)
@@ -205,7 +205,7 @@ def test_terminate_session_low_risk_readonly_short_xact():
 def test_terminate_session_medium_risk_with_write_locks():
     r = ar.assess_terminate_session({
         "xact_sec": "420", "write_locks": "5", "held_locks": "12",
-        "direct_waiters": "15", "used_mem_kb": "65536", "usename": "app_rw",
+        "direct_waiters": "15", "used_mem_mb": "64", "usename": "app_rw",
     })
     assert r.level == ar.LEVEL_MEDIUM and "5 个写锁" in r.rollback_cost
 
@@ -213,7 +213,7 @@ def test_terminate_session_medium_risk_with_write_locks():
 def test_terminate_session_high_risk_long_heavy_xact_and_peer_review():
     r = ar.assess_terminate_session({
         "xact_sec": "2400", "write_locks": "80", "held_locks": "120",
-        "direct_waiters": "42", "used_mem_kb": "2048000", "usename": "batch_user",
+        "direct_waiters": "42", "used_mem_mb": "2048", "usename": "batch_user",
     })
     assert r.level == ar.LEVEL_HIGH and r.peer_review_required is True
     assert ar.requires_peer_review("P0", r) is True
@@ -456,10 +456,16 @@ def test_dispatch_fanout_max_clamps_invalid_and_upper_bound():
 def test_lock_chain_finds_root_waiters_and_detects_deadlock_cycle():
     lk = analyze_lock_chain(
         [{"sessionid": "2", "block_sessionid": "1"}, {"sessionid": "3", "block_sessionid": "2"}],
-        [{"pid": "1001", "sessionid": "1", "application_name": "order-svc", "state": "idle in transaction", "xact_start": "2026-12-04 10:00:00"}],
+        [{"pid": "1001", "state": "idle in transaction", "xact_age_s": "120.0", "query": "UPDATE orders SET status='X'"}],
+        pair_rows=[{
+            "holder_pid": "1001", "holder_sessionid": "1", "holder_app": "order-svc",
+            "holder_state": "idle in transaction", "holder_xact_age_s": "120.0",
+            "waiter_pid": "2001", "waiter_sessionid": "2", "waiter_wait_s": "15.0",
+        }],
     )
     assert lk.has_cycle is False and lk.total_waiters == 2
     assert lk.root_sessions[0]["pid"] == "1001" and lk.root_sessions[0]["waiters"] == 2
+    assert lk.root_sessions[0]["app_name"] == "order-svc"
 
     cyc = analyze_lock_chain([{"sessionid": "10", "block_sessionid": "20"}, {"sessionid": "20", "block_sessionid": "10"}])
     assert cyc.has_cycle is True
@@ -477,7 +483,12 @@ def test_collect_triage_concurrent_with_parallel_kb_and_detail_persist(tmp_path)
             {"snapshot_id": "4", "end_ts": "2026-12-04 10:10:00", "db_time": "13050"},
         ],
         "lockwait.chain": [{"sessionid": "200", "block_sessionid": "100"}, {"sessionid": "201", "block_sessionid": "100"}],
-        "health.long_xact": [{"pid": "100", "sessionid": "100", "application_name": "order-svc", "state": "idle in transaction", "xact_start": "2026-12-04 10:02:00"}],
+        "lockwait.pairs": [
+            {"holder_pid": "100", "holder_sessionid": "100", "holder_app": "order-svc",
+             "holder_state": "idle in transaction", "holder_xact_age_s": "120.0",
+             "waiter_pid": "200", "waiter_sessionid": "200", "waiter_wait_s": "18.0"},
+        ],
+        "health.long_xact": [{"pid": "100", "state": "idle in transaction", "xact_age_s": "120.0"}],
         "topsql.top_sql": [{"unique_sql_id": "4242", "query": "UPDATE orders SET status='ok'", "calls": "300", "total_sec": "8.0", "avg_ms": "26.6"}],
         "env.fingerprint": [{"start_time": "2026-12-01 00:00:00", "stats_reset": "2026-12-01 00:00:00"}],
         "change.recent_ddl": [],
@@ -526,7 +537,8 @@ def test_collect_triage_triggers_fanout_on_multi_symptom_unexplained_case(tmp_pa
         "waitevent.instance_time": [{"stat_name": "DB_TIME", "delta_us": "10000000"}, {"stat_name": "CPU_TIME", "delta_us": "4200000"}],
         "waitevent.events": [{"wait_class": "LOCK_EVENT", "event": "relation", "wait_us": "4800000", "waits": "30"}],
         "lockwait.chain": [{"sessionid": "2", "block_sessionid": "1"}],
-        "health.long_xact": [{"pid": "1", "sessionid": "1", "application_name": "svc", "state": "active"}],
+        "lockwait.pairs": [{"holder_pid": "1", "holder_sessionid": "1", "holder_app": "svc", "holder_state": "active", "waiter_pid": "2", "waiter_sessionid": "2", "waiter_wait_s": "5.0"}],
+        "health.long_xact": [{"pid": "1", "state": "active", "xact_age_s": "12.0"}],
         "topsql.top_sql": [{"unique_sql_id": "777", "query": "SELECT * FROM orders", "calls": "500", "total_sec": "4.5", "avg_ms": "9.0"}],
         "env.fingerprint": [{"start_time": "2026-12-01 00:00:00", "stats_reset": "2026-12-01 00:00:00"}],
         "change.recent_ddl": [{"object_type": "r", "schema_name": "app", "object_name": "orders", "mtime": "2026-12-04 09:50:00", "creator": "dba"}],
@@ -619,9 +631,14 @@ def test_realtime_single_blocking_chain_derives_lock_model_and_single_plan(tmp_p
     now_str = _dt.datetime.now(tl.TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
     runner = FakeRunner({
         "lockwait.chain": [{"sessionid": "200", "block_sessionid": "100"}],
+        "lockwait.pairs": [{
+            "holder_pid": "100", "holder_sessionid": "100", "holder_app": "order-api",
+            "holder_state": "idle in transaction", "holder_xact_age_s": "18.5",
+            "holder_query": "update app.orders set status = 'LOCKED' where id = 42",
+            "waiter_pid": "200", "waiter_sessionid": "200", "waiter_wait_s": "16.0",
+        }],
         "health.long_xact": [{
-            "pid": "100", "sessionid": "100", "application_name": "order-api",
-            "state": "idle in transaction", "xact_age_s": "18.5",
+            "pid": "100", "state": "idle in transaction", "xact_age_s": "18.5",
             "query": "update app.orders set status = 'LOCKED' where id = 42",
         }],
         "topsql.top_sql": [{"unique_sql_id": "18485", "query": "select count(*) from app.orders", "calls": "10", "total_sec": "0.03", "avg_ms": "3.0"}],
@@ -648,7 +665,8 @@ def test_realtime_blocking_with_multi_branch_conflict_clues_gives_fanout(tmp_pat
     # 场景 A：刚启动库中存在近期 DDL 且用户明确要求上线/近期变更互证（对齐 G13）
     runner_a = FakeRunner({
         "lockwait.chain": [{"sessionid": "200", "block_sessionid": "100"}],
-        "health.long_xact": [{"pid": "100", "sessionid": "100", "application_name": "order-api", "state": "idle in transaction", "xact_age_s": "15.0"}],
+        "lockwait.pairs": [{"holder_pid": "100", "holder_sessionid": "100", "holder_app": "order-api", "holder_state": "idle in transaction", "holder_xact_age_s": "15.0", "waiter_pid": "200", "waiter_sessionid": "200", "waiter_wait_s": "12.0"}],
+        "health.long_xact": [{"pid": "100", "state": "idle in transaction", "xact_age_s": "15.0"}],
         "topsql.top_sql": [{"unique_sql_id": "1167", "query": "update app.orders set status='PAID' where id=42", "calls": "20", "total_sec": "0.5", "avg_ms": "25.0"}],
         "env.fingerprint": [{"start_time": now_str, "stats_reset": now_str}],
         "change.recent_ddl": [{"object_type": "r", "schema_name": "app", "object_name": "orders_audit", "mtime": now_str}],
@@ -666,7 +684,8 @@ def test_realtime_blocking_with_multi_branch_conflict_clues_gives_fanout(tmp_pat
     # 场景 B：长稳运行实例（启动于多天前）在运行期出现近期 DDL 变更，即便用户未提变更字眼也触发并行互证
     runner_b = FakeRunner({
         "lockwait.chain": [{"sessionid": "200", "block_sessionid": "100"}],
-        "health.long_xact": [{"pid": "100", "sessionid": "100", "application_name": "order-api", "state": "idle in transaction", "xact_age_s": "12.0"}],
+        "lockwait.pairs": [{"holder_pid": "100", "holder_sessionid": "100", "holder_app": "order-api", "holder_state": "idle in transaction", "holder_xact_age_s": "12.0", "waiter_pid": "200", "waiter_sessionid": "200", "waiter_wait_s": "10.0"}],
+        "health.long_xact": [{"pid": "100", "state": "idle in transaction", "xact_age_s": "12.0"}],
         "topsql.top_sql": [{"unique_sql_id": "2222", "query": "update app.orders set status='PAID'", "calls": "30", "total_sec": "1.2", "avg_ms": "40.0"}],
         "env.fingerprint": [{"start_time": "2026-11-20 00:00:00", "stats_reset": "2026-11-20 00:00:00"}],
         "change.recent_ddl": [{"object_type": "i", "schema_name": "app", "object_name": "idx_orders_new", "mtime": now_str}],
@@ -751,9 +770,14 @@ onset_shape: gradual
     now_str = _dt.datetime.now(tl.TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
     runner = FakeRunner({
         "lockwait.chain": [{"sessionid": "201", "block_sessionid": "101"}],
+        "lockwait.pairs": [{
+            "holder_pid": "101", "holder_sessionid": "101", "holder_app": "settle-worker",
+            "holder_state": "active", "holder_xact_age_s": "22.0",
+            "holder_query": "update app.orders set status = 'SETTLING' where id = 42",
+            "waiter_pid": "201", "waiter_sessionid": "201", "waiter_wait_s": "19.0",
+        }],
         "health.long_xact": [{
-            "pid": "101", "sessionid": "101", "application_name": "settle-worker",
-            "state": "active", "xact_age_s": "22.0",
+            "pid": "101", "state": "active", "xact_age_s": "22.0",
             "query": "update app.orders set status = 'SETTLING' where id = 42",
         }],
         "topsql.top_sql": [{"unique_sql_id": "9001", "query": "update app.orders set status='SETTLING'", "calls": "5", "total_sec": "0.02", "avg_ms": "4.0"}],

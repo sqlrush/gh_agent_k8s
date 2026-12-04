@@ -8,11 +8,10 @@
 """
 from __future__ import annotations
 
-import concurrent.futures
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .. import timeline as tl
+from .. import io_util, timeline as tl
 from ..grmp.safe_call import SafeResult, collect_stale_findings, format_unavailable, safe_run
 
 SUMMARY_MAX_BYTES = 1536
@@ -61,25 +60,13 @@ def _run_parallel(
     max_workers: int = 4,
     timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> Dict[str, SafeResult]:
-    out: Dict[str, SafeResult] = {}
-    if not tasks:
-        return out
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(tasks))))
-    try:
-        futs = {ex.submit(fn): name for name, fn in tasks.items()}
-        done, pending = concurrent.futures.wait(futs, timeout=timeout_s)
-        for f in done:
-            name = futs[f]
-            try:
-                out[name] = f.result()
-            except Exception as exc:                      # noqa: BLE001  单项隔离降级
-                out[name] = SafeResult(script=name, ok=False, error=str(exc)[:200])
-        for f in pending:
-            name = futs[f]
-            f.cancel()
-            out[name] = SafeResult(script=name, ok=False, skipped_reason="超时(>%.0fs)" % timeout_s)
-    finally:
-        ex.shutdown(wait=False, cancel_futures=True)
+    out, _timed_out = io_util.run_daemon_tasks(
+        tasks,
+        max_workers=max(1, min(max_workers, max(1, len(tasks)))),
+        timeout_s=timeout_s,
+        on_error=lambda name, exc: SafeResult(script=name, ok=False, error=str(exc)[:200]),
+        on_timeout=lambda name, budget: SafeResult(script=name, ok=False, skipped_reason="超时(>%.0fs)" % budget),
+    )
     return out
 
 
@@ -124,10 +111,47 @@ def _build_change_timeline(
             summary="统计/回收更新: %s" % (obj or "未知表"),
             objects=(obj,) if obj else (),
         ))
-    if diffs:
-        # config_diff 无逐条时间戳,按当前快照归并记入对象清单
-        pass
     return tl.build_timeline(events)
+
+
+def build_changes_report(
+    res: Mapping[str, SafeResult],
+    *,
+    hours: int = 24,
+    db_timezone: str = "",
+) -> ChangesReport:
+    """由已拉取的变更查询结果拼装 ChangesReport(供首诊包扁平化并发复用,避免嵌套线程池)。"""
+    fp_res = res.get("env.fingerprint")
+    fp_row = fp_res.rows[0] if (fp_res and fp_res.rows) else {}
+    start_time = str(fp_row.get("start_time") or "").strip()
+    stats_reset = str(fp_row.get("stats_reset") or "").strip()
+    ddls = res["change.recent_ddl"].rows if res.get("change.recent_ddl") and res["change.recent_ddl"].ok else ()
+    stats = res["change.recent_stats"].rows if res.get("change.recent_stats") and res["change.recent_stats"].ok else ()
+    diffs = res["change.config_diff"].rows if res.get("change.config_diff") and res["change.config_diff"].ok else ()
+
+    all_results = [v for v in res.values() if isinstance(v, SafeResult)]
+    skipped = tuple(format_unavailable(all_results))
+    stales = tuple(f.to_dict() for f in collect_stale_findings(all_results))
+    timeline = _build_change_timeline(start_time, stats_reset, ddls, stats, diffs)
+
+    st_dt = tl.parse_ts(start_time, default_tz=tl.resolve_tz(db_timezone)) if start_time else None
+    restarted = False
+    if st_dt is not None:
+        now = tl.parse_ts(tl.format_ts(st_dt.now(tl.TZ_SHANGHAI)))
+        restarted = bool(now is not None and 0.0 <= (now - st_dt).total_seconds() <= max(1, int(hours)) * 3600.0)
+
+    return ChangesReport(
+        hours=int(hours),
+        start_time=start_time,
+        stats_reset=stats_reset,
+        restarted_within_window=restarted,
+        ddl_items=ddls,
+        stats_items=stats,
+        config_diffs=diffs,
+        timeline=timeline,
+        skipped_items=skipped,
+        stale_findings=stales,
+    )
 
 
 def collect_changes(
@@ -152,30 +176,7 @@ def collect_changes(
         )
 
     res = _run_parallel(tasks, max_workers=max_workers, timeout_s=timeout_s)
-    fp_row = res["env.fingerprint"].rows[0] if res.get("env.fingerprint") and res["env.fingerprint"].rows else {}
-    start_time = str(fp_row.get("start_time") or "").strip()
-    stats_reset = str(fp_row.get("stats_reset") or "").strip()
-    ddls = res["change.recent_ddl"].rows if res.get("change.recent_ddl") and res["change.recent_ddl"].ok else ()
-    stats = res["change.recent_stats"].rows if res.get("change.recent_stats") and res["change.recent_stats"].ok else ()
-    diffs = res["change.config_diff"].rows if res.get("change.config_diff") and res["change.config_diff"].ok else ()
-
-    all_results = list(res.values())
-    skipped = tuple(format_unavailable(all_results))
-    stales = tuple(f.to_dict() for f in collect_stale_findings(all_results))
-    timeline = _build_change_timeline(start_time, stats_reset, ddls, stats, diffs)
-
-    return ChangesReport(
-        hours=int(hours),
-        start_time=start_time,
-        stats_reset=stats_reset,
-        restarted_within_window=_recent_restart(start_time, int(hours)),
-        ddl_items=ddls,
-        stats_items=stats,
-        config_diffs=diffs,
-        timeline=timeline,
-        skipped_items=skipped,
-        stale_findings=stales,
-    )
+    return build_changes_report(res, hours=int(hours))
 
 
 def _trim_utf8(text: str, max_bytes: int) -> str:

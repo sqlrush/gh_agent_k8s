@@ -106,24 +106,39 @@ def infer_candidate_branches(
     wdr_requested: bool = False,
     memory_pressure: bool = False,
     health_issue_count: int = 0,
+    begin_snap: Optional[int] = None,
+    end_snap: Optional[int] = None,
 ) -> Tuple[DispatchBranch, ...]:
-    """根据首诊信号自动推断互相独立的候选验证分支(按优先级降序)。"""
+    """根据首诊信号自动推断互相独立的候选验证分支(按优先级降序,参数与各技能 CLI 严格对齐)。"""
     sess_arg = ("--session", session_handle) if session_handle else ()
     branches: List[DispatchBranch] = []
 
     if wdr_requested:
+        has_snap = begin_snap is not None and end_snap is not None and int(begin_snap) < int(end_snap)
+        wdr_args = (
+            ("collect",) + sess_arg + ("--begin", str(int(begin_snap)), "--end", str(int(end_snap)))
+            if has_snap else ("snaps",) + sess_arg
+        )
         branches.append(DispatchBranch(
             id="B_WDR_LOAD", hypothesis="分析 WDR 负载画像与等待事件主因",
             skill="gaussdb-wdr", command="$GSDB_SKILLS_DIR/gaussdb-wdr/scripts/wdr.py",
-            args=sess_arg + ("--focus", "load_wait"),
-            question="WDR 窗口内主要负载增幅与前排等待类是什么？", est_seconds=18.0, priority=1,
+            args=wdr_args,
+            question="WDR 窗口内主要负载增幅与前排等待类是什么？", est_seconds=22.0, priority=1,
         ))
-        branches.append(DispatchBranch(
-            id="B_WDR_SQL", hypothesis="定位 WDR 窗口内元凶 SQL 与计划变化",
-            skill="gaussdb-sqltune", command="$GSDB_SKILLS_DIR/gaussdb-sqltune/scripts/sqltune.py",
-            args=sess_arg + (("--sql-id", str(top_sql_ids[0])) if top_sql_ids else ()),
-            question="头号耗资源 SQL 变慢的原因和唯一主优化方案是什么？", est_seconds=16.0, priority=2,
-        ))
+        if top_sql_ids:
+            branches.append(DispatchBranch(
+                id="B_WDR_SQL", hypothesis="定位 WDR 窗口内元凶 SQL 与计划变化",
+                skill="gaussdb-sqltune", command="$GSDB_SKILLS_DIR/gaussdb-sqltune/scripts/sqltune.py",
+                args=sess_arg + (str(top_sql_ids[0]),),
+                question="头号耗资源 SQL 变慢的原因和唯一主优化方案是什么？", est_seconds=22.0, priority=2,
+            ))
+        else:
+            branches.append(DispatchBranch(
+                id="B_WDR_SQL", hypothesis="拉取窗口内头号耗资源 SQL 排行",
+                skill="gaussdb-topsql", command="$GSDB_SKILLS_DIR/gaussdb-topsql/scripts/topsql.py",
+                args=sess_arg,
+                question="当前或窗口内耗时最高的业务 SQL 是哪几条？", est_seconds=20.0, priority=2,
+            ))
         branches.append(DispatchBranch(
             id="B_KB_NORM", hypothesis="核对本地知识库先例、已知缺陷与规范禁忌",
             skill="gaussdb-kb", command="$GSDB_SKILLS_DIR/gaussdb-kb/scripts/kb.py",
@@ -137,16 +152,16 @@ def infer_candidate_branches(
             id="B_LOCK", hypothesis="确证阻塞链唯一根会话与根事务来源",
             skill="gaussdb-lockwait", command="$GSDB_SKILLS_DIR/gaussdb-lockwait/scripts/lockwait.py",
             args=sess_arg, question="阻塞链的唯一根会话、持锁对象与等待者数量是多少？",
-            est_seconds=16.0, priority=1,
+            est_seconds=22.0, priority=1,
         ))
 
     if top_sql_ids and dominant_wait_class in ("CPU", "IO_EVENT", "LWLOCK_EVENT", "LOCK_EVENT", "OTHER", ""):
         branches.append(DispatchBranch(
             id="B_SQL", hypothesis="确证头号增量 SQL 执行计划或扫描放大根因",
             skill="gaussdb-sqltune", command="$GSDB_SKILLS_DIR/gaussdb-sqltune/scripts/sqltune.py",
-            args=sess_arg + ("--sql-id", str(top_sql_ids[0])),
+            args=sess_arg + (str(top_sql_ids[0]),),
             question="头号 SQL(%s)的执行计划最慢算子与改法是什么？" % top_sql_ids[0],
-            est_seconds=18.0, priority=2,
+            est_seconds=22.0, priority=2,
         ))
 
     if memory_pressure:
@@ -154,7 +169,7 @@ def infer_candidate_branches(
             id="B_MEM", hypothesis="确证动态内存上下文或算子落盘占用源头",
             skill="gaussdb-memanalyze", command="$GSDB_SKILLS_DIR/gaussdb-memanalyze/scripts/memanalyze.py",
             args=sess_arg, question="内存冲高来自哪个上下文与对应会话/SQL？",
-            est_seconds=18.0, priority=2,
+            est_seconds=22.0, priority=2,
         ))
 
     if has_recent_changes:
@@ -163,7 +178,7 @@ def infer_candidate_branches(
             skill="gaussdb-changes", command="$GSDB_SKILLS_DIR/gaussdb-changes/scripts/changes.py",
             args=sess_arg + ("--detail",),
             question="最近 24 小时是否有早于故障拐点的 DDL/统计/参数变更？",
-            est_seconds=15.0, priority=3,
+            est_seconds=20.0, priority=3,
         ))
 
     if has_kb_precedent and len(branches) >= 2:

@@ -13,11 +13,11 @@ import json
 import os
 import pathlib
 import re
-import threading
+import uuid
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Tuple
 
-from . import config as gconfig
+from . import config as gconfig, io_util
 
 DETAILS_DIR = "details"
 MAX_SUMMARY_BYTES = 2048
@@ -59,21 +59,16 @@ def persist_detail(
 ) -> Optional[pathlib.Path]:
     """将全量明细以 0600 权限原子落盘,滚动保留近 max_files 份。"""
     root = pathlib.Path(detail_dir) if detail_dir is not None else (gconfig.state_dir() / DETAILS_DIR / _slug(skill))
-    ts = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    name = "%s-%s.json" % (ts, _slug(instance_key))
+    ts = _dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:19]
+    name = "%s-%s-%s.json" % (ts, uuid.uuid4().hex[:4], _slug(instance_key))
     path = root / name
     try:
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(root, 0o700)
         body = (
             json.dumps(payload, ensure_ascii=False, indent=2)
             if isinstance(payload, (dict, list))
             else json.dumps({"text": str(payload)}, ensure_ascii=False, indent=2)
         ) + "\n"
-        tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
-        tmp.write_text(body, encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        tmp.replace(path)
+        io_util.atomic_write_0600(path, body)
         files = sorted(root.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
         for old in files[max(1, int(max_files)):]:
             try:
@@ -96,15 +91,10 @@ def persist_text_appendix(
 ) -> Optional[pathlib.Path]:
     """将冗长 Markdown 附录(如 WDR 全景附录)以 0600 原子落盘为 .md 文件,返回路径。"""
     root = pathlib.Path(detail_dir) if detail_dir is not None else (gconfig.state_dir() / DETAILS_DIR / _slug(skill))
-    ts = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    path = root / ("%s-%s-%s.md" % (_slug(name_prefix), ts, _slug(instance_key)))
+    ts = _dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:19]
+    path = root / ("%s-%s-%s-%s.md" % (_slug(name_prefix), ts, uuid.uuid4().hex[:4], _slug(instance_key)))
     try:
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(root, 0o700)
-        tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
-        tmp.write_text(markdown_text, encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        tmp.replace(path)
+        io_util.atomic_write_0600(path, markdown_text)
         files = sorted(root.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
         for old in files[max(1, int(max_files)):]:
             try:

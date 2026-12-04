@@ -1,6 +1,7 @@
 """主诊、变更追溯、确证风险量化与应急留证白名单查询封装(单项失败自动降级)。"""
 from __future__ import annotations
 
+import re
 from typing import Any, Sequence, Tuple
 
 from common.grmp.safe_call import SafeResult, safe_run
@@ -28,9 +29,17 @@ DIAG_SCRIPTS: Tuple[str, ...] = (
 )
 
 
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_$]+$")
+
+
 def _quote_table_names(names: Sequence[str]) -> str:
-    cleaned = [str(n).strip().replace("'", "''") for n in names if str(n).strip()]
-    return ",".join("'%s'" % n for n in cleaned)
+    """规范化表名列表为纯逗号分隔串(供 diag.table_impact 使用 string_to_array 安全匹配)。"""
+    cleaned = []
+    for raw in names:
+        item = str(raw).strip().strip("'\"").split(".")[-1].strip()
+        if item and _SAFE_IDENT_RE.match(item):
+            cleaned.append(item)
+    return ",".join(cleaned)
 
 
 def fetch_wdr_wait_series(runner: Any, begin_snap: int, end_snap: int) -> SafeResult:

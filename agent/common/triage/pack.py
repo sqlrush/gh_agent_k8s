@@ -1,16 +1,6 @@
-"""首诊包并发采集与证据台账组装 —— 单次 CLI 并发完成环境读取、本地 KB 检索与 4 块数据库快查。
-
-特性:
-  · 读 WP2 缓存环境档案(0 DB 调用);
-  · 并行执行 WP3 本地知识库检索(search_with_env:先例/规范/缺陷),不阻塞数据库采集;
-  · 并发上限由环境变量 GSDB_TRIAGE_CONCURRENCY 控制(默认 3,范围 1..6),单项 10s 超时自动降级跳过;
-  · 自动归并阻塞链根会话与死锁环、时间模型与发作形状、Top SQL 增量与计划跳变、近期变更与时间线;
-  · 输出统一证据条目 E1..En、数据可信度、停止规则评估与 single/fanout 调度计划;
-  · 全量明细原子落盘 <state_dir>/details/triage/(保留 20 份),stdout 仅输出 ≤2 KB 摘要(summary.py)。
-"""
+"""首诊包并发采集与证据台账组装 —— 并发完成环境读取、本地 KB 检索与数据库快查，输出 ≤2 KB 摘要并原子落盘明细。"""
 from __future__ import annotations
 
-import concurrent.futures
 import datetime as _dt
 import json
 import os
@@ -208,6 +198,11 @@ def analyze_lock_chain(
                 cur["lock_object"] = str(r.get("lock_object")).strip()
             if wait_s > cur["max_wait_s"]:
                 cur["max_wait_s"] = wait_s
+            waiter_id = str(r.get("waiter_sessionid") or r.get("waiter_pid") or "").strip()
+            if waiter_id:
+                cur.setdefault("waiter_waits", {})[waiter_id] = max(
+                    cur.setdefault("waiter_waits", {}).get(waiter_id, 0.0), wait_s
+                )
             wapp = str(r.get("waiter_app") or "").strip()
             if wapp and wapp not in cur["waiter_apps"]:
                 cur["waiter_apps"].append(wapp)
@@ -242,14 +237,20 @@ def analyze_lock_chain(
         qtext = str(info.get("query") or pinfo.get("holder_query") or "").strip()
         objs = _extract_sql_objects(qtext)
         lock_obj = str(pinfo.get("lock_object") or "").strip() or (objs[0] if objs else "")
+        raw_xstart = str(info.get("xact_start") or "").strip()
+        if not raw_xstart and xage > 0:
+            raw_xstart = tl.format_ts(_dt.datetime.now(tl.TZ_SHANGHAI) - _dt.timedelta(seconds=xage))
+        waiter_waits = pinfo.get("waiter_waits") or {}
+        sum_wait_s = round(sum(waiter_waits.values()), 1) if waiter_waits else round(float(pinfo.get("max_wait_s") or 0.0), 1)
         roots.append({
             "sessionid": root_id,
             "pid": str(info.get("pid") or pinfo.get("holder_pid") or root_id),
             "app_name": str(info.get("application_name") or info.get("app_name") or pinfo.get("holder_app") or ""),
             "state": str(info.get("state") or pinfo.get("holder_state") or ""),
-            "xact_start": str(info.get("xact_start") or ""),
+            "xact_start": raw_xstart,
             "xact_age_s": round(xage, 1),
             "max_wait_s": round(float(pinfo.get("max_wait_s") or 0.0), 1),
+            "sum_wait_s": sum_wait_s,
             "waiter_apps": list(pinfo.get("waiter_apps") or []),
             "lock_object": lock_obj,
             "query": qtext[:240],
@@ -270,9 +271,18 @@ def _kb_hits_from_result(res: kbquery.QueryResult) -> Dict[str, List[Dict[str, A
         return out
     item = res.items[0]
     for c in item.cases[:3]:
+        dist_ev = (
+            c.sections.get("区分证据")
+            or (c.meta.get("sections") or {}).get("区分证据")
+            or ""
+        )
         out["precedents"].append({
             "id": c.short_id, "title": c.title, "score": c.score,
             "conclusion": c.meta.get("conclusion", ""),
+            "distinguishing_evidence": str(dist_ev).strip()[:200],
+            "versions": list(c.meta.get("versions") or []) if isinstance(c.meta.get("versions"), (list, tuple)) else ([str(c.meta.get("versions"))] if c.meta.get("versions") else []),
+            "superseded": list(c.meta.get("superseded") or []),
+            "expires_at": str(c.meta.get("expires_at") or ""),
             "anti_patterns": list(c.meta.get("anti_patterns") or []),
             "related_runbooks": list(c.meta.get("related_runbooks") or []),
         })
@@ -290,13 +300,10 @@ def _kb_hits_from_result(res: kbquery.QueryResult) -> Dict[str, List[Dict[str, A
 
 def _persist_detail(instance_key: str, pack_id: str, payload: Dict[str, Any], detail_dir: Optional[pathlib.Path]) -> str:
     try:
+        from .. import io_util
         base = detail_dir or (gconfig.state_dir() / "details" / "triage")
-        base.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = base / ("%s-%s.json" % (pack_id, instance_key or "default"))
-        tmp = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        tmp.replace(path)
+        io_util.atomic_write_0600(path, json.dumps(payload, ensure_ascii=False, indent=2))
         files = sorted(base.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
         for old in files[MAX_DETAIL_FILES:]:
             try:
@@ -320,10 +327,19 @@ def _build_evidence(
         items.append(TriageEvidence(id="E%d" % (len(items) + 1), source=source, category=category, summary=summary, **kw))
 
     if tm.db_time_ms > 0 or tm.dominant_pct > 0:
-        add("triage.time_model", "time_model",
-            "主瓶颈类 %s 占 %.1f%%(DB time %.1f ms, 发作形状=%s)" % (tm.dominant_wait_class, tm.dominant_pct, tm.db_time_ms, tm.onset_shape),
-            metric="dominant_wait_pct", value=tm.dominant_pct, baseline=tm.baseline_db_ms_per_s,
-            contribution_pct=tm.dominant_pct, objects=(tm.dominant_wait_class,))
+        if tm.source_kind == "derived":
+            wait_part = ("，最长已等 %.1fs" % tm.realtime_max_wait_s) if tm.realtime_max_wait_s > 0 else ""
+            add("triage.time_model", "time_model",
+                "实时采样显示 %d/%d 个活跃会话处于锁等待（占 %.1f%%%s，发作形状=%s；无快照总耗时增量）"
+                % (tm.realtime_waiting_sessions, max(tm.realtime_active_sessions, tm.realtime_waiting_sessions),
+                   tm.dominant_pct, wait_part, tm.onset_shape),
+                metric="realtime_lock_wait_ratio_pct", value=tm.dominant_pct, baseline=tm.baseline_db_ms_per_s,
+                contribution_pct=tm.dominant_pct, objects=(tm.dominant_wait_class,))
+        else:
+            add("triage.time_model", "time_model",
+                "主瓶颈类 %s 占 %.1f%%（数据库总耗时 %.1f ms，发作形状=%s）" % (tm.dominant_wait_class, tm.dominant_pct, tm.db_time_ms, tm.onset_shape),
+                metric="dominant_wait_pct", value=tm.dominant_pct, baseline=tm.baseline_db_ms_per_s,
+                contribution_pct=tm.dominant_pct, objects=(tm.dominant_wait_class,))
     elif tm.db_normal_signal:
         add("triage.time_model", "time_model", "数据库时间模型无显著上升(处于低负载或接近基线)",
             metric="db_time_ms", value=tm.db_time_ms, baseline=tm.baseline_db_ms_per_s)
@@ -382,25 +398,25 @@ def _run_triage_tasks(
     workers: int,
     timeout_s: float,
 ) -> Tuple[Dict[str, Any], List[str]]:
-    raw_out: Dict[str, Any] = {}
+    from .. import io_util
     skipped: List[str] = []
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers + 1, len(tasks))))
-    try:
-        futs = {ex.submit(fn): name for name, fn in tasks.items()}
-        done, pending = concurrent.futures.wait(futs, timeout=timeout_s)
-        for f in done:
-            name = futs[f]
-            try:
-                raw_out[name] = f.result()
-            except Exception as exc:                      # noqa: BLE001
-                skipped.append("%s:执行异常(%s)" % (name, str(exc)[:120]))
-        for f in pending:
-            name = futs[f]
-            f.cancel()
-            skipped.append("%s:超时(>%.0fs)" % (name, timeout_s))
-    finally:
-        ex.shutdown(wait=False, cancel_futures=True)
-    return raw_out, skipped
+
+    def _on_err(name: str, exc: Exception) -> Any:
+        skipped.append("%s:执行异常(%s)" % (name, str(exc)[:120]))
+        return None
+
+    def _on_to(name: str, budget: float) -> Any:
+        skipped.append("%s:超时(>%.0fs)" % (name, budget))
+        return None
+
+    raw_out, _timed = io_util.run_daemon_tasks(
+        tasks,
+        max_workers=max(1, min(int(workers), max(1, len(tasks)))),
+        timeout_s=timeout_s,
+        on_error=_on_err,
+        on_timeout=_on_to,
+    )
+    return {k: v for k, v in raw_out.items() if v is not None}, skipped
 
 
 _SQL_TABLE_RE = re.compile(
@@ -455,7 +471,6 @@ def _extract_triage_kb_features(
 
     if locks.root_sessions or locks.has_cycle:
         _add(signals, "锁阻塞")
-        _add(signals, "锁等待")
         _add(signals, "行锁")
         if locks.has_cycle:
             _add(signals, "死锁")
@@ -531,14 +546,39 @@ def _has_lock_conflict_signals(
             return True
         if chg.has_changes and _CHANGE_CORROBORATION_RE.search(query_text or ""):
             return True
-        # 运行期(非刚启动初始化)出现近期 DDL 变更,属于真实冲突线索
+        # 仅当近期 DDL 与当前阻塞/热点对象存在交集(或无对象上下文时)才判为真实冲突线索,避免无关表 DDL 误触 fanout
         freshly_booted = (
             chg.restarted_within_window
             and rel.stats_age_hours is not None
             and rel.stats_age_hours < 0.5
         )
         if chg.ddl_items and not freshly_booted:
-            return True
+            hot_objs: set = set()
+            for r in locks.root_sessions:
+                for tok in (str(r.get("lock_object") or ""), *_extract_sql_objects(str(r.get("query") or ""))):
+                    low = tok.strip().lower()
+                    if low:
+                        hot_objs.add(low)
+                        if "." in low:
+                            hot_objs.add(low.split(".", 1)[1])
+            for s in biz_sqls[:2]:
+                for tok in _extract_sql_objects(s.query_sample):
+                    hot_objs.add(tok.lower())
+            ddl_overlaps = False
+            for drow in chg.ddl_items:
+                dname = str(drow.get("object_name") or "").strip().lower()
+                dschema = str(drow.get("schema_name") or "").strip().lower()
+                dfq = f"{dschema}.{dname}" if dschema and dname else dname
+                if (
+                    not hot_objs
+                    or (dname and dname in hot_objs)
+                    or (dfq and dfq in hot_objs)
+                    or (dname and any(len(h) >= 4 and h in dname for h in hot_objs))
+                ):
+                    ddl_overlaps = True
+                    break
+            if ddl_overlaps:
+                return True
     return False
 
 
@@ -560,13 +600,14 @@ def _build_triage_tasks(
         "lockwait.pairs": lambda: safe_run(runner, "lockwait.pairs", {"limit": 20}),
         "health.long_xact": lambda: safe_run(runner, "health.long_xact", {"limit": 20}),
         "topsql.top_sql": lambda: safe_run(runner, "topsql.top_sql", {"order": "total_elapse_time DESC", "limit": 15}),
-        "changes": lambda: tchanges.collect_changes(
-            runner, hours=24, limit=30,
-            begin_snap=begin_snap if has_snap else None,
-            end_snap=end_snap if has_snap else None,
-            max_workers=min(3, workers), timeout_s=timeout_s,
-        ),
+        "env.fingerprint": lambda: safe_run(runner, "env.fingerprint"),
+        "change.recent_ddl": lambda: safe_run(runner, "change.recent_ddl", {"hours": 24, "limit": 30}),
+        "change.recent_stats": lambda: safe_run(runner, "change.recent_stats", {"hours": 24, "limit": 30}),
     }
+    if has_snap:
+        tasks["change.config_diff"] = lambda: safe_run(
+            runner, "change.config_diff", {"begin_snap": int(begin_snap), "end_snap": int(end_snap)},
+        )
     if has_snap:
         tasks["waitevent.instance_time"] = lambda: safe_run(runner, "waitevent.instance_time", {"b": int(begin_snap), "e": int(end_snap)})
         tasks["waitevent.events"] = lambda: safe_run(runner, "waitevent.events", {"b": int(begin_snap), "e": int(end_snap), "top": 15})
@@ -617,23 +658,43 @@ def collect_triage(
         base_end_snap=base_end_snap, begin_time=begin_time, end_time=end_time,
         workers=workers, timeout_s=timeout_s,
     )
+    # 若用户已提供查询文本且本地 KB 存在,将其与 DB 快查放进同一并发池并行启动
+    if (query_text or "").strip() and (kb_dir is None or pathlib.Path(kb_dir).is_dir()):
+        init_ctx = kbenv.EnvQueryContext.from_env_profile(env_profile) if env_profile is not None else kbenv.EnvQueryContext()
+        tasks["_kb_initial"] = lambda: kbquery.search_with_env(
+            (query_text or "").strip(), init_ctx, kb_dir=kb_dir, purpose="triage", free_text=True,
+        )
     raw_out, skipped = _run_triage_tasks(tasks, workers=workers, timeout_s=timeout_s)
 
-    safe_results = [v for v in raw_out.values() if isinstance(v, SafeResult)]
+    db_tz = str(getattr(getattr(env_profile, "version_layer", None), "db_timezone", "") or "")
+    chg_keys = ("env.fingerprint", "change.recent_ddl", "change.recent_stats", "change.config_diff")
+    chg_map = {k: raw_out[k] for k in chg_keys if isinstance(raw_out.get(k), SafeResult)}
+    chg = tchanges.build_changes_report(chg_map, hours=24, db_timezone=db_tz) if chg_map else None
+
+    safe_results = [v for k, v in raw_out.items() if k not in chg_keys and isinstance(v, SafeResult)]
     skipped.extend(format_unavailable(safe_results))
     stales = [f.to_dict() for f in collect_stale_findings(safe_results)]
     rows = lambda name: raw_out[name].rows if isinstance(raw_out.get(name), SafeResult) and raw_out[name].ok else ()
-    chg = raw_out.get("changes") if isinstance(raw_out.get("changes"), tchanges.ChangesReport) else None
     if chg is not None:
         skipped.extend(chg.skipped_items)
         stales.extend(chg.stale_findings)
 
-    locks = analyze_lock_chain(rows("lockwait.chain"), rows("health.long_xact"), rows("lockwait.pairs"))
+    long_xact_rows = rows("health.long_xact")
+    locks = analyze_lock_chain(rows("lockwait.chain"), long_xact_rows, rows("lockwait.pairs"))
     tm = tmodel.analyze_time_model(
         rows("waitevent.instance_time"), rows("waitevent.events"), rows("env.wdr_load_series"),
         window_seconds=window_seconds, baseline_db_ms_per_s=_baseline_db_rate(env_profile),
     )
+    active_pids = {
+        str(r.get("pid") or r.get("sessionid") or "").strip()
+        for r in long_xact_rows
+        if str(r.get("state") or "").strip().lower() == "active"
+    }
+    waiter_pids = {str(r.get("sessionid") or "").strip() for r in rows("lockwait.chain") if r.get("sessionid")}
+    active_cnt = len({p for p in (active_pids | waiter_pids) if p})
     max_root_age = max((float(r.get("xact_age_s") or 0.0) for r in locks.root_sessions), default=0.0)
+    sum_wait_s = sum(float(r.get("sum_wait_s") or 0.0) for r in locks.root_sessions)
+    max_wait_s = max((float(r.get("max_wait_s") or 0.0) for r in locks.root_sessions), default=0.0)
     tm = tmodel.derive_realtime_time_model(
         tm,
         lock_edge_count=locks.edge_count,
@@ -641,28 +702,34 @@ def collect_triage(
         total_waiters=locks.total_waiters,
         has_cycle=locks.has_cycle,
         root_xact_age_s=max_root_age,
+        active_sessions=active_cnt,
+        waiter_sum_wait_s=sum_wait_s,
+        waiter_max_wait_s=max_wait_s,
     )
     sqls = tsql.analyze_sql_deltas(rows("diag.sql_baseline_compare"), rows("diag.sql_plan_drift"), rows("topsql.top_sql"))
 
-    # 结合首诊实测证据特征(主等待类、阻塞链、根会话状态、涉及对象、版本)执行本地 KB 检索
+    # 若实测 DB 抽出了结构化特征,结合特征补充检索(复用并发初查结果或按特征精排)
     kb_feats = _extract_triage_kb_features(tm, locks, sqls, chg)
-    if env_profile is not None:
-        kb_ctx = kbenv.EnvQueryContext.from_env_profile(env_profile, **kb_feats)
-    else:
-        kb_ctx = kbenv.EnvQueryContext(**kb_feats)
-    effective_q = (query_text or "").strip() or " ".join(kb_feats["signals"]) or "数据库 性能 慢 阻塞"
-    try:
-        kb_res = kbquery.search_with_env(effective_q, kb_ctx, kb_dir=kb_dir, purpose="triage", free_text=True)
-    except Exception as exc:                              # noqa: BLE001
-        kb_res = None
-        skipped.append("kb:执行异常(%s)" % str(exc)[:120])
-    kb_hits = _kb_hits_from_result(kb_res) if kb_res is not None else {"precedents": [], "rules": [], "runbooks": [], "defects": [], "docs": []}
+    has_db_feats = any(kb_feats.values())
+    kb_res = raw_out.get("_kb_initial")
+    if has_db_feats or kb_res is None:
+        if env_profile is not None:
+            kb_ctx = kbenv.EnvQueryContext.from_env_profile(env_profile, **kb_feats)
+        else:
+            kb_ctx = kbenv.EnvQueryContext(**kb_feats)
+        effective_q = (query_text or "").strip() or " ".join(kb_feats["signals"]) or "数据库 性能 慢 阻塞"
+        try:
+            kb_res = kbquery.search_with_env(effective_q, kb_ctx, kb_dir=kb_dir, purpose="triage", free_text=True)
+        except Exception as exc:                              # noqa: BLE001
+            skipped.append("kb:执行异常(%s)" % str(exc)[:120])
+    kb_hits = _kb_hits_from_result(kb_res) if isinstance(kb_res, kbquery.QueryResult) else {"precedents": [], "rules": [], "runbooks": [], "defects": [], "docs": []}
 
     fp = getattr(env_profile, "fingerprint", None)
     rel = tl.assess_reliability(
         start_time=(chg.start_time if chg and chg.start_time else getattr(fp, "start_time", "")),
         stats_reset_at=(chg.stats_reset if chg and chg.stats_reset else getattr(fp, "stats_reset", "")),
         eval_begin=begin_time, eval_end=end_time,
+        db_timezone=db_tz,
     )
     if tm.crosses_restart and not rel.crosses_restart:
         rel = tl.ReliabilityInfo(
@@ -691,7 +758,7 @@ def collect_triage(
         (tm.dominant_wait_class == "LOCK_EVENT" and locks.root_sessions
          and tm.dominant_pct >= tbudget.EXPLAINED_SHARE_THRESHOLD and not lock_conflict)
         or (biz_sqls and biz_sqls[0].delta_share_pct >= tbudget.EXPLAINED_SHARE_THRESHOLD
-            and (biz_sqls[0].plan_drifted or biz_sqls[0].driver in ("calls_surge", "per_call_slower", "both", "new_sql")))
+            and (biz_sqls[0].plan_drifted or biz_sqls[0].driver in ("calls_surge", "both", "new_sql")))
     )
     elapsed_s = time.monotonic() - started_mono
     stop = tbudget.evaluate_stop_rules(
@@ -707,6 +774,7 @@ def collect_triage(
             top_sql_ids=tuple(s.sql_id for s in biz_sqls[:2] if s.sql_id),
             has_recent_changes=bool(chg and chg.has_changes), has_kb_precedent=bool(kb_hits.get("precedents")),
             wdr_requested=wdr_requested, memory_pressure=memory_pressure,
+            begin_snap=begin_snap, end_snap=end_snap,
         ),
     )
     pack_id = _dt.datetime.now(tl.TZ_SHANGHAI).strftime("%Y%m%d-%H%M%S")

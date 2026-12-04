@@ -7,7 +7,7 @@ readonly: true
 params:
   - key: names
     type: STRING
-    description: 逗号分隔的带单引号表名清单,例如 'orders','customers'
+    description: 逗号分隔的表名清单,例如 orders,customers
 sql: |
   SELECT n.nspname::text AS schema_name,
          c.relname::text AS table_name,
@@ -32,6 +32,7 @@ sql: |
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
     LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
-   WHERE c.relname IN ({{names}})
+   WHERE c.relname = ANY(string_to_array('{{names}}', ','))
      AND c.relkind IN ('r', 'p')
-     AND n.nspname NOT IN ('pg_catalog','information_schema','dbe_perf','snapshot');
+     AND n.nspname NOT IN ('pg_catalog','information_schema','dbe_perf','snapshot')
+   LIMIT 100;

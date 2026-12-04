@@ -95,16 +95,17 @@ class _FakeRunner:
 
 def test_compare_compute_and_collect_and_cli(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("GSDB_HOME", str(tmp_path))
+    # 使用真实白名单 SQL 输出列(db_time 微秒、wait_type/total_wait_us、param_name)
     runner = _FakeRunner({
-        "load_10": [{"db_time_ms": 1000.0}],
-        "load_20": [{"db_time_ms": 4500.0}],
-        "wait_10": [{"wait_class": "LOCK_EVENT", "wait_time_ms": 100.0}],
-        "wait_20": [{"wait_class": "LOCK_EVENT", "wait_time_ms": 3200.0}],
+        "load_10": [{"snapshot_id": 10, "end_ts": "2026-12-04 09:00:00", "db_time": 1000000}],
+        "load_20": [{"snapshot_id": 20, "end_ts": "2026-12-04 10:00:00", "db_time": 4500000}],
+        "wait_10": [{"wait_type": "LOCK_EVENT", "event": "transactionid", "total_wait_us": 100000}],
+        "wait_20": [{"wait_type": "LOCK_EVENT", "event": "transactionid", "total_wait_us": 3200000}],
         "diag.sql_baseline_compare": [{
-            "unique_sql_id": "9901", "cur_calls": 500, "base_calls": 100,
-            "cur_db_ms": 3500.0, "base_db_ms": 200.0, "query": "UPDATE orders SET status=1 WHERE id=?",
+            "sql_id": "9901", "cur_calls": 500, "base_calls": 100,
+            "cur_db_ms": 3500.0, "base_db_ms": 200.0, "query_sample": "UPDATE orders SET status=1 WHERE id=?",
         }],
-        "change.config_diff": [{"name": "work_mem", "old_val": "64MB", "new_val": "16MB"}],
+        "change.config_diff": [{"param_name": "work_mem", "old_val": "64MB", "new_val": "16MB"}],
     })
     rep = tcompare.collect_compare(runner, cur_begin=20, cur_end=21, base_begin=10, base_end=11)
     assert rep.db_time_delta_ms == pytest.approx(3500.0)

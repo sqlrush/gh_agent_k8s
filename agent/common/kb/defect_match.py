@@ -171,7 +171,9 @@ def _load_defect_entries(kb_dir: Optional[pathlib.Path], catalog: Optional[kbcat
         return ()
     try:
         return kbcat.load(root, with_docsets=False).of_type("defect")
-    except Exception:                                     # noqa: BLE001  本地缺陷匹配永不阻断主流程
+    except (OSError, ValueError, RuntimeError) as exc:
+        import sys as _sys
+        print("warn: 本地缺陷目录加载失败(%s)" % exc, file=_sys.stderr)
         return ()
 
 

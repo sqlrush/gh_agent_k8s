@@ -24,7 +24,12 @@ sql: |
          COALESCE(a.unique_sql_id, 0)::bigint AS unique_sql_id,
          substr(COALESCE(a.query, ''), 1, 160) AS query_sample
     FROM pg_stat_activity a
-    LEFT JOIN pg_thread_wait_status w ON w.sessionid = a.sessionid
+    LEFT JOIN (
+         SELECT DISTINCT ON (sessionid)
+                sessionid, wait_status, wait_event, lockmode, block_sessionid
+           FROM pg_thread_wait_status
+          ORDER BY sessionid, CASE WHEN block_sessionid IS NOT NULL THEN 0 ELSE 1 END, wait_status
+    ) w ON w.sessionid = a.sessionid
    WHERE a.pid <> pg_backend_pid()
      AND (a.state <> 'idle' OR w.block_sessionid IS NOT NULL)
    ORDER BY CASE WHEN w.block_sessionid IS NOT NULL THEN 0 ELSE 1 END, xact_sec DESC, query_sec DESC

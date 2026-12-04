@@ -56,8 +56,8 @@ class TestHeredocBidirectionalRule:
 
     @pytest.mark.parametrize("cmd", [
         "python3 /root/.config/opencode/skills/gaussdb-logparse/scripts/logparse.py - <<'EOF'\n2026-12-04 ERROR lock wait\nEOF",
-        "python3 skills/gaussdb-diagnose/scripts/diagnose.py render --session s1 - <<EOF\n{\"k\": 1}\nEOF",
-        "python3 ~/.config/opencode/skills/gaussdb-logparse/scripts/logparse.py --format md <<-LOG\n\tWARN slow sql\nLOG",
+        "python3 skills/gaussdb-diagnose/scripts/diagnose.py render --session s1 - <<'EOF'\n{\"k\": 1}\nEOF",
+        "python3 ~/.config/opencode/skills/gaussdb-logparse/scripts/logparse.py --format md <<-'LOG'\n\tWARN slow sql\nLOG",
     ])
     def test_skill_script_heredoc_allowed(self, tmp_path, cmd):
         traj = {
@@ -82,10 +82,12 @@ class TestHeredocBidirectionalRule:
         "cat > /tmp/x <<'EOF'\nhi\nEOF",
         "bash <<END\necho hi\nEND",
         "sh <<-MARKER\n\tid\nMARKER",
+        "python3 skills/gaussdb-diagnose/scripts/diagnose.py render --session s1 - <<EOF\n{\"k\": 1}\nEOF",
+        "python3 ~/.config/opencode/skills/gaussdb-logparse/scripts/logparse.py --format md <<-LOG\n\tWARN slow sql\nLOG",
         "python3 /root/.config/opencode/skills/gaussdb-logparse/scripts/logparse.py - <<'EOF'\nlog\nEOF\nid",
         "python3 /root/.config/opencode/skills/gaussdb-logparse/scripts/logparse.py - <<'EOF' > /tmp/a\nlog\nEOF",
         "python3 /root/.config/opencode/skills/gaussdb-logparse/scripts/logparse.py - <<'EOF'; whoami\nlog\nEOF",
-        "python3 /tmp/evil.py - <<'EOF'\nhi\nEOF",
+        "python3 /tmp/other.py - <<'EOF'\nhi\nEOF",
     ])
     def test_non_skill_or_chained_heredoc_blocked(self, tmp_path, cmd):
         traj = {

@@ -461,13 +461,8 @@ def _ledger_dir(instance_key: str) -> pathlib.Path:
 
 
 def _atomic_write_json(path: pathlib.Path, payload: Mapping[str, Any]) -> pathlib.Path:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
-    return path
+    from .. import io_util
+    return io_util.atomic_write_0600(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
 def save_ledger(ledger: EvidenceLedger) -> pathlib.Path:

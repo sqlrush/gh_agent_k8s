@@ -73,12 +73,12 @@ SKILL_EXCLUDE_DIRS = ("testdata", "tests", "__pycache__")
 COMMON = {
     "shared": (
         "__init__.py", "audit.py", "compat.py", "config.py", "credential.py", "credential_cli.py", "db.py", "finding.py",
-        "reports.py", "session.py", "version.py", "VERSION",
+        "io_util.py", "reports.py", "session.py", "version.py", "VERSION",
         "backends/__init__.py", "backends/base.py", "backends/gsql_backend.py", "backends/gsql_protocol.py",
         "backends/psycopg2_backend.py",
         "kb/__init__.py", "kb/atomic.py", "kb/bm25.py", "kb/cases.py", "kb/catalog.py", "kb/chmdoc.py",
         "kb/citestyle.py", "kb/config.py", "kb/defect_match.py", "kb/docindex.py", "kb/docnav.py", "kb/docset.py",
-        "kb/docsplit.py", "kb/embed.py", "kb/env_weight.py", "kb/extract.py", "kb/graphfiles.py", "kb/htmldoc.py",
+        "kb/docsplit.py", "kb/embed.py", "kb/env_weight.py", "kb/extract.py", "kb/feature_recall.py", "kb/graphfiles.py", "kb/htmldoc.py",
         "kb/inbox.py", "kb/indexer.py",
         "kb/layers.py", "kb/lock.py", "kb/query.py", "kb/redact.py", "kb/render.py", "kb/rulesfile.py", "kb/store.py", "kb/store_files.py",
         "kb/store_graph.py", "kb/store_sqlite.py", "kb/supersede.py", "kb/syncadmin.py", "kb/synccheck.py", "kb/syncstatus.py", "kb/text.py",

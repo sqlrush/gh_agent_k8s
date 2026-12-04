@@ -1,18 +1,20 @@
 """环境档案本地缓存存储(<state_dir>/env_profiles/<instance_key>.json, 0600 原子写入)。"""
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import pathlib
 import re
 from typing import Optional
 
-from .. import session
+from .. import io_util, session
 from ..config import Connection, state_dir
 from .schema import SCHEMA_VERSION, EnvFingerprint, EnvProfile
 
 _DIRNAME = "env_profiles"
 _SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+DEFAULT_PROFILE_TTL_S = 86400.0
 
 
 def _writable() -> bool:
@@ -59,13 +61,9 @@ def save_profile(profile: EnvProfile) -> Optional[pathlib.Path]:
         return None
     path = profile_path(profile.instance_key)
     try:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(path.parent, 0o700)
-        tmp = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))
-        tmp.write_text(json.dumps(profile.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        tmp.replace(path)
-        return path
+        return io_util.atomic_write_0600(
+            path, json.dumps(profile.to_dict(), ensure_ascii=False, indent=2) + "\n",
+        )
     except OSError:
         return None
 
@@ -79,11 +77,30 @@ def delete_profile(instance_key: str) -> bool:
         return False
 
 
-def fingerprint_matches(cached: Optional[EnvProfile], live: Optional[EnvFingerprint]) -> bool:
-    """核对缓存档案与实时指纹是否一致:版本、启动时间、主备、非默认参数计数/MD5、统计重置全一致才复用。"""
+def is_expired(cached: Optional[EnvProfile], *, ttl_s: float = DEFAULT_PROFILE_TTL_S) -> bool:
+    """检查缓存档案是否超过 TTL(默认 24 小时)。"""
+    if cached is None or ttl_s <= 0 or not cached.built_at:
+        return False
+    try:
+        built = _dt.datetime.fromisoformat(cached.built_at)
+        now = _dt.datetime.now(built.tzinfo) if built.tzinfo else _dt.datetime.now()
+        return (now - built).total_seconds() > ttl_s
+    except ValueError:
+        return False
+
+
+def fingerprint_matches(
+    cached: Optional[EnvProfile],
+    live: Optional[EnvFingerprint],
+    *,
+    ttl_s: float = DEFAULT_PROFILE_TTL_S,
+) -> bool:
+    """核对缓存档案未过期且实时指纹一致:版本、启动时间、主备、非默认参数计数/MD5、统计重置全一致才复用。"""
     if cached is None or live is None:
         return False
     if cached.schema_version != SCHEMA_VERSION:
+        return False
+    if is_expired(cached, ttl_s=ttl_s):
         return False
     if not live.version_raw or not live.guc_md5:
         return False

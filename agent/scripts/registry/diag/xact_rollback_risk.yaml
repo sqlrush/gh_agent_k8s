@@ -19,7 +19,8 @@ sql: |
          (SELECT count(*) FROM pg_locks l WHERE l.pid = a.pid AND l.granted)::bigint AS held_locks,
          (SELECT count(*) FROM pg_locks l WHERE l.pid = a.pid AND l.granted AND l.mode NOT IN ('AccessShareLock','RowShareLock'))::bigint AS write_locks,
          (SELECT count(*) FROM pg_thread_wait_status w WHERE w.block_sessionid = a.sessionid)::bigint AS direct_waiters,
-         COALESCE((SELECT max(m.used_mem) FROM dbe_perf.session_memory m WHERE m.sessid LIKE concat('%', a.sessionid::text)), 0)::bigint AS used_mem_kb,
+         COALESCE((SELECT max(m.used_mem) FROM dbe_perf.session_memory m WHERE m.sessid = a.sessionid::text OR m.sessid LIKE concat('%.', a.sessionid::text)), 0)::bigint AS used_mem_mb,
          substr(COALESCE(a.query, ''), 1, 160) AS query_sample
     FROM pg_stat_activity a
-   WHERE a.pid = {{pid}};
+   WHERE a.pid = {{pid}} OR a.sessionid = {{pid}}
+   LIMIT 5;

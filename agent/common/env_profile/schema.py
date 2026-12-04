@@ -139,6 +139,8 @@ class VersionLayer:
     capabilities: Dict[str, bool] = field(default_factory=dict)
     known_defects: Tuple[str, ...] = ()
     verified_on: str = VERIFIED_ON_NOTE
+    db_collate: str = ""
+    db_timezone: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         out = _plain(asdict(self))
@@ -161,6 +163,8 @@ class VersionLayer:
             capabilities={str(k): _as_bool(v) for k, v in (d.get("capabilities") or {}).items()},
             known_defects=_str_tuple(d.get("known_defects")),
             verified_on=str(d.get("verified_on") or VERIFIED_ON_NOTE),
+            db_collate=str(d.get("db_collate") or ""),
+            db_timezone=str(d.get("db_timezone") or ""),
         )
 
 

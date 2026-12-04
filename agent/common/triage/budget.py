@@ -80,7 +80,10 @@ class StopDecision:
 
 
 def spec_for_tier(tier: str) -> BudgetSpec:
-    return BUDGETS.get(str(tier or "").strip().lower(), BUDGETS[TIER_STANDARD])
+    key = str(tier or "").strip().lower()
+    if key == "quick":
+        key = TIER_FAST
+    return BUDGETS.get(key, BUDGETS[TIER_STANDARD])
 
 
 def evaluate_stop_rules(

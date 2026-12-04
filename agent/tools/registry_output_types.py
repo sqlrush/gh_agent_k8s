@@ -43,6 +43,7 @@ PARAMS = {
     "tables": "'orders'", "columns": "'cust_id','amount'",
 }
 OVERRIDES = {
+    "diag.table_impact": {"names": "orders,customers"},
     "procinfo.locate_search": {"name": "calc", "package": "pkg"},
     "proctune.locate_search": {"name": "CALC", "package": "PKG_c"},
 }

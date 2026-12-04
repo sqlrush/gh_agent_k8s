@@ -7,11 +7,12 @@
 """
 from __future__ import annotations
 
-import concurrent.futures
 import datetime
+import sys
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
+from .. import io_util
 from ..config import Connection
 from ..grmp.safe_call import SafeResult, safe_run
 from . import parsers, store
@@ -39,7 +40,8 @@ def _load_kb_context(conn: Connection, version: VersionLayer) -> Tuple[KbContext
         if not kb_dir.is_dir():
             return KbContext(), ()
         cat = kbcat.load(kb_dir, with_docsets=False)
-    except Exception:  # noqa: BLE001 —— 知识库前置读取为增强项,绝不阻断环境建档
+    except (OSError, ValueError, RuntimeError) as exc:
+        print("warn: 环境建档前置读取知识库失败(%s)" % exc, file=sys.stderr)
         return KbContext(), ()
     alias_hint = conn.database or conn.name
     matched_entry = kbcat.profile_for_alias(cat, alias_hint) or kbcat.profile_for_alias(cat, conn.name)
@@ -73,12 +75,16 @@ def _load_kb_context(conn: Connection, version: VersionLayer) -> Tuple[KbContext
     )
 
 
-def _restarted_within_24h(start_time: str) -> bool:
+def _restarted_within_24h(start_time: str, db_now: str = "") -> bool:
     if not start_time:
         return False
     try:
         started = datetime.datetime.strptime(start_time[:19], "%Y-%m-%d %H:%M:%S")
-        return (datetime.datetime.now() - started).total_seconds() < 86400
+        ref_now = (
+            datetime.datetime.strptime(db_now[:19], "%Y-%m-%d %H:%M:%S")
+            if db_now else datetime.datetime.now()
+        )
+        return 0.0 <= (ref_now - started).total_seconds() < 86400
     except ValueError:
         return False
 
@@ -89,29 +95,19 @@ def _run_concurrent(
     max_workers: int,
     timeout_s: float,
 ) -> Tuple[Dict[str, SafeResult], List[str]]:
-    """并发执行多个单项查询;任一项超时或报错仅记录到 skipped,不阻塞返回。"""
-    results: Dict[str, SafeResult] = {}
-    skipped: List[str] = []
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers)))
-    try:
-        futures = {ex.submit(fn): name for name, fn in tasks.items()}
-        done, not_done = concurrent.futures.wait(futures, timeout=max(0.1, float(timeout_s)))
-        for fut in done:
-            name = futures[fut]
-            try:
-                res = fut.result()
-            except Exception as exc:  # noqa: BLE001
-                res = SafeResult(script=name, ok=False, error=str(exc).splitlines()[0][:120])
-            results[name] = res
-            if not res.ok:
-                skipped.append("%s:%s" % (name, res.reason or "失败"))
-        for fut in not_done:
-            name = futures[fut]
-            fut.cancel()
-            results[name] = SafeResult(script=name, ok=False, error="超时(>%.0fs)" % timeout_s)
-            skipped.append("%s:超时(>%.0fs)" % (name, timeout_s))
-    finally:
-        ex.shutdown(wait=False)
+    """使用守护线程并发执行多个单项查询(整批共享总截止时间);超时不阻塞进程退出。"""
+    results, _timed_out = io_util.run_daemon_tasks(
+        tasks,
+        max_workers=max(1, int(max_workers)),
+        timeout_s=max(0.1, float(timeout_s)),
+        on_error=lambda name, exc: SafeResult(script=name, ok=False, error=str(exc).splitlines()[0][:120]),
+        on_timeout=lambda name, budget: SafeResult(script=name, ok=False, error="超时(>%.0fs)" % budget),
+    )
+    skipped = [
+        "%s:%s" % (name, res.reason or "失败")
+        for name, res in results.items()
+        if not res.ok
+    ]
     return results, sorted(skipped)
 
 
@@ -134,18 +130,27 @@ def _build_tasks(runner: Any, top_limit: int) -> Dict[str, Callable[[], SafeResu
     }
 
 
+def _probe_db_now(probe_res: SafeResult) -> str:
+    if not probe_res.ok:
+        return ""
+    for r in probe_res.rows:
+        if str(r.get("item") or "").strip() == "db_now":
+            return str(r.get("val") or "").strip()
+    return ""
+
+
 def collect_env_profile(
     runner: Any,
     conn: Connection,
     *,
     fingerprint: Optional[EnvFingerprint] = None,
+    fp_res: Optional[SafeResult] = None,
     timeout_s: float = DEFAULT_ITEM_TIMEOUT_S,
     max_workers: int = DEFAULT_MAX_WORKERS,
     top_limit: int = 20,
 ) -> EnvProfile:
     """并发采集四层环境档案 + 本地知识库前置上下文 + 行为预期推导。"""
-    fp_res = None
-    if fingerprint is None:
+    if fingerprint is None and fp_res is None:
         fp_res = safe_run(runner, "env.fingerprint")
         fingerprint = parsers.parse_fingerprint(fp_res)
     res_map, skipped = _run_concurrent(_build_tasks(runner, top_limit), max_workers=max_workers, timeout_s=timeout_s)
@@ -178,8 +183,9 @@ def collect_env_profile(
         res_map["env.scheduled_jobs"],
     )
     monitor_layer = parsers.parse_monitor_layer(res_map["env.obs_coverage"], wdr_cov, wdr_series_res, skipped)
+    db_now = _probe_db_now(res_map["env.version_probe"])
     recent_changes = RecentChangesSummary(
-        restarted_within_24h=_restarted_within_24h(fingerprint.start_time if fingerprint else ""),
+        restarted_within_24h=_restarted_within_24h(fingerprint.start_time if fingerprint else "", db_now=db_now),
         ddl_count_24h=len(res_map["change.recent_ddl"].rows) if res_map["change.recent_ddl"].ok else 0,
         stats_count_24h=len(res_map["change.recent_stats"].rows) if res_map["change.recent_stats"].ok else 0,
     )
@@ -210,16 +216,20 @@ def build_or_reuse_profile(
     timeout_s: float = DEFAULT_ITEM_TIMEOUT_S,
     max_workers: int = DEFAULT_MAX_WORKERS,
 ) -> Tuple[EnvProfile, bool]:
-    """优先用轻量指纹 env.fingerprint 比对本地缓存;未变直接复用,否则并发重建并落盘。"""
+    """优先用轻量指纹 env.fingerprint 比对本地缓存;未变直接复用,指纹失败且有旧缓存时保留旧缓存并标注未校验。"""
     key = store.instance_key_for(conn)
     cached = None if force_refresh else store.load_profile(key)
     fp_res = safe_run(runner, "env.fingerprint")
     live_fp = parsers.parse_fingerprint(fp_res)
+    if not force_refresh and not fp_res.ok and cached is not None:
+        tag = "（指纹未校验）"
+        summary = cached.summary_line if tag in cached.summary_line else (cached.summary_line + tag)
+        return replace(cached, summary_line=summary), True
     if not force_refresh and store.fingerprint_matches(cached, live_fp):
         assert cached is not None
         return cached, True
     profile = collect_env_profile(
-        runner, conn, fingerprint=live_fp, timeout_s=timeout_s, max_workers=max_workers,
+        runner, conn, fingerprint=live_fp, fp_res=fp_res, timeout_s=timeout_s, max_workers=max_workers,
     )
     store.save_profile(profile)
     return profile, False

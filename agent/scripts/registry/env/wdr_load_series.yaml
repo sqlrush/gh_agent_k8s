@@ -25,7 +25,8 @@ sql: |
          COALESCE(d.temp_bytes, 0)::bigint AS temp_bytes,
          COALESCE(d.deadlocks, 0)::bigint AS deadlocks
     FROM snapshot.snapshot s
-    LEFT JOIN snapshot.snap_global_instance_time t ON t.snapshot_id = s.snapshot_id
+    LEFT JOIN snapshot.snap_global_instance_time t
+      ON t.snapshot_id = s.snapshot_id AND t.snapshot_id BETWEEN {{begin_snap}} AND {{end_snap}}
     LEFT JOIN (
          SELECT snapshot_id,
                 sum(snap_xact_commit) AS xact_commit,
@@ -35,8 +36,10 @@ sql: |
                 sum(snap_temp_bytes) AS temp_bytes,
                 sum(snap_deadlocks) AS deadlocks
            FROM snapshot.snap_summary_stat_database
+          WHERE snapshot_id BETWEEN {{begin_snap}} AND {{end_snap}}
           GROUP BY snapshot_id
     ) d ON d.snapshot_id = s.snapshot_id
    WHERE s.snapshot_id BETWEEN {{begin_snap}} AND {{end_snap}}
    GROUP BY s.snapshot_id, s.start_ts, s.end_ts, d.xact_commit, d.xact_rollback, d.blks_read, d.blks_hit, d.temp_bytes, d.deadlocks
-   ORDER BY s.snapshot_id;
+   ORDER BY s.snapshot_id
+   LIMIT 500;

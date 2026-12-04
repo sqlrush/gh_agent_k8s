@@ -7,10 +7,10 @@
 """
 from __future__ import annotations
 
-import concurrent.futures
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .. import io_util
 from ..evidence.ledger import EvidenceItem
 from ..grmp.safe_call import SafeResult, format_unavailable, safe_run
 from . import sql_delta as tsql
@@ -77,23 +77,63 @@ class CompareReport:
 
 
 def _sum_db_time_ms(series_rows: Sequence[Mapping[str, Any]]) -> float:
-    total = 0.0
-    for r in series_rows:
-        val = _flt(r, "db_time_ms", "db_time_delta_ms", "db_time")
-        if val > 0:
-            total += val
-    return total
+    """计算窗口内 DB time 增量(ms):对齐 env.wdr_load_series 的累计 db_time(微秒),兼容预计算 ms 字段。"""
+    if not series_rows:
+        return 0.0
+    # 兼容直接传入预计算毫秒增量的测试/旧调用方
+    if any("db_time_ms" in r or "db_time_delta_ms" in r for r in series_rows):
+        total = 0.0
+        for r in series_rows:
+            val = _flt(r, "db_time_ms", "db_time_delta_ms")
+            if val > 0:
+                total += val
+        return round(total, 2)
+    # 真实 env.wdr_load_series 返回按 snapshot_id 升序的累计 db_time(微秒)
+    cum_us = [_flt(r, "db_time") for r in series_rows if r.get("db_time") not in (None, "")]
+    if not cum_us:
+        return 0.0
+    if len(cum_us) == 1:
+        return round(max(0.0, cum_us[0]) / 1000.0, 2)
+    delta_us = sum(max(0.0, cur - prev) for prev, cur in zip(cum_us[:-1], cum_us[1:]))
+    return round(delta_us / 1000.0, 2)
 
 
 def _agg_waits(rows: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
-    out: Dict[str, float] = {}
+    """聚合等待类别耗时(ms):对齐 diag.wdr_wait_series 的 wait_type + total_wait_us(微秒),兼容旧 ms 列名。"""
+    by_class_snaps: Dict[str, List[Tuple[str, float]]] = {}
+    legacy_ms: Dict[str, float] = {}
     for r in rows:
-        cls = str(r.get("wait_class") or r.get("type") or r.get("event") or "").strip()
+        cls = str(r.get("wait_type") or r.get("wait_class") or r.get("type") or r.get("event") or "").strip()
         if not cls:
             continue
-        ms = _flt(r, "wait_time_ms", "total_wait_time_ms", "wait_time")
+        if "total_wait_us" in r or "wait_us" in r:
+            us = _flt(r, "total_wait_us", "wait_us")
+            snap = str(r.get("snapshot_id") or "")
+            by_class_snaps.setdefault(cls, []).append((snap, us))
+        else:
+            ms = _flt(r, "wait_time_ms", "total_wait_time_ms", "wait_time")
+            if ms > 0:
+                legacy_ms[cls] = legacy_ms.get(cls, 0.0) + ms
+
+    out: Dict[str, float] = dict(legacy_ms)
+    for cls, pts in by_class_snaps.items():
+        distinct_snaps = {s for s, _ in pts if s}
+        if len(distinct_snaps) >= 2:
+            # 同一快照内若有多条先按 snapshot_id 求和,再取相邻快照正增量
+            per_snap: Dict[str, float] = {}
+            order: List[str] = []
+            for s, us in pts:
+                if s not in per_snap:
+                    order.append(s)
+                    per_snap[s] = 0.0
+                per_snap[s] += us
+            vals = [per_snap[s] for s in order]
+            delta_us = sum(max(0.0, b - a) for a, b in zip(vals[:-1], vals[1:]))
+            ms = round(delta_us / 1000.0, 2)
+        else:
+            ms = round(sum(max(0.0, us) for _, us in pts) / 1000.0, 2)
         if ms > 0:
-            out[cls] = out.get(cls, 0.0) + ms
+            out[cls] = round(out.get(cls, 0.0) + ms, 2)
     return out
 
 
@@ -158,7 +198,11 @@ def compute_compare(
             confirmed=True,
         ))
     if cfg_diffs:
-        names = [str(r.get("name") or r.get("param") or "") for r in cfg_diffs[:4] if r.get("name") or r.get("param")]
+        names = [
+            str(r.get("param_name") or r.get("name") or r.get("param") or "")
+            for r in cfg_diffs[:4]
+            if r.get("param_name") or r.get("name") or r.get("param")
+        ]
         evs.append(EvidenceItem(
             id="", source="compare.config_diff", kind="measured", category="change",
             metric="config_diff_count", value=len(cfg_diffs), objects=tuple(names),
@@ -201,16 +245,13 @@ def collect_compare(
         }),
         "cfg_diff": lambda: safe_run(runner, "change.config_diff", {"begin_snap": base_end, "end_snap": cur_end}),
     }
-    out: Dict[str, SafeResult] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        futs = {k: pool.submit(fn) for k, fn in jobs.items()}
-        for k, f in futs.items():
-            try:
-                out[k] = f.result(timeout=max(1.0, float(timeout_s)))
-            except concurrent.futures.TimeoutError:
-                out[k] = SafeResult(script=k, ok=False, skipped_reason="单项超时(%.0fs)" % timeout_s)
-            except Exception as exc:                      # noqa: BLE001
-                out[k] = SafeResult(script=k, ok=False, error=str(exc))
+    out, _timed_out = io_util.run_daemon_tasks(
+        jobs,
+        max_workers=4,
+        timeout_s=max(1.0, float(timeout_s)),
+        on_error=lambda k, exc: SafeResult(script=k, ok=False, error=str(exc)[:200]),
+        on_timeout=lambda k, budget: SafeResult(script=k, ok=False, skipped_reason="单项超时(%.0fs)" % budget),
+    )
 
     rows = lambda k: out[k].rows if out[k].ok else ()
     skipped = format_unavailable(list(out.values()))
@@ -248,7 +289,7 @@ def render_compare_markdown(report: CompareReport) -> str:
             lines.append("  - sql_id=%s：增量占比 %.1f%%，驱动=%s%s"
                          % (s.sql_id or "?", s.delta_share_pct, s.driver, "（计划跳变）" if s.plan_drifted else ""))
     if report.config_diffs:
-        names = [str(r.get("name") or r.get("param") or "?") for r in report.config_diffs[:5]]
+        names = [str(r.get("param_name") or r.get("name") or r.get("param") or "?") for r in report.config_diffs[:5]]
         lines.append("- **快照间参数变更（%d 项）**：%s" % (len(report.config_diffs), "、".join(names)))
     else:
         lines.append("- **快照间参数变更**：无变化")

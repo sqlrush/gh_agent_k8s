@@ -109,23 +109,38 @@ def test_compaction_prompt_is_opencode_builtin_verbatim_plus_chinese():
 
 def test_rendered_config_agent_section_by_role():
     kb_cfg = podctl.render_opencode_config(dict(_ENV, AGENT_ROLE="kb-import"))
-    assert kb_cfg["agent"] == {"compaction": {"prompt": podctl.COMPACTION_PROMPT}}
+    assert kb_cfg["agent"] == {
+        "compaction": {"prompt": podctl.COMPACTION_PROMPT},
+        "general": {"disable": True},
+        "explore": {"disable": True},
+    }
     assert kb_cfg["permission"]["task"] == "deny"
 
     rt_cfg = podctl.render_opencode_config(dict(_ENV, AGENT_ROLE="runtime"))
-    assert set(rt_cfg["agent"]) == {"compaction", podctl.SUBAGENT_WORKER_NAME}
+    assert set(rt_cfg["agent"]) == {"compaction", "general", "explore", podctl.SUBAGENT_WORKER_NAME}
     assert rt_cfg["agent"]["compaction"] == {"prompt": podctl.COMPACTION_PROMPT}
+    assert rt_cfg["agent"]["general"] == {"disable": True}
+    assert rt_cfg["agent"]["explore"] == {"disable": True}
     worker = rt_cfg["agent"][podctl.SUBAGENT_WORKER_NAME]
     assert worker["mode"] == "subagent"
     assert worker["steps"] == podctl.SUBAGENT_WORKER_STEPS
-    assert worker["permission"] == {"task": "deny"}
+    assert worker["permission"] == {
+        "edit": "deny",
+        "webfetch": "deny",
+        "websearch": "deny",
+        "task": "deny",
+    }
     assert "≤1 KB" in worker["prompt"]
     assert rt_cfg["permission"]["task"] == {"*": "deny", "gsdb-*": "allow"}
 
 
 def test_fanout_max_zero_disables_subagent_and_task_permission():
     cfg = podctl.render_opencode_config(dict(_ENV, AGENT_ROLE="runtime", GSDB_FANOUT_MAX="0"))
-    assert cfg["agent"] == {"compaction": {"prompt": podctl.COMPACTION_PROMPT}}
+    assert cfg["agent"] == {
+        "compaction": {"prompt": podctl.COMPACTION_PROMPT},
+        "general": {"disable": True},
+        "explore": {"disable": True},
+    }
     assert cfg["permission"]["task"] == "deny"
 
 
@@ -404,7 +419,9 @@ def test_permissions_by_role():
     for p in (run, kb):
         assert p["webfetch"] == p["websearch"] == "deny"
         assert p["skill"] == {"*": "deny", "gaussdb-*": "allow"}
-        assert p["external_directory"] == "allow" and p["read"] == "allow"
+        assert p["external_directory"] == "allow"
+        assert isinstance(p["read"], dict) and p["read"]["*"] == "allow"
+        assert p["read"]["*opencode.json*"] == "deny" and p["read"]["*/proc/*"] == "deny"
         assert p["bash"] == run["bash"]
     with pytest.raises(podctl.ConfigError):
         podctl.opencode_permissions({"AGENT_ROLE": "admin"})

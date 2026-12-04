@@ -94,6 +94,7 @@ if [ ! -d "$WORKSPACE/.git" ]; then
 fi
 
 # ---- 启动 opencode + 后台定期回写;SIGTERM 转发给它,等它退出后再做收尾 --------------
+export BASH_ENV=/opt/agent/readonly-env.sh
 cd "$WORKSPACE"
 opencode serve --hostname 0.0.0.0 --port "$OPENCODE_PORT" &
 OC=$!

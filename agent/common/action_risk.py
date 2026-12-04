@@ -78,13 +78,28 @@ def _fmt_duration_sec(sec: int) -> str:
     return "%.1f 小时" % (sec / 3600.0)
 
 
+def _float(row: Mapping[str, Any], *keys: str, default: float = 0.0) -> float:
+    for k in keys:
+        if k in row and row[k] not in (None, ""):
+            try:
+                return float(str(row[k]).strip())
+            except (TypeError, ValueError):
+                continue
+    return default
+
+
 def assess_terminate_session(row: Mapping[str, Any], *, is_system_session: bool = False) -> ActionRisk:
     """量化终止指定会话的回滚代价与阻塞解除影响(输入对齐 diag.xact_rollback_risk)。"""
     xact_sec = _int(row, "xact_sec", "xact_age_s")
     write_locks = _int(row, "write_locks")
     held_locks = _int(row, "held_locks")
     waiters = _int(row, "direct_waiters", "waiters")
-    mem_kb = _int(row, "used_mem_kb")
+    if "used_mem_mb" in row and row["used_mem_mb"] not in (None, ""):
+        mem_mb = _float(row, "used_mem_mb")
+    elif "used_mem_kb" in row and row["used_mem_kb"] not in (None, ""):
+        mem_mb = _float(row, "used_mem_kb") / 1024.0
+    else:
+        mem_mb = 0.0
     state = str(row.get("state") or "").strip().lower()
     usename = str(row.get("usename") or "").strip().lower()
     app_name = str(row.get("app_name") or "").strip()
@@ -103,12 +118,12 @@ def assess_terminate_session(row: Mapping[str, Any], *, is_system_session: bool 
         est = "不可预期"
         rollback = "目标为系统/复制相关会话(%s)，直接终止可能导致备份或主备复制中断" % (usename or "system")
         repl = "高：可能影响复制或运维任务"
-    elif write_locks >= 50 or xact_sec >= 1800 or mem_kb >= 1024 * 1024:
+    elif write_locks >= 50 or xact_sec >= 1800 or mem_mb >= 1024.0:
         level = LEVEL_HIGH
         est = "数十秒至数分钟(视已修改数据量)"
         rollback = (
             "事务持续 %s、持有 %d 个写锁、内存 %.1f MB；强制终止会触发较大规模事务回滚，需应用侧确认"
-            % (_fmt_duration_sec(xact_sec), write_locks, mem_kb / 1024.0)
+            % (_fmt_duration_sec(xact_sec), write_locks, mem_mb)
         )
         repl = "中：大规模回滚可能短暂增加备机 WAL 回放延迟"
     elif write_locks > 0 or xact_sec >= 300:

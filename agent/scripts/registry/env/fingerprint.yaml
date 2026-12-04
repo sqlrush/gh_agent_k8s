@@ -7,9 +7,21 @@ sql: |
   SELECT version() AS version,
          to_char(pg_postmaster_start_time(), 'YYYY-MM-DD HH24:MI:SS') AS start_time,
          CASE WHEN pg_is_in_recovery() THEN 1 ELSE 0 END AS in_recovery,
-         (SELECT count(*) FROM pg_settings WHERE source <> 'default') AS nondefault_guc_cnt,
-         (SELECT md5(COALESCE(string_agg(concat(name, '=', COALESCE(setting, '')), '|' ORDER BY name), ''))
-            FROM pg_settings
-           WHERE source <> 'default') AS guc_md5,
-         COALESCE((SELECT to_char(stats_reset, 'YYYY-MM-DD HH24:MI:SS')
-                     FROM pg_stat_database WHERE datname = current_database()), '') AS stats_reset;
+         (SELECT count(*) FROM pg_settings
+           WHERE reset_val IS DISTINCT FROM boot_val
+             AND source NOT IN ('client', 'override')
+             AND name NOT IN ('application_name', 'client_encoding', 'DateStyle', 'TimeZone',
+                              'lc_messages', 'lc_monetary', 'lc_numeric', 'lc_time')) AS nondefault_guc_cnt,
+         md5(concat(
+             COALESCE((SELECT string_agg(concat(name, '=', COALESCE(reset_val, '')), '|' ORDER BY name)
+                         FROM pg_settings
+                        WHERE reset_val IS DISTINCT FROM boot_val
+                          AND source NOT IN ('client', 'override')
+                          AND name NOT IN ('application_name', 'client_encoding', 'DateStyle', 'TimeZone',
+                                           'lc_messages', 'lc_monetary', 'lc_numeric', 'lc_time')), 'EMPTY'),
+             '#',
+             COALESCE((SELECT string_agg(concat(setdatabase::text, ':', setrole::text, '=', COALESCE(array_to_string(setconfig, ','), '')), '|' ORDER BY setdatabase, setrole)
+                         FROM pg_db_role_setting), 'EMPTY')
+         )) AS guc_md5,
+         COALESCE((SELECT to_char(max(stats_reset), 'YYYY-MM-DD HH24:MI:SS')
+                     FROM pg_stat_database WHERE datname NOT IN ('template0', 'template1')), '') AS stats_reset;

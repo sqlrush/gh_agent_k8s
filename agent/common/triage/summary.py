@@ -33,12 +33,19 @@ def render_triage_summary(pack: TriagePack, *, max_bytes: int = MAX_SUMMARY_BYTE
     """渲染首诊包 stdout 摘要(严格 ≤2 KB):环境、证据 E1..En、KB 命中、停止规则与调度计划。"""
     win = "%s ~ %s" % (pack.eval_window.get("begin", "now"), pack.eval_window.get("end", "now"))
     tm = pack.time_model
-    lines: List[str] = [
-        "实例：%s ｜ 评估：%s ｜ 首诊耗时：%.1fs" % (pack.env_summary, win, pack.elapsed_s),
-        "时间模型：主类=%s(%.1f%%) 发作=%s%s DB_TIME=%.1fms" % (
+    tm_line = (
+        "时间模型(实时采样)：等锁=%d/%d活跃(%.1f%%) 发作=%s%s"
+        % (tm.realtime_waiting_sessions, max(tm.realtime_active_sessions, tm.realtime_waiting_sessions),
+           tm.dominant_pct, tm.onset_shape, ("@" + tm.onset_ts) if tm.onset_ts else "")
+        if tm.source_kind == "derived"
+        else "时间模型：主类=%s(%.1f%%) 发作=%s%s 数据库总耗时=%.1fms" % (
             tm.dominant_wait_class, tm.dominant_pct, tm.onset_shape,
             ("@" + tm.onset_ts) if tm.onset_ts else "", tm.db_time_ms,
-        ),
+        )
+    )
+    lines: List[str] = [
+        "实例：%s ｜ 评估：%s ｜ 首诊耗时：%.1fs" % (pack.env_summary, win, pack.elapsed_s),
+        tm_line,
     ]
     if pack.reliability.warnings:
         lines.append("可信度提醒：" + "；".join(pack.reliability.warnings[:2]))
@@ -56,7 +63,8 @@ def render_triage_summary(pack: TriagePack, *, max_bytes: int = MAX_SUMMARY_BYTE
         if precs:
             p0 = precs[0]
             anti = (" 禁忌:" + "、".join(p0["anti_patterns"][:2])) if p0.get("anti_patterns") else ""
-            parts.append("先例 %s(%s)%s" % (p0["id"], p0.get("conclusion") or "?", anti))
+            dist = (" 区分:" + str(p0["distinguishing_evidence"])[:40]) if p0.get("distinguishing_evidence") else ""
+            parts.append("先例 %s(%s)%s%s" % (p0["id"], p0.get("conclusion") or "?", anti, dist))
         if defects:
             parts.append("缺陷 %s(%s)" % (defects[0]["id"], defects[0].get("verdict") or "受影响"))
         if rules:
@@ -92,9 +100,9 @@ def build_judgment_template(pack: TriagePack) -> dict:
     precs = pack.kb_hits.get("precedents") or []
     rules = pack.kb_hits.get("rules") or []
     kb_tpl: dict = {
-        "precedent_matched": bool(precs),
+        "precedent_matched": None if precs else False,
         "precedent_id": str(precs[0].get("id") or "") if precs else "",
-        "precedent_note": "" if precs else "知识库无匹配先例",
+        "precedent_note": "<先核对区分证据后再改precedent_matched为true/false并写理由>" if precs else "知识库无匹配先例",
         "adopted_rule_ids": [str(r.get("id")) for r in rules[:2] if r.get("id")],
     }
     if pack.stop_decision.code == "STOP_DB_NORMAL":
@@ -143,14 +151,28 @@ def build_judgment_template(pack: TriagePack) -> dict:
     }
 
 
-def render_judgment_template(pack: TriagePack, ledger_path: str = "") -> str:
+def render_judgment_template(pack: TriagePack, ledger_path: str = "", *, compact: bool = False) -> str:
     """渲染附在 `diagnose.py triage` 末尾的紧凑判断模板说明（引导一次过证据门并获取写作素材）。"""
     import json as _json
 
     ev_ids = [ev.id for ev in pack.evidence if ev.id]
-    ev_hint = ",".join(ev_ids) if ev_ids else "无(此时应填 status=inconclusive)"
-    tpl_json = _json.dumps(build_judgment_template(pack), ensure_ascii=False, separators=(",", ":"))
-    led_arg = ledger_path or "<台账路径>"
+    ev_hint = ",".join(ev_ids) if ev_ids else "无(应填status=inconclusive)"
+    tpl = build_judgment_template(pack)
+    if compact and tpl.get("status") == "confirmed":
+        # 紧凑版保留完整字段骨架,压缩占位中文提示以严守总 stdout ≤ 2048 B
+        rc = tpl["root_causes"][0]
+        rc.update({"title": "<根因>", "primary_object": "<对象>", "impact": "<影响>",
+                   "app_view": "<应用视角>", "db_mechanism": "<机制>"})
+        act = tpl["actions"][0]
+        act.update({"text": "<做法>", "why": "<理由>", "verify": "<验证指标>", "risk_reason": "<风险>"})
+        if tpl["kb_adoption"].get("precedent_id"):
+            tpl["kb_adoption"]["precedent_note"] = "<核对区分证据后填true/false>"
+    tpl_json = _json.dumps(tpl, ensure_ascii=False, separators=(",", ":"))
+    led_arg = ledger_path or "<台账>"
+    if compact:
+        return "判断模板(证据[%s]，提交`diagnose.py render --ledger %s --judgment -`)：\n%s\n" % (
+            ev_hint, led_arg, tpl_json,
+        )
     lines = [
         "判断模板（证据编号取自上方核心证据 [%s]；已确证核心根因有几个就在 root_causes 写几个，提交 `diagnose.py render --ledger %s --judgment -` 校验拿写作素材，再用自然语言写最终回答）：" % (ev_hint, led_arg),
         tpl_json,
@@ -158,3 +180,19 @@ def render_judgment_template(pack: TriagePack, ledger_path: str = "") -> str:
         "证据不足用 status=inconclusive(填 inconclusive.{confirmed_so_far,missing_evidence,next_step}，禁 P0/P1)。",
     ]
     return "\n".join(lines) + "\n"
+
+
+def render_triage_stdout(pack: TriagePack, ledger_path: str = "", *, max_bytes: int = MAX_SUMMARY_BYTES) -> str:
+    """统一渲染 `diagnose.py triage` 完整 stdout(摘要 + 台账路径 + 判断模板),严格控制在 max_bytes(2048 B) 内。"""
+    led_line = ("台账文件：%s\n" % ledger_path) if ledger_path else ""
+    tpl_block = render_judgment_template(pack, ledger_path, compact=True)
+    tail_bytes = len((led_line + tpl_block).encode("utf-8"))
+    summary_budget = max(256, max_bytes - tail_bytes - 4)
+    summary_txt = render_triage_summary(pack, max_bytes=summary_budget).rstrip()
+    combined = (summary_txt + "\n" + led_line + tpl_block).rstrip() + "\n"
+    if len(combined.encode("utf-8")) <= max_bytes:
+        return combined
+    # 极端超长路径兜底:优先保留摘要头部 + 台账路径 + 紧凑模板并硬控 ≤ max_bytes
+    raw = combined.encode("utf-8")
+    keep = max(0, max_bytes - 4)
+    return raw[:keep].decode("utf-8", errors="ignore").rstrip() + "…\n"

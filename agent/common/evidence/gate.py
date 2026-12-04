@@ -102,25 +102,51 @@ def _today_str(today: str = "") -> str:
     return today.strip() or _dt.date.today().isoformat()
 
 
+def _extract_kernel_version_str(raw: str) -> str:
+    """从 version() 原文优先提取 GaussDB/openGauss 版本号,避免误取前导 PostgreSQL 9.2.4。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    m = re.search(
+        r"(?:GaussDB\s+Kernel|GaussDB|openGauss-lite|openGauss|MogDB)\s+"
+        r"([0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9]+)?(?:\.SPC[0-9]+)?)",
+        text,
+        re.I,
+    )
+    return m.group(1) if m else text
+
+
 def _extract_env_version(env_profile: Any) -> str:
     if env_profile is None:
         return ""
     if isinstance(env_profile, Mapping):
+        vl = env_profile.get("version_layer")
+        if isinstance(vl, Mapping):
+            for k in ("patch", "major"):
+                v = str(vl.get(k) or "").strip()
+                if v:
+                    return v
         for k in ("version", "version_short", "engine_version", "version_raw"):
             v = str(env_profile.get(k) or "").strip()
             if v:
-                return v
+                return _extract_kernel_version_str(v)
         fp = env_profile.get("fingerprint")
         if isinstance(fp, Mapping):
-            return str(fp.get("version_raw") or "").strip()
+            return _extract_kernel_version_str(str(fp.get("version_raw") or ""))
         return ""
+    vl = getattr(env_profile, "version_layer", None)
+    if vl is not None:
+        for attr in ("patch", "major"):
+            val = getattr(vl, attr, None)
+            if val:
+                return str(val).strip()
     for attr in ("version", "version_short", "engine_version"):
         val = getattr(env_profile, attr, None)
         if val:
-            return str(val).strip()
+            return _extract_kernel_version_str(str(val))
     fp = getattr(env_profile, "fingerprint", None)
     if fp is not None:
-        return str(getattr(fp, "version_raw", "") or "").strip()
+        return _extract_kernel_version_str(str(getattr(fp, "version_raw", "") or ""))
     return ""
 
 
@@ -133,7 +159,9 @@ def _resolve_catalog(
     if kb_dir is not None and pathlib.Path(kb_dir).is_dir():
         try:
             return kbcatalog.load(pathlib.Path(kb_dir))
-        except Exception:                                 # noqa: BLE001
+        except (OSError, ValueError, RuntimeError) as exc:
+            import sys as _sys
+            print("warn: 证据门加载知识库目录失败(%s)" % exc, file=_sys.stderr)
             return None
     return None
 
@@ -320,14 +348,90 @@ def _check_gate2_confirm_four(
 
 # ---------------------------------------------------------------- 门 3: P 级硬规则 + D6 参数四条件
 
-def _entry_mentions_param(param: str, entry: Optional[kbcatalog.Entry], hit: Optional[Mapping[str, Any]]) -> bool:
+_PROHIBIT_PARAM_RE = re.compile(r"(?:不要|禁止|严禁|切勿|勿|不建议|不以|不得|不能)[^。；;\n]{0,20}", re.I)
+
+
+def _strip_anti_patterns(obj: Mapping[str, Any]) -> Dict[str, Any]:
+    cleaned: Dict[str, Any] = {}
+    for k, v in obj.items():
+        if str(k).lower() == "anti_patterns":
+            continue
+        if str(k).lower() == "sections" and isinstance(v, Mapping):
+            cleaned[k] = {sk: sv for sk, sv in v.items() if "禁忌" not in str(sk)}
+        else:
+            cleaned[k] = v
+    return cleaned
+
+
+def _has_positive_param_mention(text: str, param: str) -> bool:
+    """确认条目是在正向处置/规范上下文中提及该参数,而非在禁止/反模式句子中出现。"""
+    low = text.lower()
     p = param.lower()
+    if p not in low:
+        return False
+    for seg in re.split(r"[。；;\n!?！？]+", text):
+        if p not in seg.lower():
+            continue
+        # 仅当该句不是「禁止/严禁/不要 调 X」类反向禁令句时才算正向提及
+        idx = seg.lower().find(p)
+        prefix = seg[max(0, idx - 24):idx]
+        if _PROHIBIT_PARAM_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
+def _entry_mentions_param(param: str, entry: Optional[kbcatalog.Entry], hit: Optional[Mapping[str, Any]]) -> bool:
     haystacks: List[str] = []
     if entry is not None:
-        haystacks.extend([entry.title, entry.summary, str(entry.meta)])
+        haystacks.extend([entry.title, entry.summary])
+        meta = _strip_anti_patterns(entry.meta or {})
+        sections = meta.get("sections") if isinstance(meta.get("sections"), Mapping) else {}
+        for sec_val in sections.values():
+            haystacks.append(str(sec_val))
+        for k, v in meta.items():
+            if k != "sections":
+                haystacks.append(str(v))
     if hit is not None:
-        haystacks.append(str(hit))
-    return any(p in h.lower() for h in haystacks)
+        h_clean = _strip_anti_patterns(hit)
+        haystacks.append(str(h_clean))
+    return any(_has_positive_param_mention(h, param) for h in haystacks)
+
+
+def _condition_matches_declared(declared_conds: Sequence[Any], action: ActionItem) -> bool:
+    """核验动作携带的 kb_conditions/正文与条目声明的 action_conditions 存在实质语义重合。"""
+    from ..kb import text as kbtext
+    combined = " ".join([*(str(c) for c in action.kb_conditions), action.text or ""])
+    comb_low = combined.lower()
+    comb_toks = set(kbtext.tokenize(comb_low))
+    for cond in declared_conds:
+        c_str = str(cond or "").strip()
+        if not c_str:
+            continue
+        c_low = c_str.lower()
+        if len(c_low) >= 4 and (c_low in comb_low or c_low[:10] in comb_low):
+            return True
+        c_toks = [t for t in kbtext.tokenize(c_low) if len(t) >= 2]
+        if not c_toks:
+            if c_low in comb_low:
+                return True
+            continue
+        overlap = sum(1 for t in set(c_toks) if t in comb_toks or t in comb_low)
+        if overlap >= 2 or (overlap / float(len(set(c_toks)))) >= 0.4:
+            return True
+    return False
+
+
+def _is_entry_superseded(meta: Mapping[str, Any], hit: Optional[Mapping[str, Any]]) -> bool:
+    if kbsup.fully_superseded(meta):
+        return True
+    for src in (meta, hit or {}):
+        st = str(src.get("status") or "").strip().lower()
+        if st in ("superseded", "deprecated", "archived"):
+            return True
+        if src.get("superseded_by"):
+            return True
+    return False
 
 
 def _check_d6_unlisted_param(
@@ -367,7 +471,7 @@ def _check_d6_unlisted_param(
         )
 
     # 条件 2: 条目现行(未归档、未被取代、未过期)且类型必须是 norm/rule/runbook 或 已确认 case
-    if archived or kbsup.fully_superseded(meta):
+    if archived or _is_entry_superseded(meta, hit):
         return GateViolation(
             fld, "gate3.guc_d6_superseded",
             "参数 %s 引用的 %s 已归档或已被取代,非现行依据,拒绝放行" % (param, ref_id),
@@ -434,12 +538,12 @@ def _check_d6_unlisted_param(
         )
     declared_conds = meta.get("action_conditions") or (hit or {}).get("action_conditions") or ()
     has_cond = bool(action.kb_conditions) or bool(_CONDITION_MARKER_RE.search(action.text))
-    if declared_conds and not action.kb_conditions:
+    if declared_conds:
         cond_list = declared_conds if isinstance(declared_conds, (list, tuple)) else [declared_conds]
-        if not any(str(c).strip() and str(c).strip()[:10] in action.text for c in cond_list):
+        if not _condition_matches_declared(cond_list, action):
             return GateViolation(
                 fld, "gate3.guc_d6_conditions_missing",
-                "条目 %s 声明了适用条件(%s),动作必须在 kb_conditions 或正文中如实写明"
+                "条目 %s 声明了适用条件(%s),动作必须在 kb_conditions 或正文中如实对应写明"
                 % (ref_id, "；".join(str(c) for c in cond_list[:2])),
             )
     elif not has_cond:

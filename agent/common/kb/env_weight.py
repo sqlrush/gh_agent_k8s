@@ -214,7 +214,7 @@ def _case_multiplier(meta: Mapping[str, Any], ctx: EnvQueryContext, today: str) 
 
 
 def score_hit(base_score: float, kind: str, meta: Mapping[str, Any], ctx: EnvQueryContext,
-              *, is_docset: bool = False, today: str = "") -> float:
+              *, is_docset: bool = False, today: str = "", include_signal_bonus: bool = True) -> float:
     """计算环境感知加权分:在原始相关度分基础上叠加层级、环境、确证强度与信号交集加权。"""
     cur_day = today or datetime.date.today().isoformat()
     layer = layer_multiplier(kind, meta, is_docset=is_docset)
@@ -222,7 +222,7 @@ def score_hit(base_score: float, kind: str, meta: Mapping[str, Any], ctx: EnvQue
     extra = 1.0
     if not is_docset and not meta.get("docset"):
         if kind == "case":
-            bonus = _signal_bonus(meta, ctx)
+            bonus = _signal_bonus(meta, ctx) if include_signal_bonus else 0.0
             extra = _case_multiplier(meta, ctx, cur_day)
         elif kind in ("runbook", "defect", "rule", "errata", "baseline"):
             pmeta = ctx.profile_meta()

@@ -60,6 +60,23 @@ def _format_kb_cite(ref_id: str, sentence: str = "", *, note: str = "") -> str:
     return "〔引用 %s%s〕" % (ref_id, ("，" + note) if note else "")
 
 
+_INTERNAL_CODE_MAP = (
+    ("LOCK_EVENT", "锁等待"),
+    ("LWLOCK_EVENT", "轻量锁等待"),
+    ("IO_EVENT", "磁盘 IO 等待"),
+    ("DB_TIME", "数据库总耗时"),
+    ("STOP_EXPLAINED", "主因已确证"),
+    ("STOP_DB_NORMAL", "数据库侧正常"),
+)
+
+
+def _humanize_internal_codes(text: str) -> str:
+    out = str(text or "")
+    for code, label in _INTERNAL_CODE_MAP:
+        out = out.replace(code, label)
+    return out
+
+
 def _format_evidence_detail(ev_ids: Sequence[str], ev_map: Dict[str, EvidenceItem]) -> List[str]:
     seen = set()
     lines: List[str] = []
@@ -70,13 +87,15 @@ def _format_evidence_detail(ev_ids: Sequence[str], ev_map: Dict[str, EvidenceIte
         it = ev_map.get(eid)
         if it is None:
             continue
+        summary = _humanize_internal_codes(it.summary)
         val_part = ""
         if it.value is not None and str(it.value).strip() != "":
-            val_s = str(it.value).strip()
-            if val_s not in it.summary:
+            val_s = _humanize_internal_codes(str(it.value).strip())
+            if val_s not in summary:
                 val_part = "（实测值=%s）" % val_s[:80]
-        obj_part = (" 对象=%s" % ",".join(it.objects)) if it.objects else ""
-        lines.append("  - [%s] %s%s%s" % (it.id, it.summary, val_part, obj_part))
+        objs = [_humanize_internal_codes(o) for o in it.objects]
+        obj_part = (" 对象=%s" % ",".join(objs)) if objs else ""
+        lines.append("  - [%s] %s%s%s" % (it.id, summary, val_part, obj_part))
     return lines
 
 

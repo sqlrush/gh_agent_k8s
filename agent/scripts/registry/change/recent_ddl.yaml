@@ -25,7 +25,7 @@ sql: |
     LEFT JOIN pg_namespace n2 ON n2.oid = p.pronamespace
     LEFT JOIN pg_roles r ON r.oid = o.creator
    WHERE (o.ctime >= clock_timestamp() - (interval '1 hour' * {{hours}}) OR o.mtime >= clock_timestamp() - (interval '1 hour' * {{hours}}))
-     AND COALESCE(n1.nspname::text, n2.nspname::text, '') NOT IN ('pg_catalog','information_schema','dbe_perf','snapshot','sys','pkg_service','cstore','db4ai','dbe_pldebugger','dbe_pldeveloper','pkg_util','blockchain','sqladvisor','dbe_sql_util')
-     AND COALESCE(n1.nspname::text, n2.nspname::text, '') NOT LIKE 'pg_toast%'
+     AND COALESCE(n1.nspname::text, n2.nspname::text, '<unknown>') NOT IN ('pg_catalog','information_schema','dbe_perf','snapshot','sys','pkg_service','cstore','db4ai','dbe_pldebugger','dbe_pldeveloper','pkg_util','blockchain','sqladvisor','dbe_sql_util')
+     AND COALESCE(n1.nspname::text, n2.nspname::text, '<unknown>') NOT LIKE 'pg_toast%'
    ORDER BY GREATEST(COALESCE(o.mtime, o.ctime), COALESCE(o.ctime, o.mtime)) DESC
    LIMIT {{limit}};

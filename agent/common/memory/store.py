@@ -139,14 +139,9 @@ def load_memory(instance_key: str) -> InstanceMemory:
 
 def save_memory(memory: InstanceMemory) -> pathlib.Path:
     """以 0600 权限原子落盘实例记忆。"""
+    from .. import io_util
     path = memory_path(memory.instance_key)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
-    tmp.write_text(json.dumps(memory.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
-    return path
+    return io_util.atomic_write_0600(path, json.dumps(memory.to_dict(), ensure_ascii=False, indent=2) + "\n")
 
 
 def record_conclusion(

@@ -599,7 +599,8 @@ def _build_env_profile(
     try:
         runner = access.runner_for(conn)
         return env_profile.build_or_reuse_profile(runner, conn, force_refresh=force_refresh)
-    except Exception:                             # noqa: BLE001 —— 环境建档降级不阻断登录
+    except Exception as exc:                      # noqa: BLE001 —— 环境建档降级不阻断登录,但显式告警
+        print("warn: 环境建档降级跳过(%s)" % exc, file=sys.stderr)
         return None, False
 
 

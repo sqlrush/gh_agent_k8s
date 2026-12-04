@@ -79,35 +79,118 @@ MARKERS = {
 MARKER_TEXT = {"A": "「需运维评估」(或只在表级设置)", "B": "只对哪张表 / 哪条 SQL / 哪个会话", "C": "缺数据、需开启才能诊断",
                "D": "与基线不符、请运维核对"}
 
-# 开启 / 关闭这类词前面是「未 / 已 / 没 / 被」时是在说状态(「未开启」「被关掉了」),不是建议
+# 开启 / 关闭这类词前面是「未 / 已 / 没 / 被 / 即使」时是在说状态或让步假设(「未开启」「即使打开」),不是建议
 _ADVICE = re.compile(r"调大|调小|调高|调低|调到|调整|调成|调为|设为|设成|设置为|设置成|改为|改成|改到|改回|增大|加大|减小|"
-                     r"提高|降低|缩小|(?<![未已没被是])(开启|打开|关闭|关掉|启用|禁用)|建议设|ALTER SYSTEM|gs_guc|"
+                     r"提高|降低|缩小|(?<![未已没被是])(?<!即使)(开启|打开|关闭|关掉|启用|禁用)|建议设|ALTER SYSTEM|gs_guc|"
                      r"\bSET\s+[a-z_]+\s*(=|TO)", re.I)
-_NEGATION = re.compile(r"不要|禁止|严禁|不推|不建议|不能|不得|不再|不调|不改|不动|不给|无需|不必|不用|不作为|而不是|切勿|勿|"
-                       r"不因|不宜|不应|不会|并非|解决不了|没用|无效")
+_HARD_NEGATION = re.compile(r"不要|禁止|严禁|不推|不建议|不能|不得|不再|不调|不改|不动|不给|不作为|而不是|切勿|勿|"
+                            r"不因|不宜|不应|不会|并非|解决不了|没用|无效")
+# 「不用/无需/不必」紧跟「重启/停机/改代码」等操作代价词时(如「不用重启即可调大 X」),属于正向建议而非否定调参
+_SOFT_NEGATION = re.compile(r"(?:无需|不必|不用)(?!\s*(?:重启|停机|停服|中断|发版|重建|改代码|停业务|重启库|重启实例))")
 _SENTENCE = re.compile(r"[^。;；\n!?！？]+")
 _NAME = re.compile(r"(?<![A-Za-z0-9_])(%s)(?![A-Za-z0-9_])" % "|".join(sorted(map(re.escape, KNOWN), key=len, reverse=True)))
+# 显式调参命令中的任意 snake_case 参数名(覆盖 50 项 NOT_ADVISED 之外的数百个内核参数)
+_CMD_GUC_PATTERNS = (
+    re.compile(r"\bALTER\s+SYSTEM\s+SET\s+([a-z][a-z0-9_]{2,})\b", re.I),
+    re.compile(r"\bgs_guc\b[^\n;]*?-c\s*['\"]?([a-z][a-z0-9_]{2,})\s*=", re.I),
+    re.compile(r"\bSET\s+(?:SESSION\s+|LOCAL\s+)?([a-z][a-z0-9_]{2,})\s*(?:=|TO)\b", re.I),
+)
+# 常见内核 GUC 前后缀模式:当中文调参句中出现清单外内核参数(如 enable_double_write / wal_level)时同样捕获
+_GUC_PREFIXES = (
+    "enable_", "wal_", "xlog_", "max_", "min_", "shared_", "work_", "temp_", "vacuum_",
+    "autovacuum_", "checkpoint_", "bgwriter_", "synchronous_", "archive_", "log_", "logging_",
+    "track_", "audit_", "query_", "statement_", "session_", "lockwait_", "deadlock_", "idle_",
+    "tcp_", "ssl_", "password_", "default_", "effective_", "random_", "seq_", "cpu_", "plan_",
+    "cursor_", "from_", "join_", "commit_", "full_page_", "thread_pool_", "instr_", "wdr_",
+    "asp_", "use_workload_", "resource_track_", "memory_", "cstore_", "ustore_", "undo_",
+    "pagewriter_", "double_write", "incremental_checkpoint", "recovery_", "hot_standby",
+    "most_available_", "standby_", "replication_", "slot_", "cost_", "maintenance_",
+)
+_GUC_SUFFIXES = (
+    "_timeout", "_mem", "_buffers", "_workers", "_segments", "_size", "_limit", "_delay",
+    "_cost", "_ratio", "_level", "_mode", "_count", "_threshold", "_factor", "_interval",
+    "_pages", "_age", "_sync", "_connections", "_writes", "_write", "_checkpoint",
+)
+_SNAKE_IDENT = re.compile(r"(?<![A-Za-z0-9_./])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?![A-Za-z0-9_])")
+# 排除明显属于非 GUC 领域词汇(表/列/文件路径/错误码片段等)
+_NON_GUC_STOP = frozenset({
+    "unique_sql_id", "total_elapse_time", "db_time", "cpu_time", "data_io_time", "net_send_time",
+    "lock_wait_time", "query_plan", "n_live_tup", "n_dead_tup", "seq_scan", "idx_scan",
+    "last_analyze", "last_vacuum", "last_autovacuum", "last_autoanalyze", "stats_reset",
+    "pg_stat_activity", "pg_stat_database", "pg_stat_user_tables", "pg_class", "pg_locks",
+    "pg_settings", "pg_thread_wait_status", "statement_history", "session_memory",
+    "max_wait_s", "xact_age_s", "total_bytes", "table_bytes", "heap_bytes", "used_mem_mb",
+    "used_mem_kb", "root_cause", "root_causes", "kb_ref_id", "kb_conditions", "action_conditions",
+    "anti_patterns", "related_runbooks", "dominant_wait_class", "onset_shape", "compat_mode",
+    "wait_time_ms", "db_time_ms", "lock_wait_ms", "session_id", "block_sessionid",
+    "enable_hypo_index",
+})
 
 
 _TABLE_LEVEL = re.compile(r"表级|ALTER TABLE|这张表|该表", re.I)
-_SQL_ONLY = re.compile(r"^\s*(SET|RESET|SHOW|ALTER|SELECT)\b[^\u4e00-\u9fff]*$", re.I | re.S)
+# 仅豁免工具内部会话级语句(SET/RESET/SHOW/SELECT),绝不豁免 ALTER SYSTEM 或 gs_guc
+_SQL_ONLY = re.compile(r"^\s*(SET|RESET|SHOW|SELECT)\b[^\u4e00-\u9fff]*$", re.I | re.S)
+
+
+def _is_negated_advice(sentence: str) -> bool:
+    if _HARD_NEGATION.search(sentence):
+        return True
+    if _SOFT_NEGATION.search(sentence):
+        return True
+    return False
+
+
+def _looks_like_guc(token: str) -> bool:
+    low = token.lower()
+    if low in _NON_GUC_STOP:
+        return False
+    if low in KNOWN:
+        return True
+    return low.startswith(_GUC_PREFIXES) or low.endswith(_GUC_SUFFIXES)
+
+
+def _extract_candidate_gucs(sentence: str) -> List[str]:
+    found: List[str] = []
+    seen = set()
+
+    def _add(name: str) -> None:
+        low = name.lower()
+        if low and low not in _NON_GUC_STOP and low not in seen:
+            seen.add(low)
+            found.append(low)
+
+    for pat in _CMD_GUC_PATTERNS:
+        for m in pat.finditer(sentence):
+            _add(m.group(1))
+    for n in _NAME.findall(sentence):
+        _add(n)
+    # 若句中有明确调参动词(不仅是一般性描述),补充捕获清单外的内核 GUC 参数名
+    if re.search(r"调大|调小|调高|调低|调到|调整|调成|调为|设为|设成|设置为|设置成|改为|改成|改到|改回|增大|加大|减小|"
+                 r"提高|降低|缩小|(?<![未已没被是])(?<!即使)(开启|打开|关闭|关掉|启用|禁用)|建议设|ALTER SYSTEM|gs_guc", sentence, re.I):
+        for m in _SNAKE_IDENT.finditer(sentence):
+            tok = m.group(1)
+            if _looks_like_guc(tok):
+                _add(tok)
+    return found
 
 
 def recommendations(text: str) -> List[Tuple[str, str]]:
     """text 里「建议修改某参数」的句子 → [(参数名, 句子)]。
 
-    一句里同时有已知参数名与修改动词才算建议;带否定词(「不要调 query_dop」)的句子是禁止,不算。
-    只认已知参数名 —— 表名、列名不会被误认成参数。
+    一句里同时有参数名(已知清单或显式调参命令/内核参数名)与修改动词才算建议;
+    真正禁止调参的否定句不算,但「不用重启即可调大 X」这类正向建议不会被误豁免。
     """
     out: List[Tuple[str, str]] = []
     if _SQL_ONLY.match(text):            # 工具自己会话里执行的语句(如 SET statement_timeout),不是给人的建议
         return out
     for m in _SENTENCE.finditer(text):
         s = m.group(0)
-        names = _NAME.findall(s)
-        if not names or not _ADVICE.search(s) or _NEGATION.search(s):
+        if not _ADVICE.search(s) or _is_negated_advice(s):
             continue
-        out.extend((n, s.strip()) for n in dict.fromkeys(names))
+        names = _extract_candidate_gucs(s)
+        if not names:
+            continue
+        out.extend((n, s.strip()) for n in names)
     return out
 
 

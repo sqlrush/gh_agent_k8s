@@ -272,7 +272,8 @@ def _resolve_instance_key(conn_name: str, fallback: str = "") -> str:
         from common.env_profile import store as ep_store
         c = common.config.resolve(conn_name)
         return ep_store.instance_key_for(c)
-    except Exception:                                     # noqa: BLE001
+    except (common.ConfigError, OSError, ValueError) as exc:
+        print("warn: 解析实例键降级(%s)" % exc, file=sys.stderr)
         return fallback or conn_name or "default"
 
 
@@ -291,7 +292,8 @@ def apply_exemptions(ev: HealthEvidence, conn_name: str, *, kb_dir: Optional[pat
             eff_kb = None
         inst_key = _resolve_instance_key(conn_name, fallback=ev.conn)
         exs = ex_mod.effective_exemptions(inst_key, kb_dir=eff_kb)
-    except Exception:                                     # noqa: BLE001  豁免读取异常不阻断体检
+    except (OSError, ValueError, RuntimeError) as exc:
+        print("warn: 豁免规则加载失败，本次按未豁免输出(%s)" % exc, file=sys.stderr)
         return 0
     if not exs:
         return 0

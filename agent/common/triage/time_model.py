@@ -41,6 +41,10 @@ class TimeModelSummary:
     db_normal_signal: bool = False
     crosses_restart: bool = False
     ignored_srt_rows: int = 0
+    source_kind: str = "measured"      # measured(WDR快照实测) | derived(实时会话快照推导)
+    realtime_active_sessions: int = 0
+    realtime_waiting_sessions: int = 0
+    realtime_max_wait_s: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -62,6 +66,10 @@ class TimeModelSummary:
             "db_normal_signal": self.db_normal_signal,
             "crosses_restart": self.crosses_restart,
             "ignored_srt_rows": self.ignored_srt_rows,
+            "source_kind": self.source_kind,
+            "realtime_active_sessions": self.realtime_active_sessions,
+            "realtime_waiting_sessions": self.realtime_waiting_sessions,
+            "realtime_max_wait_s": self.realtime_max_wait_s,
         }
 
 
@@ -99,7 +107,11 @@ def detect_onset_shape(points: Sequence[Tuple[str, float]]) -> Tuple[str, str, f
     peak = max(vals)
     peak_idx = vals.index(peak)
     med = statistics.median(vals)
-    base = med if med > 0 else (min(v for v in vals if v > 0) if any(v > 0 for v in vals) else 1.0)
+    # 用前段基线与全窗中位数的较小正值作基线,避免持续阶跃 [100,500,500,500,500] 抬高中位数误判 steady
+    lead = vals[:max(1, len(vals) // 3)]
+    lead_med = statistics.median(lead)
+    pos_cands = [x for x in (med, lead_med) if x > 0]
+    base = min(pos_cands) if pos_cands else (min(v for v in vals if v > 0) if any(v > 0 for v in vals) else 1.0)
     ratio = round(peak / base, 2) if base > 0 else 0.0
     if peak <= max(base * _SIGNIFICANT_INCREASE_RATIO, 1.0):
         return "steady", "", ratio
@@ -230,7 +242,7 @@ def analyze_time_model(
     if cur_rate is not None:
         if cur_rate < _LOW_LOAD_DB_MS_PER_S and lock_ms < 1000.0:
             db_normal = True
-        elif baseline_db_ms_per_s and baseline_db_ms_per_s > 0 and cur_rate < baseline_db_ms_per_s * _SIGNIFICANT_INCREASE_RATIO:
+        elif baseline_db_ms_per_s and baseline_db_ms_per_s > 0 and cur_rate < baseline_db_ms_per_s * _SIGNIFICANT_INCREASE_RATIO and lock_ms < 1000.0:
             db_normal = True
     elif onset_shape == "steady" and dom_val <= 0:
         db_normal = True
@@ -257,10 +269,6 @@ def analyze_time_model(
     )
 
 
-REALTIME_SINGLE_LOCK_DOMINANT_PCT = 85.0
-REALTIME_COMPLEX_LOCK_DOMINANT_PCT = 65.0
-
-
 def derive_realtime_time_model(
     tm: TimeModelSummary,
     *,
@@ -269,14 +277,16 @@ def derive_realtime_time_model(
     total_waiters: int = 0,
     has_cycle: bool = False,
     root_xact_age_s: float = 0.0,
+    active_sessions: int = 0,
+    waiter_sum_wait_s: float = 0.0,
+    waiter_max_wait_s: float = 0.0,
 ) -> TimeModelSummary:
-    """无 WDR 快照增量时,根据当前实时阻塞链与等待状态推导时间模型。
+    """无 WDR 快照增量时,仅依据此刻实测的活跃/等锁会话数与等待者实测等待时长推导实时时间模型。
 
-    当 WDR 快照不可用或未传窗口导致 instance_time/events 为空时,
-    只要存在实时阻塞链,主等待类应识别为 LOCK_EVENT(发作形状 sudden):
-      · 单一明确根会话且无死锁环: 主导占比 85.0%(满足 ≥70% 解释阈值);
-      · 多根阻塞或存在死锁环: 主导占比 65.0%(需进一步多分支排查,不早停)。
-    已有快照时间模型数据(db_time_ms > 0 或 dominant_pct > 0)时保持原值不变。
+    严格不编造常量占比或用「根事务时长 × 等待数」冒充实测 DB_TIME:
+      · 等待占比由「等锁会话数 / 活跃会话数」实测相除得到(无活跃计数时以等锁数作分母);
+      · 锁等耗时仅汇总等待者实测 wait_s(无 wait_s 则记 0.0,不借根事务时长虚构);
+      · 显式标注 source_kind='derived',区隔于 WDR 快照实测('measured')。
     """
     if tm.db_time_ms > 0 or tm.dominant_pct > 0:
         return tm
@@ -284,13 +294,16 @@ def derive_realtime_time_model(
         return tm
 
     waiters = max(1, int(total_waiters or lock_edge_count))
-    est_sec = max(float(root_xact_age_s or 0.0), 1.0)
-    lock_ms = round(est_sec * 1000.0 * waiters, 2)
+    active = max(waiters, int(active_sessions or 0))
     single_clear_chain = (root_count == 1 and not has_cycle)
-    dom_pct = REALTIME_SINGLE_LOCK_DOMINANT_PCT if single_clear_chain else REALTIME_COMPLEX_LOCK_DOMINANT_PCT
+    # 多根或死锁环时不能按单根占比触发早停,由调用方结合 root_count/has_cycle 判定
+    dom_pct = round(min(100.0, (waiters / float(active)) * 100.0), 1)
+    sum_wait_s = max(0.0, float(waiter_sum_wait_s or 0.0))
+    max_wait_s = max(0.0, float(waiter_max_wait_s or 0.0))
+    lock_ms = round(sum_wait_s * 1000.0, 2) if sum_wait_s > 0 else round(max_wait_s * 1000.0, 2)
     event_name = "Lock/realtime_blocking_chain" if single_clear_chain else "Lock/realtime_multi_or_cycle"
     return TimeModelSummary(
-        db_time_ms=lock_ms,
+        db_time_ms=0.0,
         cpu_time_ms=tm.cpu_time_ms,
         io_time_ms=tm.io_time_ms,
         net_time_ms=tm.net_time_ms,
@@ -308,4 +321,8 @@ def derive_realtime_time_model(
         db_normal_signal=False,
         crosses_restart=tm.crosses_restart,
         ignored_srt_rows=tm.ignored_srt_rows,
+        source_kind="derived",
+        realtime_active_sessions=active,
+        realtime_waiting_sessions=waiters,
+        realtime_max_wait_s=round(max_wait_s, 1),
     )

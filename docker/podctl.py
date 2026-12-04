@@ -193,14 +193,23 @@ def opencode_agents(env: Mapping[str, str]) -> dict:
     role = (env.get("AGENT_ROLE") or ROLE_RUNTIME).strip()
     if role not in (ROLE_RUNTIME, ROLE_KB_IMPORT):
         raise ConfigError("AGENT_ROLE=%r 不认识,只能是 %s / %s" % (role, ROLE_RUNTIME, ROLE_KB_IMPORT))
-    agents: Dict[str, dict] = {"compaction": {"prompt": COMPACTION_PROMPT}}
+    agents: Dict[str, dict] = {
+        "compaction": {"prompt": COMPACTION_PROMPT},
+        "general": {"disable": True},
+        "explore": {"disable": True},
+    }
     if role == ROLE_RUNTIME and fanout_enabled(env):
         agents[SUBAGENT_WORKER_NAME] = {
             "description": "GaussDB 专项只读查证子代理(单支查证、≤1 KB JSON 返回、禁止嵌套)",
             "mode": "subagent",
             "steps": SUBAGENT_WORKER_STEPS,
             "prompt": SUBAGENT_WORKER_PROMPT,
-            "permission": {"task": "deny"},
+            "permission": {
+                "edit": "deny",
+                "webfetch": "deny",
+                "websearch": "deny",
+                "task": "deny",
+            },
         }
     return agents
 
@@ -211,9 +220,8 @@ def opencode_agents(env: Mapping[str, str]) -> dict:
 # 复合命令(管道、&&、$())逐条核对,`*` 能匹配 `/` 与空格,所以:先全拒,再放行,最后把放行里的漏洞拒回去。
 ROLE_RUNTIME, ROLE_KB_IMPORT = "runtime", "kb-import"
 ROOTSPEC_SEARCH = "/workspace/search_docs.py"     # 镜像里的根规范检索脚本(本行知识库不可用或查不到时用)
-# 根提示词里不写绝对路径,写这两个变量(shell 展开);opencode 按命令原文匹配规则,不展开变量,所以变量写法也要放行。
-# 变量能被 export 改指别处(opencode 不核对声明命令),但要执行得有文件在那里:诊断容器写不了文件;
-# 导入容器本来就能用 write 工具往可写的技能目录里写再按绝对路径执行 —— 变量写法没有多给能力。
+# 根提示词里写环境变量(由 shell 展开),opencode 按命令原文匹配规则,变量写法与固定路径均限定到技能脚本目录。
+# 运行时通过 BASH_ENV 锁定上述路径变量为只读。
 SKILLS_VAR, ROOTSPEC_VAR = "GSDB_SKILLS_DIR", "GSDB_ROOTSPEC_HOME"
 _PY = ("python3", "python")
 
@@ -225,43 +233,66 @@ def skills_dir(env: Mapping[str, str]) -> str:
 
 def _var_forms(var: str) -> tuple:
     return ("$%s" % var, "${%s}" % var, '"$%s' % var, '"${%s}' % var)
-_READ_ONLY_COMMANDS = ("cat", "grep", "head", "tail", "ls", "wc", "sort", "uniq", "cut", "date", "echo", "pwd",
-                       "ps", "df", "du", "free", "find", "cd", "stat", "file", "tree", "realpath", "basename",
-                       "dirname", "which", "diff", "true")
-# 无害的重定向后缀:丢弃输出或把错误并进标准输出。模型几乎每条命令都爱加 `2>/dev/null` / `2>&1`,
-# 一律拒掉时它会白撞一次再去掉重试(2026-10-24 测试环境导入工单时连撞三次)。只给放行过的命令补这几种结尾;
-# 一条命令里有两个以上 `>` 一律拒(`cat > x.py 2>/dev/null` 这类借安全结尾夹带写文件的)。
+
+
+# 纯只读命令(支持常规参数,受下方敏感路径与重定向规则约束)
+_READ_ONLY_COMMANDS = (
+    "cat", "grep", "head", "tail", "ls", "wc", "cut", "echo", "pwd",
+    "df", "du", "free", "find", "cd", "stat", "file", "realpath", "basename",
+    "dirname", "which", "diff", "true",
+)
+# 收紧只读命令的放行规则:对含输出文件或环境变更选项的命令仅放行安全的标准输入/只读形式
+_RESTRICTED_READ_ONLY = (
+    "sort", "sort -r", "sort -n", "sort -u", "sort -h",
+    "sort -rn", "sort -nr", "sort -ru", "sort -ur", "sort -nu", "sort -un",
+    "sort -rnu", "sort -nru", "sort -hr", "sort -rh",
+    "sort -k ?", "sort -k?", "sort -k ?,?",
+    "sort -rn -k ?", "sort -nr -k ?", "sort -n -k ?", "sort -r -k ?",
+    "sort -rn -k?", "sort -nr -k?", "sort -n -k?", "sort -r -k?",
+    "sort -k ? -n", "sort -k ? -rn", "sort -t ? -k ?", "sort -t ? -k ? -rn", "sort -t ? -k ? -nr",
+    "uniq", "uniq -c", "uniq -d", "uniq -u", "uniq -i",
+    "uniq -ci", "uniq -ic", "uniq -cd", "uniq -cu", "uniq -c -i", "uniq -i -c",
+    "date", "date -u", "date -I", "date -I*", "date +*", "date -u +*",
+)
+# 无害的重定向后缀:丢弃输出或把错误并进标准输出。只给放行过的命令补这几种结尾;一条命令里有两个以上 `>` 一律拒。
 _SAFE_REDIRECTS = ("2>/dev/null", "2> /dev/null", "2>&1", ">/dev/null", "> /dev/null")
+_SENSITIVE_PATH_DENY = (
+    "*/proc/*", "*environ*", "*opencode.json*", "*/data/oc/*", "*/gdaa/key*", "*/credentials/*",
+)
 _BASH_DENY_FINAL = (
-    "*>*>*",            # 两个以上重定向:借安全结尾夹带写文件
-    "*/../../*",        # 借技能目录跳出去执行别处的文件(技能之间的同级引用只有一层 ../)
-    "*/proc/*", "*environ*",            # 读别的进程 / 自己的环境(带了安全结尾也拒)
-    # find 能执行命令、删文件、把结果写进文件
+    "*>*>*",            # 多个重定向一律拒
+    "*/../../*",        # 限制多层目录穿越
+) + _SENSITIVE_PATH_DENY + (
+    # 收紧 find 与 date 的非只读参数
     "find *-exec*", "find *-execdir*", "find *-ok*", "find *-delete*", "find *-fprint*", "find *-fls*",
-    # export / declare 写了也拦不住:opencode 只给语法树里的「命令」节点生成匹配项,声明命令不核对
-    # (scripts/check-opencode-permissions.py 实测)。环境里不放凭据(凭据代理)才是兜底。
+    "date *-s*", "date *--set*", "date *-f*", "date *--file*",
+    # 拒绝环境导出与查看命令
     "env", "env *", "printenv", "printenv *", "set", "set *", "export", "export *", "declare *",
 )
-# heredoc 交给技能脚本(2026-12-01,v1.5.5)。技能要求用 `<<'SQL'` 把 SQL / JSON / 死锁日志交给脚本的标准输入;
-# opencode 拿去匹配的是整条「带重定向的语句」原文,heredoc 正文也在里面(1.18.27 源码:命令节点的父节点是
-# redirected_statement 时取父节点全文),正文里的 `>`、`>=`、`<>`、`->` 撞上 `*>*` 整条被拒,模型只好改写条件。
-# 只给技能脚本(python3)放行**加引号**的这几个标记:加引号时 bash 不展开正文,正文只是交给脚本的数据;
-# 不加引号的 `<<SQL` 会展开 $(...),不放行。标记必须在命令行末尾,后面只许跟这几种安全结尾。
+# heredoc 交给技能脚本(2026-12-01,v1.5.5)。只给 python3 技能脚本放行加引号的标记与安全结尾。
 _HEREDOC_MARKS = ("SQL", "JSON", "EOF")
 _HEREDOC_TAILS = ("", " 2>&1", " 2>/dev/null")
-# 命令行(标记之前)里出现这些仍然拒:写文件的重定向、跳出技能目录、读别的进程 / 环境(同 _BASH_DENY_FINAL)
-_HEREDOC_HEADER_DENY = ("*>*", "*/../../*", "*/proc/*", "*environ*")
+# heredoc 命令行(标记之前)里出现重定向、多层目录穿越或敏感路径时一律拒
+_HEREDOC_HEADER_DENY = ("*>*", "*/../../*") + _SENSITIVE_PATH_DENY
+
+
+def _skill_script_patterns(skills: str) -> list:
+    """固定技能脚本目录放行路径(gaussdb-*/scripts/*.py),区分无引号与双引号变量写法。"""
+    unquoted = (skills,) + _var_forms(SKILLS_VAR)[:2]
+    quoted = _var_forms(SKILLS_VAR)[2:]
+    out = []
+    for py in _PY:
+        for d in unquoted:
+            base = "%s %s/gaussdb-*/scripts/*.py" % (py, d)
+            out.extend((base, base + " *"))
+        for d in quoted:
+            base = '%s %s/gaussdb-*/scripts/*.py"' % (py, d)
+            out.extend((base, base + " *"))
+    return out
 
 
 def _heredoc_rules(skill_cmds) -> list:
-    """技能脚本接加引号 heredoc 的放行,以及把命令行上的写文件、越界拒回去的规则;按顺序追加在全部规则最后。
-
-    放行写成 `<技能前缀> <<'SQL'<安全结尾>\\n*\\nSQL`:标记后面紧跟换行,正文任意,以结束标记收尾。
-    `*` 能跨行,放行里的 `*` 也能吞下命令行上的 `> /tmp/x`,所以紧接着用 `*>*<<'*` 拒回去:放行要求文本里有一处
-    「<<'标记'<结尾>换行」,命令行上的 `>` 不在这一处里面(结尾里的 2>&1 这类除外)就一定在它前面;正文里的 `>`
-    都在它后面,不受影响(除非正文自己又有一行以 <<'... 结尾 —— 那是误拒,不是放过)。
-    heredoc 之后另起一行的命令、管道、$(...) 是 opencode 单独核对的命令,走原来的规则。
-    """
+    """技能脚本接加引号 heredoc 的放行,以及把命令行上的重定向、越界与敏感路径拒回去的规则;按顺序追加在全部规则最后。"""
     rules = [("%s <<'%s'%s\n*\n%s" % (cmd, mark, tail, mark), "allow")
              for cmd in skill_cmds if cmd.startswith("python3 ")
              for mark in _HEREDOC_MARKS for tail in _HEREDOC_TAILS]
@@ -269,37 +300,35 @@ def _heredoc_rules(skill_cmds) -> list:
 
 
 def opencode_permissions(env: Mapping[str, str]) -> dict:
-    """按容器角色给 opencode 的工具权限。AGENT_ROLE 由镜像定(kb-import 镜像里是 kb-import)。
-
-    诊断容器:不能编辑文件;导入容器:kb-init 要用 write 工具写草稿(draft/NNN.json),编辑放行(只有知识库管理员进得来)。
-    两者都不能联网、只能用 gaussdb-* 技能;bash 只放行技能脚本与几个只读命令。凭据本来就不在这个容器里
-    (凭据代理,docker/credproxy.py),这一层是纵深防御。
-    """
+    """按容器角色给 opencode 的工具权限。AGENT_ROLE 由镜像定(kb-import 镜像里是 kb-import)。"""
     role = (env.get("AGENT_ROLE") or ROLE_RUNTIME).strip()
     if role not in (ROLE_RUNTIME, ROLE_KB_IMPORT):
         raise ConfigError("AGENT_ROLE=%r 不认识,只能是 %s / %s" % (role, ROLE_RUNTIME, ROLE_KB_IMPORT))
     skills = skills_dir(env)
-    # 顺序就是规则:先全拒 → 放行技能脚本与只读命令 → 拒掉一切重定向 → 给放行过的命令补安全结尾 → 再拒漏洞
-    # → 技能脚本接加引号的 heredoc(正文里可以有 `>`)→ 把 heredoc 命令行上的重定向与越界拒回去。
-    skill_cmds = ["%s %s/gaussdb-*" % (py, d) for py in _PY for d in (skills,) + _var_forms(SKILLS_VAR)]
+    # 顺序就是规则:先全拒 → 放行技能脚本与只读命令 → 拒掉一切重定向 → 给放行过的命令补安全结尾 → 再拒受限规则
+    # → 技能脚本接加引号的 heredoc(正文里可以有 `>`)→ 把 heredoc 命令行上的重定向、越界与敏感路径拒回去。
+    skill_cmds = _skill_script_patterns(skills)
     allowed = list(skill_cmds)
     search = [ROOTSPEC_SEARCH] + ["%s/search_docs.py" % v for v in _var_forms(ROOTSPEC_VAR)[:2]] \
         + ['%s/search_docs.py"' % v for v in _var_forms(ROOTSPEC_VAR)[2:]]
     allowed += ["%s %s" % (py, s) + tail for py in _PY for s in search for tail in ("", " *")]   # 根规范检索
     allowed += [p for cmd in _READ_ONLY_COMMANDS for p in (cmd, cmd + " *")]
+    allowed += list(_RESTRICTED_READ_ONLY)
     bash: Dict[str, str] = {"*": "deny"}
     bash.update((p, "allow") for p in allowed)
-    bash["*>*"] = "deny"                                # 重定向写文件:`cat > x.py` 写出脚本再借技能路径执行
+    bash["*>*"] = "deny"
     bash.update((p + suffix, "allow") for p in allowed if p.endswith("*") for suffix in _SAFE_REDIRECTS)
     bash.update((p, "deny") for p in _BASH_DENY_FINAL)
     bash.update(_heredoc_rules(skill_cmds))
     task_perm = {"*": "deny", "gsdb-*": "allow"} if (role == ROLE_RUNTIME and fanout_enabled(env)) else "deny"
+    read_perm: Dict[str, str] = {"*": "allow"}
+    read_perm.update((pat, "deny") for pat in _SENSITIVE_PATH_DENY)
     return {
         "edit": "deny" if role == ROLE_RUNTIME else "allow",
         "webfetch": "deny", "websearch": "deny",               # 数据不出域
         "skill": {"*": "deny", "gaussdb-*": "allow"},
         "task": task_perm,
-        "read": "allow", "glob": "allow", "grep": "allow", "list": "allow",
+        "read": read_perm, "glob": "allow", "grep": "allow", "list": "allow",
         "external_directory": "allow",          # 知识库 $GSDB_KB_DIR 与根规范 $GSDB_ROOTSPEC_HOME/docs 在项目目录之外,模型要能读原文
         "bash": bash,
     }

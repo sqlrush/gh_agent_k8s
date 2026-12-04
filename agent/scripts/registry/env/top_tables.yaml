@@ -9,25 +9,40 @@ params:
     type: INTEGER
     description: 返回表条数上限
 sql: |
-  SELECT n.nspname::text AS schema_name,
-         c.relname::text AS table_name,
-         pg_total_relation_size(c.oid)::bigint AS total_bytes,
-         pg_relation_size(c.oid)::bigint AS table_bytes,
-         c.reltuples::bigint AS est_rows,
-         c.relpages::bigint AS relpages,
+  WITH cand AS (
+      SELECT c.oid,
+             n.nspname::text AS schema_name,
+             c.relname::text AS table_name,
+             c.reltuples::bigint AS est_rows,
+             CASE WHEN c.parttype = 'p'
+                  THEN COALESCE((SELECT sum(p.relpages) FROM pg_partition p WHERE p.parentid = c.oid), 0)::bigint
+                  ELSE c.relpages::bigint END AS relpages,
+             COALESCE(array_to_string(c.reloptions, ','), '') AS reloptions
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE c.relkind IN ('r', 'p')
+         AND n.nspname NOT IN ('pg_catalog','information_schema','dbe_perf','snapshot','sys','pkg_service','cstore','db4ai','dbe_pldebugger','dbe_pldeveloper','pkg_util','blockchain','sqladvisor','dbe_sql_util')
+         AND n.nspname NOT LIKE 'pg_toast%'
+       ORDER BY CASE WHEN c.parttype = 'p'
+                     THEN COALESCE((SELECT sum(p.relpages) FROM pg_partition p WHERE p.parentid = c.oid), 0)
+                     ELSE c.relpages END DESC
+       LIMIT GREATEST({{limit}} * 3, 50)
+  )
+  SELECT cand.schema_name,
+         cand.table_name,
+         pg_total_relation_size(cand.oid)::bigint AS total_bytes,
+         pg_relation_size(cand.oid)::bigint AS table_bytes,
+         cand.est_rows,
+         cand.relpages,
          COALESCE(s.n_live_tup, 0)::bigint AS n_live_tup,
          COALESCE(s.n_dead_tup, 0)::bigint AS n_dead_tup,
          COALESCE(s.seq_scan, 0)::bigint AS seq_scan,
          COALESCE(s.idx_scan, 0)::bigint AS idx_scan,
-         (SELECT count(*) FROM pg_index i WHERE i.indrelid = c.oid)::bigint AS index_cnt,
-         COALESCE(array_to_string(c.reloptions, ','), '') AS reloptions,
+         (SELECT count(*) FROM pg_index i WHERE i.indrelid = cand.oid)::bigint AS index_cnt,
+         cand.reloptions,
          COALESCE(to_char(GREATEST(s.last_vacuum, s.last_autovacuum), 'YYYY-MM-DD HH24:MI:SS'), '') AS last_vac,
          COALESCE(to_char(GREATEST(s.last_analyze, s.last_autoanalyze), 'YYYY-MM-DD HH24:MI:SS'), '') AS last_ana
-    FROM pg_class c
-    JOIN pg_namespace n ON n.oid = c.relnamespace
-    LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
-   WHERE c.relkind IN ('r', 'p')
-     AND n.nspname NOT IN ('pg_catalog','information_schema','dbe_perf','snapshot','sys','pkg_service','cstore','db4ai','dbe_pldebugger','dbe_pldeveloper','pkg_util','blockchain','sqladvisor','dbe_sql_util')
-     AND n.nspname NOT LIKE 'pg_toast%'
-   ORDER BY pg_total_relation_size(c.oid) DESC
+    FROM cand
+    LEFT JOIN pg_stat_user_tables s ON s.relid = cand.oid
+   ORDER BY total_bytes DESC
    LIMIT {{limit}};

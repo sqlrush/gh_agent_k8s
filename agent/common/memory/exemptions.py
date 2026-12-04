@@ -122,7 +122,9 @@ def load_shared_exemptions(
     for path in sorted(root.glob("*.y*ml")):
         try:
             raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            import sys as _sys
+            print("warn: 共享豁免文件 %s 解析失败，已跳过(%s)" % (path.name, exc), file=_sys.stderr)
             continue
         rows = raw.get("exemptions") if isinstance(raw, Mapping) else raw
         if not isinstance(rows, list):
@@ -171,15 +173,10 @@ def load_local_exemptions(instance_key: str) -> Tuple[Exemption, ...]:
 
 
 def save_local_exemptions(instance_key: str, items: Sequence[Exemption]) -> pathlib.Path:
+    from .. import io_util
     path = local_exemptions_path(instance_key)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
     payload = {"instance_key": instance_key, "exemptions": [e.to_dict() for e in items]}
-    tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
-    return path
+    return io_util.atomic_write_0600(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
 def add_local_exemption(

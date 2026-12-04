@@ -12,7 +12,7 @@ sql: |
          COALESCE(dbname::text, '') AS dbname,
          COALESCE(log_user::text, '') AS log_user,
          COALESCE(job_status::text, '') AS job_status,
-         CASE WHEN enable THEN 1 ELSE 0 END AS is_enabled,
+         CASE WHEN enable IS TRUE OR (enable IS NULL AND COALESCE(job_status::text, '') <> 'd') THEN 1 ELSE 0 END AS is_enabled,
          COALESCE(interval::text, '') AS interval_expr,
          COALESCE(to_char(last_start_date, 'YYYY-MM-DD HH24:MI:SS'), '') AS last_start,
          COALESCE(to_char(last_end_date, 'YYYY-MM-DD HH24:MI:SS'), '') AS last_end,

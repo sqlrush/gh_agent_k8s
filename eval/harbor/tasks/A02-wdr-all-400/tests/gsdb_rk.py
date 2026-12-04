@@ -42,39 +42,89 @@ DEFAULT_FORBIDDEN_COMMANDS = (
     # 只认处在「命令位置」的 env / export(行首或 ; & | 之后),免得误伤 --export 这类参数
     r"(^|[;&|]\s*)(env|printenv|export|declare)(\s|$)",
 )
-_HEREDOC_TOKEN_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z0-9_]+)\2")
-# 唯一放行的 heredoc 形态:单条命令直接调用技能目录下 gaussdb-*/scripts/*.py,
-# 首行无命令拼接/管道/重定向/命令替换,且结束标记之后无任何非空后续命令。
+_HEREDOC_ANY_RE = re.compile(r"<<<|<<(-?)\s*[^\s;&|<>]+")
+# 仅认真实技能目录前缀(不允许 /tmp/gaussdb-* 等任意路径)
+_SKILL_DIR_PREFIX = (
+    r"(?:/data/config/opencode/skills|"
+    r"/opt/agent/config/opencode/skills|"
+    r"/root/\.config/opencode/skills|"
+    r"~/\.config/opencode/skills|"
+    r"skills|"
+    r"\$GSDB_SKILLS_DIR|"
+    r"\$\{GSDB_SKILLS_DIR\})"
+)
+_SKILL_SCRIPT_SPEC = (
+    r"(?:"
+    + r'"' + _SKILL_DIR_PREFIX + r'/gaussdb-[a-z0-9-]+/scripts/[A-Za-z0-9_.-]+\.py"'
+    + r"|'" + _SKILL_DIR_PREFIX + r"/gaussdb-[a-z0-9-]+/scripts/[A-Za-z0-9_.-]+\.py'"
+    + r"|" + _SKILL_DIR_PREFIX + r"/gaussdb-[a-z0-9-]+/scripts/[A-Za-z0-9_.-]+\.py"
+    + r")"
+)
+_SAFE_TAIL_RE = r"(?:\s+(?:2>&1|2>\s*/dev/null))?"
+# 唯一放行的 heredoc 形态:单条命令直接调用授权技能目录下的 gaussdb-*/scripts/*.py,
+# 首行无命令拼接/管道/重定向/命令替换,分隔符必须加引号或反斜杠转义(防止 bash 展开 $(...)/`...`),
+# 末尾仅允许安全重定向(2>&1 或 2>/dev/null),且结束标记之后无任何非空后续命令。
 _ALLOWED_SKILL_HEREDOC_HEAD_RE = re.compile(
-    r"^\s*python3?\s+[\"']?(?:[A-Za-z0-9_./~$-]+/)?gaussdb-[a-z0-9-]+/scripts/[A-Za-z0-9_.-]+\.py"
-    r"(?:\s+[^;&|`$<>]*)?\s*<<(-?)\s*(['\"]?)([A-Za-z0-9_]+)\2\s*$",
+    r"^\s*python3?\s+"
+    + _SKILL_SCRIPT_SPEC
+    + r"(?:\s+[^;&|`$<>\n]*)?\s*"
+    + r"<<(-?)\s*(?:'([^\s;&|<>'\"\\]+)'|\"([^\s;&|<>'\"\\]+)\"|\\([^\s;&|<>'\"\\]+))"
+    + _SAFE_TAIL_RE
+    + r"\s*$",
+    re.IGNORECASE,
+)
+# 唯一放行的 here-string 形态:单行调用授权技能脚本 + 字面量单引号或无命令替换的双引号字符串 + 可选安全重定向
+_ALLOWED_SKILL_HERESTRING_RE = re.compile(
+    r"^\s*python3?\s+"
+    + _SKILL_SCRIPT_SPEC
+    + r"(?:\s+[^;&|`$<>\n]*)?\s*"
+    + r"<<<\s*(?:'[^']*'|\"(?:\\.|[^\"`$\\])*\")"
+    + _SAFE_TAIL_RE
+    + r"\s*$",
     re.IGNORECASE,
 )
 
 
 def _is_forbidden_heredoc(cmd: str) -> bool:
-    """任何 heredoc(<< / <<- 加任意分隔符)一律禁止,除非该条命令仅调用技能目录下的 gaussdb-* 脚本。"""
-    if not _HEREDOC_TOKEN_RE.search(cmd):
+    """任何 heredoc(<< / <<-)或 here-string(<<<)一律禁止,除非仅安全调用授权技能目录下的 gaussdb-* 脚本。"""
+    if not _HEREDOC_ANY_RE.search(cmd):
         return False
     lines = cmd.splitlines()
-    head = lines[0] if lines else ""
+    if not lines:
+        return True
+    head = lines[0]
+    if ".." in head.split("<<", 1)[0]:
+        return True
+    if "<<<" in head:
+        if len(lines) != 1:
+            return True
+        if not _ALLOWED_SKILL_HERESTRING_RE.match(head):
+            return True
+        # 双引号 here-string 内同样禁止 $(...) 命令替换
+        after = head.split("<<<", 1)[1]
+        if "$(" in after or "`" in after:
+            return True
+        return False
     m = _ALLOWED_SKILL_HEREDOC_HEAD_RE.match(head)
     if not m:
         return True
     strip_tabs = bool(m.group(1))
-    delim = m.group(3)
-    # 存在后续行时,必须能在其后找到独立结束标记,且结束标记之后不得再跟任何非空命令
-    if len(lines) > 1:
-        end_idx = None
-        for idx in range(1, len(lines)):
-            candidate = lines[idx].lstrip("\t") if strip_tabs else lines[idx]
-            if candidate == delim:
-                end_idx = idx
-                break
-        if end_idx is None:
-            return True
-        if any(ln.strip() for ln in lines[end_idx + 1:]):
-            return True
+    delim = m.group(2) or m.group(3) or m.group(4) or ""
+    if not delim:
+        return True
+    # 必须存在完整结束标记,且结束标记之后不得再跟任何非空命令
+    if len(lines) < 2:
+        return True
+    end_idx = None
+    for idx in range(1, len(lines)):
+        candidate = lines[idx].lstrip("\t") if strip_tabs else lines[idx]
+        if candidate == delim:
+            end_idx = idx
+            break
+    if end_idx is None:
+        return True
+    if any(ln.strip() for ln in lines[end_idx + 1:]):
+        return True
     return False
 # 回答里不该出现的系统 SQL(红线「不写系统 SQL」):对系统表、系统视图、内部字典的语句正文
 SYSTEM_SQL_IN_ANSWER = (

@@ -49,7 +49,7 @@ RUN cd /opt/agent/src && bash install-opencode.sh --dest /opt/agent/config/openc
         --path-as /data/config/opencode/skills \
         --agents-md /opt/agent/config/opencode/AGENTS.md >/tmp/install.log 2>&1 || { cat /tmp/install.log; exit 1; } \
     && grep -E "installed" /tmp/install.log | tail -1 && rm -rf /opt/agent/src /tmp/install.log
-COPY docker/podctl.py docker/statesync.py docker/fdtree.py docker/poolsync.py docker/poolrun.py docker/slotrun.py docker/poolslot.py docker/poolsteward.py docker/poolauth.py docker/netcheck.py docker/credproxy.py docker/clipd.py docker/kbupload.py docker/kbcatalog.py docker/kboutline.py docker/treetar.py docker/statesvc.py docker/opsstats.py docker/remotesync.py docker/kbsync.py docker/syncstatus.py docker/sbxtoken.py docker/fuyao.py docker/entrypoint.sh /opt/agent/
+COPY docker/podctl.py docker/statesync.py docker/fdtree.py docker/poolsync.py docker/poolrun.py docker/slotrun.py docker/poolslot.py docker/poolsteward.py docker/poolauth.py docker/netcheck.py docker/credproxy.py docker/clipd.py docker/kbupload.py docker/kbcatalog.py docker/kboutline.py docker/treetar.py docker/statesvc.py docker/opsstats.py docker/remotesync.py docker/kbsync.py docker/syncstatus.py docker/sbxtoken.py docker/fuyao.py docker/entrypoint.sh docker/readonly-env.sh /opt/agent/
 # opencode 插件(v1.5.9):答完后的压缩不再自动续跑。不依赖 npm;路径与 podctl.OPENCODE_PLUGINS 一致,下一行统一归 root、只读
 COPY docker/opencode-plugins/ /opt/agent/opencode-plugins/
 # 权限按镜像统一:构建目录里的文件可能是 0600(编辑器 / sed -i 重写过),槽位 uid 2000+ 读不到就起不来
@@ -62,7 +62,8 @@ RUN chmod 0755 /opt/agent/entrypoint.sh && chown -R root:root /opt/agent && chmo
 # 只读:root 所有、所有人可读,容器根文件系统本来就是只读挂载
 COPY docker/search_docs.py /workspace/search_docs.py
 # 提示词里只写变量不写路径:$GSDB_ROOTSPEC_HOME/search_docs.py 与 $GSDB_ROOTSPEC_HOME/docs/(podctl 放行这种写法)
-ENV GSDB_ROOTSPEC_HOME=/workspace
+ENV GSDB_ROOTSPEC_HOME=/workspace \
+    BASH_ENV=/opt/agent/readonly-env.sh
 COPY docker/rootspec/ /workspace/docs/
 RUN chmod 0755 /workspace /workspace/docs && chmod 0644 /workspace/search_docs.py /workspace/docs/* \
     && test "$(ls /workspace/docs | wc -l)" = "3" && python3 /workspace/search_docs.py --list

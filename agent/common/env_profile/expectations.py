@@ -103,7 +103,25 @@ def _as_float_opt(raw: str, default: float) -> float:
 
 
 def _derive_autovacuum(params: ParamLayer, config: ConfigLayer) -> Tuple[AutovacuumExpectation, ...]:
+    has_guc = bool(params.groups.get("autovacuum")) or any(
+        params.get(k) for k in ("autovacuum", "autovacuum_vacuum_threshold", "autovacuum_vacuum_scale_factor")
+    )
+    if not has_guc:
+        return tuple(
+            AutovacuumExpectation(
+                table=("%s.%s" % (str(t.get("schema") or t.get("schema_name") or "").strip(),
+                                  str(t.get("table") or t.get("table_name") or "").strip())).strip("."),
+                live_tup=max(0, _as_int_opt(t.get("est_rows", t.get("n_live_tup", 0)), 0)),
+                threshold=0, scale=0.0, trigger_dead_tup=0, source="unavailable", enabled=False,
+            )
+            for t in config.top_tables if str(t.get("table") or t.get("table_name") or "").strip()
+        )
     global_enabled = _as_bool_opt(params.get("autovacuum", "on"), True)
+    av_mode = str(params.get("autovacuum_mode", "") or "").strip().lower()
+    if av_mode in ("analyze", "none"):
+        global_enabled = False
+    if params.get("track_counts") and not _as_bool_opt(params.get("track_counts"), True):
+        global_enabled = False
     global_thresh = _as_int_opt(params.get("autovacuum_vacuum_threshold", "50"), 50)
     global_scale = _as_float_opt(params.get("autovacuum_vacuum_scale_factor", "0.2"), 0.2)
     out: List[AutovacuumExpectation] = []
@@ -113,21 +131,35 @@ def _derive_autovacuum(params: ParamLayer, config: ConfigLayer) -> Tuple[Autovac
         if not name:
             continue
         fq = "%s.%s" % (schema, name) if schema else name
-        live = max(0, _as_int_opt(tbl.get("n_live_tup", 0), 0))
+        # 按内核源码与 505 文档公式优先使用 pg_class.reltuples(est_rows),缺失时回退 n_live_tup
+        raw_rows = tbl["est_rows"] if "est_rows" in tbl else tbl.get("n_live_tup", 0)
+        rel_rows = max(0, _as_int_opt(raw_rows, 0))
         opts = parse_reloptions(str(tbl.get("reloptions") or ""))
+        if opts.get("storage_type", "").lower() == "ustore":
+            out.append(AutovacuumExpectation(
+                table=fq, live_tup=rel_rows, threshold=0, scale=0.0,
+                trigger_dead_tup=0, source="ustore_skip", enabled=False,
+            ))
+            continue
+        raw_t = opts.get("autovacuum_vacuum_threshold", "")
+        raw_s = opts.get("autovacuum_vacuum_scale_factor", "")
+        t_val = _as_int_opt(raw_t, global_thresh) if raw_t else global_thresh
+        s_val = _as_float_opt(raw_s, global_scale) if raw_s else global_scale
+        # 表级 -1 表示继承全局配置
+        thresh = global_thresh if t_val < 0 else t_val
+        scale = global_scale if s_val < 0 else s_val
+        tbl_enabled = _as_bool_opt(opts.get("autovacuum_enabled", ""), global_enabled)
+        enabled = bool(global_enabled and tbl_enabled)
         has_override = any(
-            k in opts for k in ("autovacuum_vacuum_threshold", "autovacuum_vacuum_scale_factor", "autovacuum_enabled")
+            (k == "autovacuum_enabled" and k in opts)
+            or (k == "autovacuum_vacuum_threshold" and k in opts and t_val >= 0)
+            or (k == "autovacuum_vacuum_scale_factor" and k in opts and s_val >= 0)
+            for k in ("autovacuum_vacuum_threshold", "autovacuum_vacuum_scale_factor", "autovacuum_enabled")
         )
-        enabled = _as_bool_opt(opts.get("autovacuum_enabled", ""), global_enabled)
-        thresh = _as_int_opt(opts.get("autovacuum_vacuum_threshold", ""), global_thresh)
-        scale = _as_float_opt(opts.get("autovacuum_vacuum_scale_factor", ""), global_scale)
-        trigger = int(thresh + scale * live)
+        trigger = int(thresh + scale * rel_rows)
         out.append(
             AutovacuumExpectation(
-                table=fq,
-                live_tup=live,
-                threshold=thresh,
-                scale=scale,
+                table=fq, live_tup=rel_rows, threshold=thresh, scale=scale,
                 trigger_dead_tup=trigger,
                 source="table_reloptions" if has_override else "global_guc",
                 enabled=enabled,
@@ -140,6 +172,7 @@ def _derive_lock_wait_behavior(params: ParamLayer) -> str:
     lock_s = parse_timeout_sec(params.get("lockwait_timeout"), "ms")
     upd_s = parse_timeout_sec(params.get("update_lockwait_timeout"), "ms")
     idle_s = parse_timeout_sec(params.get("idle_in_transaction_session_timeout"), "ms")
+    sess_s = parse_timeout_sec(params.get("session_timeout"), "s")
     stmt_s = parse_timeout_sec(params.get("statement_timeout"), "ms")
     parts: List[str] = []
     if lock_s is not None:
@@ -148,22 +181,44 @@ def _derive_lock_wait_behavior(params: ParamLayer) -> str:
         parts.append("行更新等锁 %.0fs" % upd_s if upd_s > 0 else "无行更新等锁超时")
     if idle_s is not None:
         if idle_s <= 0:
-            parts.append("无空闲事务超时 → 持锁空闲事务不会自动断开，等待者会持续挂起")
+            if sess_s is not None and sess_s > 0:
+                parts.append("无空闲事务超时，但 session_timeout=%.0fs 会主动断开空闲会话（含持锁空闲事务）" % sess_s)
+            else:
+                parts.append("无空闲事务超时 → 持锁空闲事务不会自动断开，等待者会持续挂起")
         else:
             parts.append("空闲事务 %.0fs 自动断开" % idle_s)
+    elif sess_s is not None and sess_s > 0:
+        parts.append("空闲会话 %.0fs 自动断开(session_timeout)" % sess_s)
     if stmt_s is not None and stmt_s > 0:
         parts.append("单句超时 %.0fs" % stmt_s)
     return "、".join(parts)
 
 
-def _derive_like_btree(params: ParamLayer) -> Tuple[Optional[bool], str]:
-    collate = str(params.get("lc_collate") or "").strip()
+def _derive_like_btree(version: VersionLayer, params: ParamLayer) -> Tuple[Optional[bool], str]:
+    # 优先目标业务库 datcollate,缺失时回退 config.settings 的 lc_collate
+    # 双版实测:仅 C / POSIX 支持前缀 LIKE 普通 B-Tree 索引,C.utf8/C.UTF-8 均走 Seq Scan
+    collate = str(version.db_collate or params.get("lc_collate") or "").strip()
     if not collate:
         return None, ""
     upper = collate.upper()
-    if upper in ("C", "POSIX", "C.UTF-8", "C.UTF8"):
+    if upper in ("C", "POSIX"):
         return True, collate
     return False, collate
+
+
+def _derive_conn_threshold(params: ParamLayer) -> Optional[int]:
+    raw_max = params.get("max_connections")
+    max_conn = _as_int_opt(raw_max, 0) if raw_max else 0
+    if max_conn <= 0:
+        return None
+    if _as_bool_opt(params.get("enable_thread_pool", ""), False):
+        attr = str(params.get("thread_pool_attr") or "").strip()
+        m = re.match(r"^\s*(\d+)", attr)
+        if m and int(m.group(1)) > 0:
+            return int(m.group(1))
+        return max_conn
+    reserved = max(0, _as_int_opt(params.get("sysadmin_reserved_connections", "0"), 0))
+    return max(1, max_conn - reserved) if reserved < max_conn else max_conn
 
 
 def _derive_capabilities_boundary(
@@ -175,10 +230,11 @@ def _derive_capabilities_boundary(
     can: List[str] = ["realtime_lock", "realtime_sessions"]
     cannot: List[str] = ["disk_free_capacity", "os_iops_detail"]
     wdr_snaps = _as_int_opt(monitor.wdr.get("total_snaps", 0), 0)
+    wdr_unknown = str(monitor.wdr.get("status") or "") == "unknown"
     wdr_on = _as_bool_opt(params.get("enable_wdr_snapshot", ""), bool(monitor.wdr.get("enabled")))
     if wdr_on and wdr_snaps >= 2:
         can.append("wdr_window_compare")
-    else:
+    elif not wdr_unknown:
         cannot.append("wdr_window_compare")
     stmt_rows = _as_int_opt(monitor.statement_history.get("rows", 0), 0)
     if version.role == "standby":
@@ -210,12 +266,9 @@ def derive_expectations(
     """根据四层环境采集结果推导出可直接给诊断/健康检查复用的行为预期。"""
     triggers = _derive_autovacuum(params, config)
     work_mem_mb = parse_memory_mb(params.get("work_mem"), default_unit="kB")
-    raw_max_conn = params.get("max_connections")
-    max_conn = _as_int_opt(raw_max_conn, 0) if raw_max_conn else None
-    if max_conn is not None and max_conn <= 0:
-        max_conn = None
+    max_conn = _derive_conn_threshold(params)
     lock_beh = _derive_lock_wait_behavior(params)
-    like_ok, lc_collate = _derive_like_btree(params)
+    like_ok, lc_collate = _derive_like_btree(version, params)
     can_ans, cannot_ans = _derive_capabilities_boundary(version, params, config, monitor)
     return BehaviorExpectation(
         autovacuum_triggers=triggers,

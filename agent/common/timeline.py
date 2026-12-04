@@ -9,12 +9,40 @@ import datetime as _dt
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment]
+    ZoneInfoNotFoundError = Exception  # type: ignore[assignment]
 
 TZ_SHANGHAI = _dt.timezone(_dt.timedelta(hours=8))
 _TZ_COMPACT_RE = re.compile(r"([+-]\d{2})(\d{2})$")
 _TZ_SHORT_RE = re.compile(r"([+-]\d{2})$")
 _STATS_MIN_AGE_HOURS = 1.0
 _COVERAGE_WARN_FLOOR = 0.80
+
+
+def resolve_tz(tz_name: str = "") -> _dt.tzinfo:
+    """将数据库 TimeZone 字符串解析为 tzinfo;无法识别时默认东八区(+08:00)。"""
+    raw = str(tz_name or "").strip()
+    if not raw:
+        return TZ_SHANGHAI
+    up = raw.upper()
+    if up in ("UTC", "GMT", "UTC+0", "GMT+0", "Z"):
+        return _dt.timezone.utc
+    if up in ("PRC", "ASIA/SHANGHAI", "CST", "UTC+8", "GMT+8", "+08:00", "+0800"):
+        return TZ_SHANGHAI
+    m = re.fullmatch(r"([+-])(\d{1,2})(?::?(\d{2}))?", raw)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        hrs, mins = int(m.group(2)), int(m.group(3) or "0")
+        return _dt.timezone(_dt.timedelta(minutes=sign * (hrs * 60 + mins)))
+    if ZoneInfo is not None:
+        try:
+            return ZoneInfo(raw)
+        except ZoneInfoNotFoundError:
+            pass
+    return TZ_SHANGHAI
 
 
 @dataclass(frozen=True)
@@ -79,10 +107,11 @@ class ReliabilityInfo:
         }
 
 
-def parse_ts(raw: Any) -> Optional[_dt.datetime]:
-    """解析常见时间串并归一化到东八区(+08:00);无法解析返回 None。"""
+def parse_ts(raw: Any, *, default_tz: Optional[_dt.tzinfo] = None) -> Optional[_dt.datetime]:
+    """解析常见时间串并归一化到东八区(+08:00);无时区串按 default_tz(默认东八区)解释。"""
+    src_tz = default_tz or TZ_SHANGHAI
     if isinstance(raw, _dt.datetime):
-        return raw.astimezone(TZ_SHANGHAI) if raw.tzinfo else raw.replace(tzinfo=TZ_SHANGHAI)
+        return raw.astimezone(TZ_SHANGHAI) if raw.tzinfo else raw.replace(tzinfo=src_tz).astimezone(TZ_SHANGHAI)
     text = str(raw or "").strip()
     if not text:
         return None
@@ -104,7 +133,7 @@ def parse_ts(raw: Any) -> Optional[_dt.datetime]:
                 continue
         else:
             return None
-    return dt.astimezone(TZ_SHANGHAI) if dt.tzinfo else dt.replace(tzinfo=TZ_SHANGHAI)
+    return dt.astimezone(TZ_SHANGHAI) if dt.tzinfo else dt.replace(tzinfo=src_tz).astimezone(TZ_SHANGHAI)
 
 
 def format_ts(dt: _dt.datetime) -> str:
@@ -121,9 +150,10 @@ def make_event(
     summary: str,
     objects: Sequence[str] = (),
     evidence_id: str = "",
+    db_timezone: str = "",
 ) -> Optional[TimelineEvent]:
     """由原始时间串构造归一化 TimelineEvent;时间不可解析时返回 None。"""
-    dt = parse_ts(raw_ts)
+    dt = parse_ts(raw_ts, default_tz=resolve_tz(db_timezone))
     if dt is None:
         return None
     objs = tuple(str(o).strip() for o in objects if str(o).strip())
@@ -200,14 +230,16 @@ def assess_reliability(
     wdr_coverage: Optional[float] = None,
     asp_coverage: Optional[float] = None,
     now: Optional[_dt.datetime] = None,
+    db_timezone: str = "",
 ) -> ReliabilityInfo:
     """评估当前诊断窗口的数据可信度:跨重启、统计重置、统计起点过短与采样覆盖率。"""
     warnings: List[str] = []
-    st_dt = parse_ts(start_time)
-    rst_dt = parse_ts(stats_reset_at)
-    b_dt = parse_ts(eval_begin)
-    e_dt = parse_ts(eval_end)
-    ref_now = parse_ts(now) if now is not None else (e_dt or _dt.datetime.now(TZ_SHANGHAI))
+    tz = resolve_tz(db_timezone)
+    st_dt = parse_ts(start_time, default_tz=tz)
+    rst_dt = parse_ts(stats_reset_at, default_tz=tz)
+    b_dt = parse_ts(eval_begin, default_tz=tz)
+    e_dt = parse_ts(eval_end, default_tz=tz)
+    ref_now = parse_ts(now, default_tz=tz) if now is not None else (e_dt or _dt.datetime.now(TZ_SHANGHAI))
 
     crosses_restart = False
     if st_dt is not None and b_dt is not None and e_dt is not None and b_dt < st_dt <= e_dt:

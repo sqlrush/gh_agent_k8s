@@ -135,10 +135,15 @@ def _cmd_triage(args: argparse.Namespace) -> int:
     ledger = from_triage_pack(pack, triage_summary=summary_txt.splitlines()[0] if summary_txt else "")
     ledger_path = save_ledger(ledger)
     if args.format == "json":
-        print(json.dumps({"ledger_file": str(ledger_path), "pack": pack.to_dict()}, ensure_ascii=False, indent=2))
+        print(json.dumps({
+            "ledger_file": str(ledger_path),
+            "pack": pack.to_dict(),
+            "judgment_template": tsummary.build_judgment_template(pack),
+        }, ensure_ascii=False, indent=2))
     else:
         print(summary_txt.rstrip())
         print("台账文件：%s" % ledger_path)
+        print(tsummary.render_judgment_template(pack, str(ledger_path)).rstrip())
     return 0
 
 

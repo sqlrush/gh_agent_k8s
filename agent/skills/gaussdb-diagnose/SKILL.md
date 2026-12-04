@@ -27,12 +27,13 @@ metadata:
      JSON
      ```
    - 涉及终止根会话或表级 DDL 前，调用 `confirm --ledger <台账路径> --pid <pid>` 或 `--table <表名>` 补充确证与量化风险。
-3. **证据门渲染（必经）**：把结构化判断提交 `render` 过五道硬校验并直接采用脚本输出正文；若退回（退出码 2）则按提示修正后重交（最多退回 2 次，第 3 次或到 45s 截止线自动按「还不能确定根因」降级输出）；若涉及高风险 P0 触发同行复核（退出码 3），按检查单完成反证自检后带 `--peer-reviewed` 重交：
+3. **证据门渲染（必经）**：直接按首诊包末尾输出的「判断模板」（已带当前台账证据编号 `E1..En` 与命中知识库 ID）填完后提交 `render` 过五道硬校验，并直接采用脚本输出正文；若退回（退出码 2）则按提示修正后重交（最多退回 2 次，第 3 次或到 45s 截止线自动按「还不能确定根因」降级输出）；若涉及高风险 P0 触发同行复核（退出码 3），按检查单完成反证自检后带 `--peer-reviewed` 重交：
    ```bash
    python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py render --ledger <台账路径> --judgment - <<'JSON'
-   {...}
+   {"status":"confirmed","root_cause":{"title":"...","app_view":"...","db_mechanism":"...","evidence_ids":["E1"],"confirm_check":{"exists_ids":["E1"],"time_match_ids":["E1"],"magnitude_ids":["E1"],"chain_closed_ids":["E1"]}},"kb_adoption":{"precedent_matched":false,"precedent_note":"知识库无匹配先例"},"actions":[{"priority":"P0","owner":"app","text":"...","evidence_ids":["E1"],"manual":true}]}
    JSON
    ```
+   （数据库无责用 `status="db_normal"` + `db_normal.{summary,key_metrics,handoff_direction}`；证据不足用 `status="inconclusive"` + `inconclusive.{confirmed_so_far,missing_evidence,next_step}` 且不填 P0/P1。）
 4. **深挖对比 / 应急 / 复查 / 回放**：
    - 时段对比（深挖档，约 30–60s）：`python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py compare --session <句柄> --cur-begin <B1> --cur-end <E1> --base-begin <B0> --base-end <E0>`
    - 应急先留证并止血快查：`python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py emergency --session <句柄>`

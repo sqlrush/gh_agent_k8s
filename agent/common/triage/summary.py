@@ -79,3 +79,74 @@ def render_triage_summary(pack: TriagePack, *, max_bytes: int = MAX_SUMMARY_BYTE
         lines.append("单项降级：" + "；".join(pack.skipped_items[:2]))
 
     return _trim_to_limit(lines, pack.detail_file, max_bytes=max_bytes)
+
+
+def build_judgment_template(pack: TriagePack) -> dict:
+    """生成可直接填写并提交给 `diagnose.py render` 的 StructuredJudgment JSON 模板。
+
+    根据首诊包已落账的实测证据编号(E1..En)、停止规则与本地知识库命中自动预填关键字段，
+    避免模型盲猜字段名导致证据门首次提交退回。
+    """
+    ev_ids = [ev.id for ev in pack.evidence if ev.id] or ["E1"]
+    e1 = [ev_ids[0]]
+    precs = pack.kb_hits.get("precedents") or []
+    rules = pack.kb_hits.get("rules") or []
+    kb_tpl: dict = {
+        "precedent_matched": bool(precs),
+        "precedent_id": str(precs[0].get("id") or "") if precs else "",
+        "precedent_note": "" if precs else "知识库无匹配先例",
+        "adopted_rule_ids": [str(r.get("id")) for r in rules[:2] if r.get("id")],
+    }
+    if pack.stop_decision.code == "STOP_DB_NORMAL":
+        return {
+            "status": "db_normal",
+            "db_normal": {
+                "summary": "<数据库侧未见瓶颈的一句话结论>",
+                "key_metrics": ["<关键实测指标1>"],
+                "handoff_direction": "<建议转向应用/网络排查的方向>",
+            },
+            "kb_adoption": kb_tpl,
+        }
+    return {
+        "status": "confirmed",
+        "root_cause": {
+            "title": "<唯一主根因，不含候选列表>",
+            "primary_object": "<关键表/SQL/会话>",
+            "app_view": "<应用视角一句话>",
+            "db_mechanism": "<数据库机制一句话>",
+            "evidence_ids": ev_ids[:2],
+            "confirm_check": {
+                "exists_ids": e1,
+                "time_match_ids": e1,
+                "magnitude_ids": e1,
+                "chain_closed_ids": e1,
+            },
+        },
+        "kb_adoption": kb_tpl,
+        "actions": [
+            {
+                "priority": "P0",
+                "owner": "app",
+                "text": "<针对已证实根因的止血/根治动作，不含系统SQL与未证实项>",
+                "evidence_ids": e1,
+                "manual": True,
+            }
+        ],
+    }
+
+
+def render_judgment_template(pack: TriagePack, ledger_path: str = "") -> str:
+    """渲染附在 `diagnose.py triage` 末尾的紧凑判断模板说明（引导一次过证据门）。"""
+    import json as _json
+
+    ev_ids = [ev.id for ev in pack.evidence if ev.id]
+    ev_hint = ",".join(ev_ids) if ev_ids else "无(此时应填 status=inconclusive)"
+    tpl_json = _json.dumps(build_judgment_template(pack), ensure_ascii=False, separators=(",", ":"))
+    led_arg = ledger_path or "<台账路径>"
+    lines = [
+        "判断模板（证据编号取自上方核心证据 [%s]；提交 `diagnose.py render --ledger %s --judgment -`）：" % (ev_hint, led_arg),
+        tpl_json,
+        "备选出口：数据库无责用 status=db_normal(填 db_normal.{summary,key_metrics,handoff_direction})；"
+        "证据不足用 status=inconclusive(填 inconclusive.{confirmed_so_far,missing_evidence,next_step}，禁 P0/P1)。",
+    ]
+    return "\n".join(lines) + "\n"

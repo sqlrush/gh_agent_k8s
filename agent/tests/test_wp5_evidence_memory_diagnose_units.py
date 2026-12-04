@@ -928,7 +928,59 @@ def test_diagnose_cli_triage_creates_ledger_and_compact_summary(tmp_path, monkey
     monkeypatch.setattr(cli_mod, "_resolve_runner_and_key", lambda _c, **_kw: (fake_runner, "inst1__appdb", None))
     assert cli_mod.main(["triage", "--query", "锁等待超时"]) == 0
     out = capsys.readouterr().out
-    assert "台账文件：" in out and len(out.encode("utf-8")) <= 2400
+    assert "台账文件：" in out and "判断模板" in out and "confirm_check" in out
+    assert len(out.encode("utf-8")) <= 2600
+
+
+def test_triage_judgment_template_passes_gate_on_first_try(tmp_path, monkeypatch, capsys):
+    """RULINGS 第六节 #1：首诊包输出的判断模板填入文字后应能一次通过证据门（retry_count=0）。"""
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path))
+    cli_mod = _load_diagnose_module()
+    fake_runner = _FakeRunner({
+        "lockwait.chain": [{"sessionid": "200", "block_sessionid": "100", "pid": 200, "block_pid": 100}],
+        "health.long_xact": [{"sessionid": "100", "pid": 100, "application_name": "order-api", "state": "idle in transaction"}],
+        "topsql.top_sql": [{"unique_sql_id": "555", "total_elapse_time": 80000}],
+    })
+    monkeypatch.setattr(cli_mod, "_resolve_runner_and_key", lambda _c, **_kw: (fake_runner, "inst1__appdb", None))
+    assert cli_mod.main(["triage", "--query", "下单卡住", "--format", "json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    tpl = payload["judgment_template"]
+    assert tpl["status"] == "confirmed"
+    assert tpl["root_cause"]["confirm_check"]["exists_ids"]
+    assert tpl["kb_adoption"]["precedent_note"]
+
+    # 直接按模板骨架填入具体诊断文本提交 render，应一次通过（exit 0，retry_count=0）
+    tpl["root_cause"]["title"] = "空闲事务持锁阻塞下单写入"
+    tpl["root_cause"]["app_view"] = "order-api 开启事务后未提交"
+    tpl["root_cause"]["db_mechanism"] = "未提交行锁阻塞后续 UPDATE"
+    tpl["actions"][0]["text"] = "请应用侧排查并重启 order-api 异常连接，需人工执行"
+    jfile = tmp_path / "j.json"
+    jfile.write_text(json.dumps(tpl, ensure_ascii=False), encoding="utf-8")
+    assert cli_mod.main(["render", "--ledger", payload["ledger_file"], "--judgment", str(jfile)]) == 0
+    rendered = capsys.readouterr().out
+    assert "空闲事务持锁阻塞下单写入" in rendered
+    assert load_ledger(payload["ledger_file"]).retry_count == 0
+
+
+def test_build_judgment_template_prefills_db_normal_and_kb_hits():
+    from common import timeline as tl
+    from common.triage import budget as tbudget, pack as tpack, summary as tsummary, time_model as tmodel
+
+    p_norm = tpack.TriagePack(
+        pack_id="P1", instance_key="inst__db", env_summary="5.0.3", eval_window={"begin": "now", "end": "now"},
+        started_at=time.time(), elapsed_s=0.4, reliability=tl.ReliabilityInfo(),
+        time_model=tmodel.TimeModelSummary(dominant_wait_class="OTHER", dominant_pct=0.0, db_time_ms=10.0),
+        stop_decision=tbudget.StopDecision(should_stop=True, code=tbudget.STOP_DB_NORMAL, reason="数据库低负载"),
+        evidence=(tpack.TriageEvidence(id="E1", source="triage.time_model", category="time_model", summary="低负载"),),
+        kb_hits={"precedents": [{"id": "S2-20250120"}], "rules": [{"id": "GS-XACT-001"}], "defects": [], "runbooks": [], "docs": []},
+    )
+    tpl = tsummary.build_judgment_template(p_norm)
+    assert tpl["status"] == "db_normal"
+    assert tpl["kb_adoption"]["precedent_matched"] is True
+    assert tpl["kb_adoption"]["precedent_id"] == "S2-20250120"
+    assert tpl["kb_adoption"]["adopted_rule_ids"] == ["GS-XACT-001"]
+    hint = tsummary.render_judgment_template(p_norm, "/tmp/led.json")
+    assert "判断模板" in hint and "/tmp/led.json" in hint and "status=inconclusive" in hint
 
 
 def test_diagnose_cli_recheck_reports_not_recovered_and_emergency_reports_blocker(tmp_path, monkeypatch, capsys):

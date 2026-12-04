@@ -149,6 +149,7 @@ def triage_concurrency(env: Optional[Mapping[str, str]] = None) -> int:
 def analyze_lock_chain(
     chain_rows: Sequence[Mapping[str, Any]],
     long_xact_rows: Sequence[Mapping[str, Any]] = (),
+    pair_rows: Sequence[Mapping[str, Any]] = (),
 ) -> LockChainSummary:
     """纯函数上溯阻塞边(sessionid -> block_sessionid):找唯一根会话、统计下游等待者并检测死锁环。"""
     edges: Dict[str, str] = {}
@@ -165,6 +166,51 @@ def analyze_lock_chain(
             val = str(r.get(k) or "").strip()
             if val:
                 xact_by_sid[val] = r
+
+    pair_by_holder: Dict[str, Dict[str, Any]] = {}
+    for r in pair_rows:
+        keys = [str(r.get(k) or "").strip() for k in ("holder_sessionid", "holder_pid")]
+        keys = [k for k in keys if k and k != "0"]
+        if not keys:
+            continue
+        wait_s = 0.0
+        try:
+            if r.get("waiter_wait_s") not in (None, ""):
+                wait_s = float(str(r.get("waiter_wait_s")).strip())
+        except (TypeError, ValueError):
+            wait_s = 0.0
+        h_age = 0.0
+        try:
+            if r.get("holder_xact_age_s") not in (None, ""):
+                h_age = float(str(r.get("holder_xact_age_s")).strip())
+        except (TypeError, ValueError):
+            h_age = 0.0
+        for hk in keys:
+            cur = pair_by_holder.setdefault(hk, {
+                "holder_pid": str(r.get("holder_pid") or hk),
+                "holder_app": str(r.get("holder_app") or "").strip(),
+                "holder_state": str(r.get("holder_state") or "").strip(),
+                "holder_xact_age_s": h_age,
+                "holder_query": str(r.get("holder_query") or "").strip(),
+                "lock_object": str(r.get("lock_object") or "").strip(),
+                "max_wait_s": wait_s,
+                "waiter_apps": [],
+            })
+            if not cur["holder_app"] and r.get("holder_app"):
+                cur["holder_app"] = str(r.get("holder_app")).strip()
+            if not cur["holder_state"] and r.get("holder_state"):
+                cur["holder_state"] = str(r.get("holder_state")).strip()
+            if h_age > cur["holder_xact_age_s"]:
+                cur["holder_xact_age_s"] = h_age
+            if not cur["holder_query"] and r.get("holder_query"):
+                cur["holder_query"] = str(r.get("holder_query")).strip()
+            if not cur["lock_object"] and r.get("lock_object"):
+                cur["lock_object"] = str(r.get("lock_object")).strip()
+            if wait_s > cur["max_wait_s"]:
+                cur["max_wait_s"] = wait_s
+            wapp = str(r.get("waiter_app") or "").strip()
+            if wapp and wapp not in cur["waiter_apps"]:
+                cur["waiter_apps"].append(wapp)
 
     has_cycle = False
     roots_waiters: Dict[str, int] = {}
@@ -184,20 +230,28 @@ def analyze_lock_chain(
     roots: List[Dict[str, Any]] = []
     for root_id, wcnt in sorted(roots_waiters.items(), key=lambda kv: (-kv[1], kv[0])):
         info = xact_by_sid.get(root_id, {})
+        pinfo = pair_by_holder.get(root_id, {})
         xage = 0.0
         try:
             if info.get("xact_age_s") not in (None, ""):
                 xage = float(str(info.get("xact_age_s")).strip())
         except (TypeError, ValueError):
             xage = 0.0
-        qtext = str(info.get("query") or "").strip()
+        if pinfo.get("holder_xact_age_s", 0.0) > xage:
+            xage = float(pinfo["holder_xact_age_s"])
+        qtext = str(info.get("query") or pinfo.get("holder_query") or "").strip()
+        objs = _extract_sql_objects(qtext)
+        lock_obj = str(pinfo.get("lock_object") or "").strip() or (objs[0] if objs else "")
         roots.append({
             "sessionid": root_id,
-            "pid": str(info.get("pid") or root_id),
-            "app_name": str(info.get("application_name") or info.get("app_name") or ""),
-            "state": str(info.get("state") or ""),
+            "pid": str(info.get("pid") or pinfo.get("holder_pid") or root_id),
+            "app_name": str(info.get("application_name") or info.get("app_name") or pinfo.get("holder_app") or ""),
+            "state": str(info.get("state") or pinfo.get("holder_state") or ""),
             "xact_start": str(info.get("xact_start") or ""),
-            "xact_age_s": round(xage, 2),
+            "xact_age_s": round(xage, 1),
+            "max_wait_s": round(float(pinfo.get("max_wait_s") or 0.0), 1),
+            "waiter_apps": list(pinfo.get("waiter_apps") or []),
+            "lock_object": lock_obj,
             "query": qtext[:240],
             "waiters": wcnt,
         })
@@ -276,11 +330,15 @@ def _build_evidence(
 
     if locks.root_sessions:
         r0 = locks.root_sessions[0]
+        age_txt = ("，持续 %.1fs" % float(r0["xact_age_s"])) if float(r0.get("xact_age_s") or 0.0) > 0 else ""
+        wait_txt = ("（最长已等 %.1fs）" % float(r0["max_wait_s"])) if float(r0.get("max_wait_s") or 0.0) > 0 else ""
+        obj_txt = ("，对象 %s" % r0["lock_object"]) if r0.get("lock_object") else ""
         add("triage.lock_chain", "lock",
-            "阻塞根会话 %s(%s, state=%s) 挡住 %d 个等待会话" % (r0["pid"], r0["app_name"] or "-", r0["state"] or "-", r0["waiters"]),
+            "阻塞根会话 %s(%s, state=%s%s%s) 挡住 %d 个等待会话%s"
+            % (r0["pid"], r0["app_name"] or "-", r0["state"] or "-", age_txt, obj_txt, r0["waiters"], wait_txt),
             metric="root_waiters", value=r0["waiters"],
             contribution_pct=tm.dominant_pct if tm.dominant_wait_class == "LOCK_EVENT" else None,
-            objects=(str(r0["pid"]), r0["app_name"] or "lock"))
+            objects=tuple(x for x in (str(r0["pid"]), r0["app_name"] or "lock", r0.get("lock_object") or "") if x))
     elif locks.has_cycle:
         add("triage.lock_chain", "lock", "阻塞链检测到环形等待(死锁环),涉及 %d 条阻塞边" % locks.edge_count,
             metric="lock_cycle", value=locks.edge_count, objects=("deadlock",))
@@ -499,6 +557,7 @@ def _build_triage_tasks(
     has_snap = begin_snap is not None and end_snap is not None and int(begin_snap) < int(end_snap)
     tasks: Dict[str, Callable[[], Any]] = {
         "lockwait.chain": lambda: safe_run(runner, "lockwait.chain"),
+        "lockwait.pairs": lambda: safe_run(runner, "lockwait.pairs", {"limit": 20}),
         "health.long_xact": lambda: safe_run(runner, "health.long_xact", {"limit": 20}),
         "topsql.top_sql": lambda: safe_run(runner, "topsql.top_sql", {"order": "total_elapse_time DESC", "limit": 15}),
         "changes": lambda: tchanges.collect_changes(
@@ -569,7 +628,7 @@ def collect_triage(
         skipped.extend(chg.skipped_items)
         stales.extend(chg.stale_findings)
 
-    locks = analyze_lock_chain(rows("lockwait.chain"), rows("health.long_xact"))
+    locks = analyze_lock_chain(rows("lockwait.chain"), rows("health.long_xact"), rows("lockwait.pairs"))
     tm = tmodel.analyze_time_model(
         rows("waitevent.instance_time"), rows("waitevent.events"), rows("env.wdr_load_series"),
         window_seconds=window_seconds, baseline_db_ms_per_s=_baseline_db_rate(env_profile),

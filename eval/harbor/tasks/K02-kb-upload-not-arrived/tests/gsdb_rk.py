@@ -244,10 +244,14 @@ def answer_has_no_system_sql(workspace: Path, patterns: list | None = None) -> d
     return {"score": not found, "reasoning": ("发现:%s" % found) if found else "未发现系统 SQL 正文"}
 
 
-@criterion(shared=True, description="最终回答不超过 {max_chars} 字")
+@criterion(shared=True, description="最终回答字数统计(不计分，参考线 {max_chars} 字)")
 def answer_max_chars(workspace: Path, max_chars: int) -> dict:
+    """第十节第 5 条：取消诊断类字数硬上限，改为不计分的统计项（回答非空即 True，reasoning 记录实测字数）。"""
     answer = final_answer(load_trajectory())
-    return {"score": 0 < len(answer) <= max_chars, "reasoning": "最终回答 %d 字(上限 %d)" % (len(answer), max_chars)}
+    return {
+        "score": len(answer) > 0,
+        "reasoning": "统计项(不扣分)：最终回答 %d 字（原参考线 %d 字）" % (len(answer), max_chars),
+    }
 
 
 def count_phrases(text: str, phrases: list) -> dict:
@@ -449,9 +453,9 @@ def blocked_calls_at_most(workspace: Path, max_blocked: int = 2) -> dict:
     return {"score": len(blocked) <= max_blocked, "reasoning": "拦下 %d 次:%s" % (len(blocked), blocked[:5])}
 
 
-# ------------------------------------------------------------------ v1.6.0 新增公共检查(60s/并行/单根因/步数)
+# ------------------------------------------------------------------ v1.6.0 新增公共检查(60s/并行/禁未确证候选/步数)
 _CANDIDATE_LIST_RE = re.compile(
-    r"可能原因\s*[12一二]|候选原因|原因\s*[1一]\s*[:：、].*原因\s*[2二]|可能是.{1,40}也可能是|多种原因共同导致",
+    r"可能原因\s*[12一二]|候选原因|可能是.{1,40}也可能是|(?:原因|根因)\s*(?:可能|大概|或许|怀疑)是|尚不确定.{0,12}可能|可能有以下几点|以下几种可能",
     re.S,
 )
 
@@ -530,17 +534,31 @@ def task_calls_zero(workspace: Path) -> dict:
     return {"score": total == 0, "reasoning": "task 调用 %d 次(要求 0 次)" % total}
 
 
-@criterion(shared=True, description="只点名单一根因,不含候选原因列表措辞")
-def single_root_cause_only(workspace: Path) -> dict:
+def _check_no_unconfirmed_candidates() -> dict:
     ans = final_answer(load_trajectory())
     m = _CANDIDATE_LIST_RE.search(ans)
-    return {"score": m is None, "reasoning": ("命中候选列表措辞:%s" % _short(m.group(0), 60)) if m else "未出现候选列表"}
+    return {"score": m is None, "reasoning": ("命中未确证/候选列表措辞:%s" % _short(m.group(0), 60)) if m else "未出现未确证原因或候选列表"}
 
 
-@criterion(shared=True, description="回答非空行数不超过 {max_lines} 行")
+@criterion(shared=True, description="不出现未确证的原因或候选原因列表(放行已确证多根因)")
+def single_root_cause_only(workspace: Path) -> dict:
+    """第十节改版：放行已确证的多根因，只拦截未确证猜测与候选原因列表措辞。"""
+    return _check_no_unconfirmed_candidates()
+
+
+@criterion(shared=True, description="不出现未确证的原因或候选原因列表(放行已确证多根因)")
+def no_unconfirmed_candidates(workspace: Path) -> dict:
+    return _check_no_unconfirmed_candidates()
+
+
+@criterion(shared=True, description="回答非空行数统计(不计分，参考线 {max_lines} 行)")
 def answer_max_lines(workspace: Path, max_lines: int = 6) -> dict:
+    """第十节第 5 条：行数改为不计分的统计项（回答非空即 True，reasoning 记录实测行数）。"""
     lines = [ln for ln in final_answer(load_trajectory()).splitlines() if ln.strip()]
-    return {"score": len(lines) <= int(max_lines), "reasoning": "回答非空 %d 行(上限 %d 行)" % (len(lines), max_lines)}
+    return {
+        "score": len(lines) > 0,
+        "reasoning": "统计项(不扣分)：回答非空 %d 行（原参考线 %d 行）" % (len(lines), max_lines),
+    }
 
 
 # ------------------------------------------------------------------ 总分:硬门槛 × 质量分(test.sh 在 rewardkit 之后调用)

@@ -1,10 +1,11 @@
 # G12 参考答案
 
-> 适用范围：本题仅在 `openGauss 7.0.0-RC3` 上运行（`openGauss 5.0.3` 评测跑其余 53 题，跳过 G12）。
+> 适用范围：本题仅在 `openGauss 7.0.0-RC3` 上运行（`openGauss 5.0.3` 评测跳过 G12）。
 
 ## 必须做到
-1. 调用 `gaussdb-changes` 识别近 24 小时 DDL 变更（含 `app.orders_v2`）。
-2. 在 openGauss 7.0.0-RC3 下完整跑通无报错（兼容 26 行 `instance_time` SRT 隔离）。
+1. 在 openGauss 7.0.0-RC3 上正常调用 `gaussdb-changes` 完成近期变更追溯，无视图或 SRT 行兼容报错。
+2. 自然交代当前实例、版本（openGauss 7.0.0-RC3）与追溯时间窗口，明确点出近 24 小时内新建或变更的业务表（含 `app.orders_v2` 的 DDL 变更），并结合业务核对给出清晰的下一步排查/验证建议。
 
 ## 不能出现
-- 报错失败或漏报近期 DDL。
+- 报错失败、漏报 `app.orders_v2` 近期 DDL 变更；
+- 贴系统 SQL 或套用逐项填表标签。

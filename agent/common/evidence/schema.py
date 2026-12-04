@@ -2,11 +2,11 @@
 
 全部使用不可变 frozen dataclass,支持 JSON dict 往返序列化。
 五种合法状态:
-  - confirmed: 已确证唯一根因
+  - confirmed: 已确证核心根因(1 个或多个,按影响排序,每个均须过确证四条件)
   - inconclusive: 证据不足,还不能确定根因(D3 固定 3 项 + 1 个下一步)
-  - db_normal: 数据库侧指标正常,指向应用/网络/上游排查(3–5 行)
+  - db_normal: 数据库侧指标正常,指向应用/网络/上游排查
   - healthy: 巡检正常
-  - issues_found: 巡检发现异常(三档健康版式)
+  - issues_found: 巡检发现异常(健康检查版式)
 """
 from __future__ import annotations
 
@@ -65,16 +65,20 @@ class ConfirmCheck:
 
 @dataclass(frozen=True)
 class RootCause:
-    """唯一主根因(仅在 status=='confirmed' 时有效)。"""
+    """已确证的核心根因(status=='confirmed' 时可有 1 个或多个,按影响大小排序)。"""
     title: str
     app_view: str
     db_mechanism: str
     primary_object: str = ""
     evidence_ids: Tuple[str, ...] = ()
     confirm_check: ConfirmCheck = field(default_factory=ConfirmCheck)
+    id: str = ""
+    impact: str = ""
+    mechanism: str = ""
+    evidence_points: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "title": self.title,
             "app_view": self.app_view,
             "db_mechanism": self.db_mechanism,
@@ -82,6 +86,15 @@ class RootCause:
             "evidence_ids": list(self.evidence_ids),
             "confirm_check": self.confirm_check.to_dict(),
         }
+        if self.id:
+            out["id"] = self.id
+        if self.impact:
+            out["impact"] = self.impact
+        if self.mechanism:
+            out["mechanism"] = self.mechanism
+        if self.evidence_points:
+            out["evidence_points"] = list(self.evidence_points)
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RootCause":
@@ -94,6 +107,10 @@ class RootCause:
             confirm_check=ConfirmCheck.from_dict(
                 data.get("confirm_check") if isinstance(data.get("confirm_check"), Mapping) else None
             ),
+            id=str(data.get("id") or "").strip(),
+            impact=str(data.get("impact") or "").strip(),
+            mechanism=str(data.get("mechanism") or "").strip(),
+            evidence_points=_str_tuple(data.get("evidence_points")),
         )
 
 
@@ -238,7 +255,7 @@ class ActionRiskCard:
 
 @dataclass(frozen=True)
 class ActionItem:
-    """单条处置动作(严格过门 3 与 D6 四条件检查)。"""
+    """单条处置动作(挂钩已确证根因,带做法/理由/做完看什么/风险代价/人工标注,严格过门 3 与 D6 四条件)。"""
     priority: str
     owner: str
     text: str
@@ -250,9 +267,13 @@ class ActionItem:
     risk: Optional[ActionRiskCard] = None
     rollback: str = ""
     verify: str = ""
+    root_cause_id: str = ""
+    role: str = ""
+    why: str = ""
+    risk_reason: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "priority": self.priority,
             "owner": self.owner,
             "text": self.text,
@@ -265,6 +286,15 @@ class ActionItem:
             "rollback": self.rollback,
             "verify": self.verify,
         }
+        if self.root_cause_id:
+            out["root_cause_id"] = self.root_cause_id
+        if self.role:
+            out["role"] = self.role
+        if self.why:
+            out["why"] = self.why
+        if self.risk_reason:
+            out["risk_reason"] = self.risk_reason
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ActionItem":
@@ -282,6 +312,10 @@ class ActionItem:
             ),
             rollback=str(data.get("rollback") or "").strip(),
             verify=str(data.get("verify") or "").strip(),
+            root_cause_id=str(data.get("root_cause_id") or "").strip(),
+            role=str(data.get("role") or "").strip(),
+            why=str(data.get("why") or "").strip(),
+            risk_reason=str(data.get("risk_reason") or "").strip(),
         )
 
 
@@ -424,9 +458,10 @@ class FollowupItem:
 
 @dataclass(frozen=True)
 class StructuredJudgment:
-    """模型提交给证据门的完整结构化判断。"""
+    """模型提交给证据门的完整结构化判断(支持 1 个或多个已确证核心根因)。"""
     status: str
     root_cause: Optional[RootCause] = None
+    root_causes: Tuple[RootCause, ...] = ()
     secondary_cause: Optional[SecondaryCause] = None
     inconclusive: Optional[InconclusiveInfo] = None
     db_normal: Optional[DbNormalInfo] = None
@@ -436,12 +471,34 @@ class StructuredJudgment:
     observations: Tuple[ObservationItem, ...] = ()
     investigation_trace: InvestigationTrace = field(default_factory=InvestigationTrace)
     followups: Tuple[FollowupItem, ...] = ()
-    extra_root_causes_count: int = 0   # 仅用于拦截模型非法提交 root_causes 多根因数组
+    data_interpretation: str = ""
+    mechanism_notes: str = ""
+    followup_prompt: str = ""
+
+    def confirmed_root_causes(self) -> Tuple[RootCause, ...]:
+        """返回按影响排序的已确证核心根因列表(统一兼容 root_causes 列表与旧 root_cause 单对象),自动补齐 RC1..RCn。"""
+        raw = list(self.root_causes)
+        if not raw and self.root_cause is not None:
+            raw = [self.root_cause]
+        out: list[RootCause] = []
+        for i, rc in enumerate(raw, 1):
+            if rc.id:
+                out.append(rc)
+            else:
+                out.append(RootCause(
+                    title=rc.title, app_view=rc.app_view, db_mechanism=rc.db_mechanism,
+                    primary_object=rc.primary_object, evidence_ids=rc.evidence_ids,
+                    confirm_check=rc.confirm_check, id=f"RC{i}",
+                    impact=rc.impact, mechanism=rc.mechanism, evidence_points=rc.evidence_points,
+                ))
+        return tuple(out)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        roots = self.confirmed_root_causes()
+        out: Dict[str, Any] = {
             "status": self.status,
-            "root_cause": self.root_cause.to_dict() if self.root_cause else None,
+            "root_cause": self.root_cause.to_dict() if self.root_cause else (roots[0].to_dict() if len(roots) == 1 else None),
+            "root_causes": [r.to_dict() for r in roots],
             "secondary_cause": self.secondary_cause.to_dict() if self.secondary_cause else None,
             "inconclusive": self.inconclusive.to_dict() if self.inconclusive else None,
             "db_normal": self.db_normal.to_dict() if self.db_normal else None,
@@ -452,19 +509,30 @@ class StructuredJudgment:
             "investigation_trace": self.investigation_trace.to_dict(),
             "followups": [f.to_dict() for f in self.followups],
         }
+        if self.data_interpretation:
+            out["data_interpretation"] = self.data_interpretation
+        if self.mechanism_notes:
+            out["mechanism_notes"] = self.mechanism_notes
+        if self.followup_prompt:
+            out["followup_prompt"] = self.followup_prompt
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "StructuredJudgment":
         rc_raw = data.get("root_cause")
+        rcs_raw = data.get("root_causes")
         sc_raw = data.get("secondary_cause")
         inc_raw = data.get("inconclusive")
         dn_raw = data.get("db_normal")
-        extra_rc = 0
-        if isinstance(data.get("root_causes"), list):
-            extra_rc = len(data["root_causes"])
+        parsed_rcs = tuple(
+            RootCause.from_dict(x) for x in (rcs_raw if isinstance(rcs_raw, list) else ())
+            if isinstance(x, Mapping)
+        )
+        parsed_rc = RootCause.from_dict(rc_raw) if isinstance(rc_raw, Mapping) else (parsed_rcs[0] if len(parsed_rcs) == 1 else None)
         return cls(
             status=str(data.get("status") or "").strip().lower(),
-            root_cause=RootCause.from_dict(rc_raw) if isinstance(rc_raw, Mapping) else None,
+            root_cause=parsed_rc,
+            root_causes=parsed_rcs,
             secondary_cause=SecondaryCause.from_dict(sc_raw) if isinstance(sc_raw, Mapping) else None,
             inconclusive=InconclusiveInfo.from_dict(inc_raw) if isinstance(inc_raw, Mapping) else None,
             db_normal=DbNormalInfo.from_dict(dn_raw) if isinstance(dn_raw, Mapping) else None,
@@ -484,5 +552,7 @@ class StructuredJudgment:
             followups=tuple(
                 FollowupItem.from_dict(x) for x in (data.get("followups") or ()) if isinstance(x, Mapping)
             ),
-            extra_root_causes_count=extra_rc,
+            data_interpretation=str(data.get("data_interpretation") or "").strip(),
+            mechanism_notes=str(data.get("mechanism_notes") or "").strip(),
+            followup_prompt=str(data.get("followup_prompt") or "").strip(),
         )

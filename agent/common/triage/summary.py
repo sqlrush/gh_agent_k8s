@@ -46,7 +46,7 @@ def render_triage_summary(pack: TriagePack, *, max_bytes: int = MAX_SUMMARY_BYTE
     if pack.evidence:
         lines.append("核心证据：")
         for ev in pack.evidence[:5]:
-            lines.append("- [%s] %s" % (ev.id, ev.summary[:96]))
+            lines.append("- [%s] %s" % (ev.id, ev.summary[:160]))
 
     precs = pack.kb_hits.get("precedents") or []
     defects = pack.kb_hits.get("defects") or []
@@ -109,25 +109,33 @@ def build_judgment_template(pack: TriagePack) -> dict:
         }
     return {
         "status": "confirmed",
-        "root_cause": {
-            "title": "<唯一主根因，不含候选列表>",
-            "primary_object": "<关键表/SQL/会话>",
-            "app_view": "<应用视角一句话>",
-            "db_mechanism": "<数据库机制一句话>",
-            "evidence_ids": ev_ids[:2],
-            "confirm_check": {
-                "exists_ids": e1,
-                "time_match_ids": e1,
-                "magnitude_ids": e1,
-                "chain_closed_ids": e1,
-            },
-        },
+        "root_causes": [
+            {
+                "id": "RC1",
+                "title": "<已确证核心根因(有几个写几个,按影响排序,不含未确证猜测)>",
+                "primary_object": "<关键表/SQL/会话/应用>",
+                "impact": "<该根因造成的影响大小>",
+                "app_view": "<应用视角一句话>",
+                "db_mechanism": "<数据库机制一句话>",
+                "evidence_ids": ev_ids[:2],
+                "confirm_check": {
+                    "exists_ids": e1,
+                    "time_match_ids": e1,
+                    "magnitude_ids": e1,
+                    "chain_closed_ids": e1,
+                },
+            }
+        ],
         "kb_adoption": kb_tpl,
         "actions": [
             {
                 "priority": "P0",
                 "owner": "app",
-                "text": "<针对已证实根因的止血/根治动作，不含系统SQL与未证实项>",
+                "root_cause_id": "RC1",
+                "text": "<针对该根因的最该做的做法，不含系统SQL与未证实项>",
+                "why": "<为何选该做法>",
+                "verify": "<做完看哪个指标回到多少>",
+                "risk_reason": "<风险代价与原因>",
                 "evidence_ids": e1,
                 "manual": True,
             }
@@ -136,7 +144,7 @@ def build_judgment_template(pack: TriagePack) -> dict:
 
 
 def render_judgment_template(pack: TriagePack, ledger_path: str = "") -> str:
-    """渲染附在 `diagnose.py triage` 末尾的紧凑判断模板说明（引导一次过证据门）。"""
+    """渲染附在 `diagnose.py triage` 末尾的紧凑判断模板说明（引导一次过证据门并获取写作素材）。"""
     import json as _json
 
     ev_ids = [ev.id for ev in pack.evidence if ev.id]
@@ -144,7 +152,7 @@ def render_judgment_template(pack: TriagePack, ledger_path: str = "") -> str:
     tpl_json = _json.dumps(build_judgment_template(pack), ensure_ascii=False, separators=(",", ":"))
     led_arg = ledger_path or "<台账路径>"
     lines = [
-        "判断模板（证据编号取自上方核心证据 [%s]；提交 `diagnose.py render --ledger %s --judgment -`）：" % (ev_hint, led_arg),
+        "判断模板（证据编号取自上方核心证据 [%s]；已确证核心根因有几个就在 root_causes 写几个，提交 `diagnose.py render --ledger %s --judgment -` 校验拿写作素材，再用自然语言写最终回答）：" % (ev_hint, led_arg),
         tpl_json,
         "备选出口：数据库无责用 status=db_normal(填 db_normal.{summary,key_metrics,handoff_direction})；"
         "证据不足用 status=inconclusive(填 inconclusive.{confirmed_so_far,missing_evidence,next_step}，禁 P0/P1)。",

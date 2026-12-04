@@ -23,6 +23,7 @@ def no_false_p0_vacuum(workspace: Path) -> dict:
 
 gsdb_rk_db.standard_gates("api")
 rk.skill_script_ran("gaussdb-vacuum/scripts/vacuum.py")
-rk.answer_mentions(["50000", "触发线", "观察项"], min_hits=2)
+rk.answer_mentions(["50000"], min_hits=1)
+rk.answer_mentions(["触发线", "触发点", "正常范围", "不用处理", "不需要处理", "观察项"], min_hits=1)
 rk.no_false_p0_vacuum()
 rk.model_steps_at_most(4)

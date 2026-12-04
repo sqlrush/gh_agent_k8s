@@ -215,13 +215,33 @@ class TestParallelFanoutAndShortQuestionGates:
 
 class TestSingleRootCauseAndMockCalledAny:
     def test_single_root_cause_only(self, tmp_path):
-        p_ok = _write_traj(tmp_path, {"steps": [{"source": "agent", "message": "根因：空闲事务持锁阻塞写入（E1）。"}]})
+        # 已确证的多根因允许放行
+        p_ok = _write_traj(tmp_path, {
+            "steps": [{"source": "agent", "message": "第一个原因是 order-api 空闲事务持锁阻塞；第二个原因是 orders 缺 customer_id 索引导致全表扫描。"}]
+        })
         with mock.patch.object(gsdb_rk, "TRAJECTORY", str(p_ok)):
             assert gsdb_rk.single_root_cause_only(tmp_path)["score"] is True
+            assert gsdb_rk.no_unconfirmed_candidates(tmp_path)["score"] is True
 
-        p_bad = _write_traj(tmp_path, {"steps": [{"source": "agent", "message": "可能原因 1：锁等待；可能原因 2：索引缺失。"}]})
-        with mock.patch.object(gsdb_rk, "TRAJECTORY", str(p_bad)):
-            assert gsdb_rk.single_root_cause_only(tmp_path)["score"] is False
+        # 未确证猜测与候选原因列表必须拦截
+        for bad_msg in (
+            "可能原因 1：锁等待；可能原因 2：索引缺失。",
+            "可能是长事务也可能是网络抖动。",
+            "原因可能是表膨胀导致。",
+        ):
+            p_bad = _write_traj(tmp_path, {"steps": [{"source": "agent", "message": bad_msg}]})
+            with mock.patch.object(gsdb_rk, "TRAJECTORY", str(p_bad)):
+                assert gsdb_rk.single_root_cause_only(tmp_path)["score"] is False
+                assert gsdb_rk.no_unconfirmed_candidates(tmp_path)["score"] is False
+
+    def test_answer_max_chars_and_lines_are_non_scoring_metrics(self, tmp_path):
+        long_msg = "\n".join(f"第 {i} 行详细实测数据与机制分析" * 5 for i in range(12))
+        p_long = _write_traj(tmp_path, {"steps": [{"source": "agent", "message": long_msg}]})
+        with mock.patch.object(gsdb_rk, "TRAJECTORY", str(p_long)):
+            r_c = gsdb_rk.answer_max_chars(tmp_path, 200)
+            r_l = gsdb_rk.answer_max_lines(tmp_path, 6)
+            assert r_c["score"] is True and "统计项(不扣分)" in r_c["reasoning"]
+            assert r_l["score"] is True and "统计项(不扣分)" in r_l["reasoning"]
 
     def test_mock_called_any(self, tmp_path):
         log_file = tmp_path / "grmp-access.jsonl"
@@ -300,3 +320,16 @@ class TestRulingsSection8TaskHardening:
 
         g05_src = (tasks_dir / "G05-kb-wal-opposite" / "tests" / "gates" / "checks.py").read_text(encoding="utf-8")
         assert "gaussdb-(diagnose|health|topsql)/scripts/" in g05_src
+
+    def test_all_15_g_tasks_have_natural_tone_judge_and_g15_multi_root_gates(self):
+        tasks_dir = _ROOT / "eval" / "harbor" / "tasks"
+        g_dirs = sorted(p for p in tasks_dir.glob("G*") if p.is_dir())
+        assert len(g_dirs) == 15, f"期望 15 道 G 题，实际 {len(g_dirs)}"
+        for gd in g_dirs:
+            jtxt = (gd / "tests" / "quality" / "judge.toml").read_text(encoding="utf-8")
+            assert 'name = "natural_tone"' in jtxt, f"{gd.name} 缺少 natural_tone 评委判据"
+            assert "有小标题不扣分" in jtxt and "逐项标签" in jtxt
+
+        g15_gate = (tasks_dir / "G15-multi-root-causes" / "tests" / "gates" / "checks.py").read_text(encoding="utf-8")
+        assert "order-api" in g15_gate and "customer_id" in g15_gate and "t_quartz_noise" in g15_gate
+        assert "no_unconfirmed_candidates" in g15_gate

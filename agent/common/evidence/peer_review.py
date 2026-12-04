@@ -67,10 +67,11 @@ def build_critic_checklist(
         return PeerReviewChecklist(triggered=False)
 
     reason = "存在高风险 P0 处置动作，需执行反证复核" if targets else "用户/深挖流程显式要求同行复核"
-    rc_title = judgment.root_cause.title if judgment.root_cause else "当前结论"
+    roots = judgment.confirmed_root_causes()
+    rc_title = "；".join(r.title for r in roots[:2]) if roots else "当前结论"
 
     questions: List[str] = [
-        "【反例排查】除「%s」外，台账中是否存在另一项未纳入的等待类/热点 SQL 同样能解释 ≥30%% 异常增量？" % rc_title[:48],
+        "【反例排查】除「%s」外，台账中是否存在另一项已实测确证、与问题直接相关的核心根因被遗漏？" % rc_title[:48],
         "【因果时序】根因起始时间（长事务启动/DDL/计划跳变）是否严格早于或等于症状拐点，而非症状引发的次生结果？",
         "【数据可信度】%s" % (
             "本次存在可信度提醒或单项降级（%s），该缺失是否可能推翻当前高风险 P0 处置？"

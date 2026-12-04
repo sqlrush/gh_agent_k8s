@@ -1,7 +1,7 @@
 ---
 name: gaussdb-diagnose
 version: 1.6.0
-description: "GaussDB/openGauss 故障主诊统一入口（只读）：通过首诊包并发采集、证据台账归并、定向确证与量化风险评估、五道硬校验证据门及单根因固定版式渲染完成端到端排查；同时支持应急止血先留证、处置后定向复查与零连库排查过程回放。当用户反馈「数据库变慢/卡顿/超时/CPU 高/锁阻塞」「应急止血」「复查是否恢复」或追问「看排查过程」时使用。"
+description: "GaussDB/openGauss 故障主诊统一入口（只读）：通过首诊包并发采集、证据台账归并、定向确证与量化风险评估、五道硬校验证据门（校验判断并返回写作素材，由模型按「有骨架、不填表」自然写出最终回答）完成端到端排查；同时支持应急止血先留证、处置后定向复查与零连库排查过程回放。当用户反馈「数据库变慢/卡顿/超时/CPU 高/锁阻塞」「应急止血」「复查是否恢复」或追问「看排查过程」时使用。"
 allowed-tools: ["exec", "read"]
 compatibility: opencode
 metadata:
@@ -11,7 +11,7 @@ metadata:
 
 # 故障主诊与证据门（只读）
 
-统一收口首诊、多支查证、确证量化、证据门硬校验、单根因渲染、应急留证与复查闭环。
+统一收口首诊、多支查证、确证量化、证据门硬校验（返回写作素材，由模型自然写作）、应急留证与复查闭环。
 
 ## 工作流
 
@@ -27,10 +27,10 @@ metadata:
      JSON
      ```
    - 涉及终止根会话或表级 DDL 前，调用 `confirm --ledger <台账路径> --pid <pid>` 或 `--table <表名>` 补充确证与量化风险。
-3. **证据门渲染（必经）**：直接按首诊包末尾输出的「判断模板」（已带当前台账证据编号 `E1..En` 与命中知识库 ID）填完后提交 `render` 过五道硬校验，并直接采用脚本输出正文；若退回（退出码 2）则按提示修正后重交（最多退回 2 次，第 3 次或到 45s 截止线自动按「还不能确定根因」降级输出）；若涉及高风险 P0 触发同行复核（退出码 3），按检查单完成反证自检后带 `--peer-reviewed` 重交：
+3. **证据门校验与写作素材（必经）**：直接按首诊包末尾输出的「判断模板」（已带当前台账证据编号 `E1..En` 与命中知识库 ID；已确证核心根因有几个就在 `root_causes` 写几个，按影响排序，禁止带与本次问题无关的 `observations`）填完后提交 `render` 过五道硬校验。校验通过后脚本返回**写作素材（writing brief）**，**不要照抄脚本素材**，由你据此像一位资深 DBA 跟同事把事情讲清楚那样用自然语言写出最终回答——保留轻量小标题做骨架（如 `**根因**`、`**止血（P0）**`、`**根治（P1）**` 或 `**结论**`、`**建议**`、`**下一步**`），每块内写连贯段落讲透实测数字、基线/预期对比、机制与来由，每条建议自然写清做法、理由、做完看什么、代价/风险与「需人工执行」，不用「怎么做：」「为什么是它：」这类逐项标签。若退回（退出码 2）则按提示修正后重交（最多退回 2 次，第 3 次或到 45s 截止线自动按「还不能确定根因」降级收敛）；若涉及高风险 P0 触发同行复核（退出码 3），按检查单完成反证自检后带 `--peer-reviewed` 重交：
    ```bash
    python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py render --ledger <台账路径> --judgment - <<'JSON'
-   {"status":"confirmed","root_cause":{"title":"...","app_view":"...","db_mechanism":"...","evidence_ids":["E1"],"confirm_check":{"exists_ids":["E1"],"time_match_ids":["E1"],"magnitude_ids":["E1"],"chain_closed_ids":["E1"]}},"kb_adoption":{"precedent_matched":false,"precedent_note":"知识库无匹配先例"},"actions":[{"priority":"P0","owner":"app","text":"...","evidence_ids":["E1"],"manual":true}]}
+   {"status":"confirmed","root_causes":[{"id":"RC1","title":"...","primary_object":"...","impact":"...","app_view":"...","db_mechanism":"...","evidence_ids":["E1"],"confirm_check":{"exists_ids":["E1"],"time_match_ids":["E1"],"magnitude_ids":["E1"],"chain_closed_ids":["E1"]}}],"kb_adoption":{"precedent_matched":false,"precedent_note":"知识库无匹配先例"},"actions":[{"priority":"P0","owner":"app","root_cause_id":"RC1","text":"...","why":"...","verify":"...","risk_reason":"...","evidence_ids":["E1"],"manual":true}]}
    JSON
    ```
    （数据库无责用 `status="db_normal"` + `db_normal.{summary,key_metrics,handoff_direction}`；证据不足用 `status="inconclusive"` + `inconclusive.{confirmed_so_far,missing_evidence,next_step}` 且不填 P0/P1。）

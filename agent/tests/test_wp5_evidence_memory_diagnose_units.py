@@ -139,8 +139,11 @@ def _valid_confirmed_dict(**overrides: Any) -> Dict[str, Any]:
             {
                 "priority": "P0",
                 "owner": "dba",
+                "root_cause_id": "RC1",
                 "text": "与业务确认后由 DBA 断开阻塞根会话 pid=1001 以恢复排队写入",
                 "target": "pid=1001",
+                "why": "释放该空闲事务持有的行锁即可立即放行下游排队请求",
+                "verify": "等锁会话数回到 0",
                 "evidence_ids": ["E2"],
                 "manual": True,
                 "risk": {
@@ -154,14 +157,12 @@ def _valid_confirmed_dict(**overrides: Any) -> Dict[str, Any]:
             {
                 "priority": "P1",
                 "owner": "app",
+                "root_cause_id": "RC1",
                 "text": "将外部 RPC 调用移出数据库事务边界并缩短事务持有时间",
                 "target": "payment-callback-service",
                 "evidence_ids": ["E2"],
                 "manual": True,
             },
-        ],
-        "observations": [
-            {"metric": "活跃等待数", "value": "24", "note": "随根会话释放将快速回落"},
         ],
         "investigation_trace": {
             "triage_summary": "主等待类 LOCK_EVENT 78.5%",
@@ -288,7 +289,7 @@ def test_gate1_rejects_invalid_status():
     "可能原因 1：锁等待；可能原因 2：CPU 不足",
     "候选原因包括慢 SQL 与表膨胀",
     "可能是长事务也可能是网络抖动",
-    "多种原因共同导致系统变慢",
+    "原因可能是表膨胀导致",
 ])
 def test_gate1_rejects_candidate_list_wording(bad_title):
     data = _valid_confirmed_dict()
@@ -297,23 +298,59 @@ def test_gate1_rejects_candidate_list_wording(bad_title):
     assert not res.ok and any(v.rule == "gate1.no_candidate_list" for v in res.violations)
 
 
-def test_gate1_rejects_multiple_root_causes_array():
-    data = _valid_confirmed_dict(root_causes=[{"title": "A"}, {"title": "B"}])
-    res = validate(_make_ledger(), StructuredJudgment.from_dict(data))
-    assert not res.ok and any(v.rule == "gate1.single_root" for v in res.violations)
+def test_gate1_allows_multiple_confirmed_root_causes_and_enforces_four_conditions_and_action_link():
+    """第十节：已确证核心根因有几个写几个，每个都须过四条件，且高优建议须指明对应 root_cause_id。"""
+    multi_ok = {
+        "status": "confirmed",
+        "root_causes": [
+            {
+                "id": "RC1",
+                "title": "根会话 pid=1001 空闲事务持锁阻塞 orders 更新",
+                "primary_object": "pid=1001 / orders",
+                "impact": "导致 24 个并发更新排队（占比约 78%）",
+                "app_view": "支付回调事务未提交",
+                "db_mechanism": "RowExclusiveLock 阻塞后续行更新",
+                "evidence_ids": ["E1", "E2"],
+                "confirm_check": {"exists_ids": ["E2"], "time_match_ids": ["E1"], "magnitude_ids": ["E1"], "chain_closed_ids": ["E2"]},
+            },
+            {
+                "id": "RC2",
+                "title": "订单查询语句 sql_8899 缺索引导致全表扫描",
+                "primary_object": "sql_8899 / orders",
+                "impact": "该语句耗时增幅 35%",
+                "app_view": "订单列表按 customer_id 查询无索引",
+                "db_mechanism": "全表扫描放大单次耗时与 IO",
+                "evidence_ids": ["E3"],
+                "confirm_check": {"exists_ids": ["E3"], "time_match_ids": ["E3"], "magnitude_ids": ["E3"], "chain_closed_ids": ["E3"]},
+            },
+        ],
+        "kb_adoption": {"precedent_matched": False, "precedent_note": "本地知识库无匹配先例"},
+        "actions": [
+            {"priority": "P0", "owner": "dba", "root_cause_id": "RC1", "text": "与业务确认后由 DBA 断开 pid=1001", "evidence_ids": ["E2"], "manual": True},
+            {"priority": "P1", "owner": "dba", "root_cause_id": "RC2", "text": "在 orders(customer_id) 在线建索引", "evidence_ids": ["E3"], "manual": True},
+        ],
+    }
+    res_ok = validate(_make_ledger(), StructuredJudgment.from_dict(multi_ok))
+    assert res_ok.ok, [v.to_dict() for v in res_ok.violations]
+
+    # 第二个根因缺少确证四条件 -> 退回
+    bad_rc2 = json.loads(json.dumps(multi_ok))
+    bad_rc2["root_causes"][1]["confirm_check"]["chain_closed_ids"] = []
+    r1 = validate(_make_ledger(), StructuredJudgment.from_dict(bad_rc2))
+    assert not r1.ok and any(v.rule == "gate2.four_conditions" for v in r1.violations)
+
+    # 多根因时建议未标 root_cause_id -> 退回
+    bad_link = json.loads(json.dumps(multi_ok))
+    bad_link["actions"][1]["root_cause_id"] = ""
+    r2 = validate(_make_ledger(), StructuredJudgment.from_dict(bad_link))
+    assert not r2.ok and any(v.rule == "gate3.action_unlinked_root" for v in r2.violations)
 
 
-def test_gate1_secondary_cause_requires_30pct_and_measured_evidence():
+def test_gate1_secondary_cause_requires_measured_evidence_without_30pct_cap():
     ok_data = _valid_confirmed_dict(secondary_cause={
-        "title": "热点订单查询索引缺失导致全表扫描", "contribution_pct": 35.0, "evidence_ids": ["E3"],
+        "title": "热点订单查询索引缺失导致全表扫描", "contribution_pct": 18.0, "evidence_ids": ["E3"],
     })
     assert validate(_make_ledger(), StructuredJudgment.from_dict(ok_data)).ok
-
-    low_pct = _valid_confirmed_dict(secondary_cause={
-        "title": "零星慢查", "contribution_pct": 18.0, "evidence_ids": ["E3"],
-    })
-    r1 = validate(_make_ledger(), StructuredJudgment.from_dict(low_pct))
-    assert not r1.ok and any(v.rule == "gate1.secondary_threshold" for v in r1.violations)
 
     inferred_ev = _valid_confirmed_dict(secondary_cause={
         "title": "猜测诱因", "contribution_pct": 40.0, "evidence_ids": ["E4"],
@@ -351,7 +388,7 @@ def test_gate1_inconclusive_rules_and_limits():
     assert "gate1.inconclusive_one_step" in rules
 
 
-def test_gate1_db_normal_and_observations_cap():
+def test_gate1_db_normal_diag_no_observations_and_health_observations_cap():
     good = StructuredJudgment.from_dict({
         "status": "db_normal",
         "db_normal": {"summary": "DB_TIME 低于基线且无阻塞与慢 SQL", "handoff_direction": "排查网关与应用侧超时"},
@@ -359,9 +396,19 @@ def test_gate1_db_normal_and_observations_cap():
     })
     assert validate(_make_ledger(), good).ok
 
-    too_many_obs = _valid_confirmed_dict(observations=[{"metric": f"m{i}", "value": "1"} for i in range(6)])
-    res = validate(_make_ledger(), StructuredJudgment.from_dict(too_many_obs))
-    assert any(v.rule == "gate1.observations_cap" for v in res.violations)
+    # 诊断类附带无关观察项必须拦截
+    diag_with_obs = _valid_confirmed_dict(observations=[{"metric": "t_quartz 死元组", "value": "10000"}])
+    res_diag = validate(_make_ledger(), StructuredJudgment.from_dict(diag_with_obs))
+    assert any(v.rule == "gate1.diag_no_unrelated_observations" for v in res_diag.violations)
+
+    # 健康检查允许观察项，但超过 5 条仍拦截
+    too_many_health_obs = StructuredJudgment.from_dict({
+        "status": "healthy",
+        "kb_adoption": {"precedent_matched": False, "precedent_note": "巡检正常"},
+        "observations": [{"metric": f"m{i}", "value": "1"} for i in range(6)],
+    })
+    res_h = validate(_make_ledger(), too_many_health_obs)
+    assert any(v.rule == "gate1.observations_cap" for v in res_h.violations)
 
 
 def test_gate2_missing_any_of_four_conditions_is_rejected():
@@ -382,12 +429,21 @@ def test_gate2_rejects_missing_inferred_or_unconfirmed_evidence(bad_eid):
 
 # ================================================================ 3. 证据门 — 门 3 与 D6 四条件
 
-def test_gate3_rejects_more_than_three_high_priority_actions():
+def test_gate3_allows_more_than_three_linked_actions_and_blocks_bad_root_id():
+    # 第十节取消 P0+P1<=3 数量死上限，只要均挂钩已确证根因并引实测证据即放行
     data = _valid_confirmed_dict(actions=[
-        {"priority": "P0", "owner": "dba", "text": f"动作{i}", "evidence_ids": ["E2"]} for i in range(4)
+        {"priority": "P1", "owner": "dba", "root_cause_id": "RC1", "text": f"动作{i}", "evidence_ids": ["E2"], "manual": True}
+        for i in range(4)
     ])
-    res = validate(_make_ledger(), StructuredJudgment.from_dict(data))
-    assert any(v.rule == "gate3.high_cap" for v in res.violations)
+    res_ok = validate(_make_ledger(), StructuredJudgment.from_dict(data))
+    assert res_ok.ok, [v.to_dict() for v in res_ok.violations]
+
+    # 挂钩不存在的根因编号 -> 拦截
+    bad_ref = _valid_confirmed_dict(actions=[
+        {"priority": "P0", "owner": "dba", "root_cause_id": "RC9", "text": "断开会话", "evidence_ids": ["E2"], "manual": True},
+    ])
+    res_bad = validate(_make_ledger(), StructuredJudgment.from_dict(bad_ref))
+    assert any(v.rule == "gate3.action_unlinked_root" for v in res_bad.violations)
 
 
 def test_gate3_rejects_obs_switch_and_sys_sql_in_high_actions():
@@ -578,17 +634,19 @@ def test_gate5_rejects_fabricated_kb_reference_id():
 
 # ================================================================ 5. 渲染器、D3 降级、45s 截止与结论包
 
-def test_render_confirmed_contains_root_risk_manual_and_hides_trace():
+def test_render_confirmed_outputs_writing_brief_with_measured_numbers_and_hides_trace():
     ledger = _make_ledger()
     judgment = StructuredJudgment.from_dict(_valid_confirmed_dict())
-    md = render_judgment(ledger, judgment)
-    assert "## 根因" in md and "应用视角" in md and "数据库机制" in md
-    assert "## 处置" in md and "需人工执行" in md and "释放 3 个写锁" in md
-    assert "看排查过程" in md
-    assert "磁盘 IO 瓶颈" not in md  # investigation_trace 绝不进正文
+    brief = render_judgment(ledger, judgment)
+    assert "写作素材" in brief and "已确证核心根因" in brief
+    assert "78.5%" in brief and "pid=1001" in brief and "24 个会话" in brief  # 展开台账实测数字而非仅编号
+    assert "需人工执行" in brief and "释放 3 个写锁" in brief
+    assert "不要照抄本素材" in brief and "逐项标签" in brief
+    assert "看排查过程" in brief
+    assert "磁盘 IO 瓶颈" not in brief  # investigation_trace 绝不进写作素材
 
 
-def test_render_db_normal_stays_within_3_to_5_lines():
+def test_render_db_normal_writing_brief_contains_metrics_and_guidance():
     judgment = StructuredJudgment.from_dict({
         "status": "db_normal",
         "db_normal": {
@@ -598,9 +656,8 @@ def test_render_db_normal_stays_within_3_to_5_lines():
         },
         "kb_adoption": {"precedent_matched": False, "precedent_note": "无匹配先例"},
     })
-    md = render_judgment(_make_ledger(), judgment)
-    lines = [ln for ln in md.splitlines() if ln.strip()]
-    assert 3 <= len(lines) <= 5
+    brief = render_judgment(_make_ledger(), judgment)
+    assert "数据库侧正常" in brief and "DB_TIME=12ms/s" in brief and "应用连接池" in brief
 
 
 def test_d3_retry_escalation_and_degraded_template():
@@ -612,7 +669,7 @@ def test_d3_retry_escalation_and_degraded_template():
 
     md = render_degraded_inconclusive(_make_ledger(retry_count=2), r2.violations)
     assert "还不能确定根因" in md
-    assert "已确认到哪一步" in md and "还差哪一样证据" in md and "下一步" in md
+    assert "已确认到这一步" in md and "还差关键证据" in md and "**下一步**" in md
     assert "可能原因 1" not in md and "P0" not in md
 
 
@@ -856,7 +913,7 @@ def test_gate1_healthy_and_issues_found_validation_and_render():
     })
     assert validate(_make_ledger(), healthy).ok
     h_md = render_judgment(_make_ledger(), healthy)
-    assert "巡检正常" in h_md and "连接使用率" in h_md
+    assert "巡检无待处理异常" in h_md and "连接使用率" in h_md
 
     issues_ok = StructuredJudgment.from_dict({
         "status": "issues_found",
@@ -867,7 +924,7 @@ def test_gate1_healthy_and_issues_found_validation_and_render():
     })
     assert validate(_make_ledger(), issues_ok).ok
     i_md = render_judgment(_make_ledger(), issues_ok)
-    assert "## 异常清单" in i_md and "存在 24 个锁等待会话" in i_md
+    assert "待处理异常" in i_md and "存在 24 个锁等待会话" in i_md
 
     issues_bad = StructuredJudgment.from_dict({
         "status": "issues_found",
@@ -946,19 +1003,20 @@ def test_triage_judgment_template_passes_gate_on_first_try(tmp_path, monkeypatch
     payload = json.loads(capsys.readouterr().out)
     tpl = payload["judgment_template"]
     assert tpl["status"] == "confirmed"
-    assert tpl["root_cause"]["confirm_check"]["exists_ids"]
+    assert tpl["root_causes"][0]["confirm_check"]["exists_ids"]
     assert tpl["kb_adoption"]["precedent_note"]
 
     # 直接按模板骨架填入具体诊断文本提交 render，应一次通过（exit 0，retry_count=0）
-    tpl["root_cause"]["title"] = "空闲事务持锁阻塞下单写入"
-    tpl["root_cause"]["app_view"] = "order-api 开启事务后未提交"
-    tpl["root_cause"]["db_mechanism"] = "未提交行锁阻塞后续 UPDATE"
+    tpl["root_causes"][0]["title"] = "根会话 pid=100 空闲事务持锁阻塞下单写入"
+    tpl["root_causes"][0]["primary_object"] = "pid=100 / order-api"
+    tpl["root_causes"][0]["app_view"] = "order-api 开启事务后未提交"
+    tpl["root_causes"][0]["db_mechanism"] = "未提交行锁阻塞后续 UPDATE"
     tpl["actions"][0]["text"] = "请应用侧排查并重启 order-api 异常连接，需人工执行"
     jfile = tmp_path / "j.json"
     jfile.write_text(json.dumps(tpl, ensure_ascii=False), encoding="utf-8")
     assert cli_mod.main(["render", "--ledger", payload["ledger_file"], "--judgment", str(jfile)]) == 0
     rendered = capsys.readouterr().out
-    assert "空闲事务持锁阻塞下单写入" in rendered
+    assert "空闲事务持锁阻塞下单写入" in rendered and "写作素材" in rendered
     assert load_ledger(payload["ledger_file"]).retry_count == 0
 
 
@@ -1127,4 +1185,37 @@ def test_health_apply_exemptions_bidirectional_shared_and_enforce(tmp_path, monk
     ev_enforced = _make_ev()
     assert hmod.apply_exemptions(ev_enforced, "orderdb", kb_dir=kb) == 0
     assert len(ev_enforced.findings) == 1 and ev_enforced.overall == Severity.WARN
+
+
+def test_env_profile_compat_fallback_from_settings_and_clean_summary_line():
+    from common.config import Connection
+    from common.env_profile import parsers as ep_parsers
+    from common.env_profile.schema import ConfigLayer, EnvFingerprint, MonitorLayer
+    from common.grmp.safe_call import SafeResult
+
+    conn = Connection(name="orderdb", type="opengauss", driver="grmp", host="grmp", port=8080, user="gaussdb", database="postgres")
+    fp = EnvFingerprint(version_raw="(openGauss 5.0.3 build x)", in_recovery=False)
+    empty = SafeResult(script="probe", ok=True, rows=[])
+    st_res = SafeResult(script="config.settings", ok=True, rows=[
+        {"name": "sql_compatibility", "setting": "PG"},
+        {"name": "lower_case_table_names", "setting": "0"},
+    ])
+    vl = ep_parsers.parse_version_layer(conn, fp, empty, empty, settings_res=st_res)
+    assert vl.compat_mode == "PG" and vl.product == "openGauss" and vl.patch == "5.0.3"
+    line = ep_parsers.build_summary_line(vl, ConfigLayer(), MonitorLayer(), alias="orderdb")
+    assert line == "orderdb｜openGauss 5.0.3，PG 兼容，主库"
+
+
+def test_triage_analyze_lock_chain_merges_pair_rows_for_app_name_and_wait_time():
+    chain_rows = [{"sessionid": "200", "block_sessionid": "100", "pid": 200, "block_pid": 100}]
+    pair_rows = [{
+        "holder_pid": 100, "holder_sessionid": "100", "holder_app": "order-api",
+        "holder_state": "idle in transaction", "holder_xact_age_s": 380,
+        "waiter_pid": 200, "waiter_app": "checkout-svc", "waiter_wait_s": 35, "lock_object": "app.orders",
+    }]
+    ls = tpack.analyze_lock_chain(chain_rows, [], pair_rows)
+    assert ls.total_waiters == 1 and len(ls.root_sessions) == 1
+    r0 = ls.root_sessions[0]
+    assert r0["app_name"] == "order-api" and r0["xact_age_s"] == 380 and r0["max_wait_s"] == 35
+    assert r0["lock_object"] == "app.orders" and "checkout-svc" in r0["waiter_apps"]
 

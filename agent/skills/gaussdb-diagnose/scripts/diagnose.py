@@ -501,7 +501,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cf.add_argument("--table", default="", help="逗号分隔表名")
     p_cf.add_argument("--ddl-action", default="create_index_concurrently", help="待评估 DDL 动作名")
 
-    p_rd = sub.add_parser("render", help="过五道硬校验证据门并渲染单根因正文")
+    p_rd = sub.add_parser("render", help="过五道硬校验证据门并输出自然语言写作素材")
     p_rd.add_argument("--ledger", required=True)
     p_rd.add_argument("--instance-key", default=None)
     p_rd.add_argument("--judgment", default="-", help="StructuredJudgment JSON 文件路径或 '-'")

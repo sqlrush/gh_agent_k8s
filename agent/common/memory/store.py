@@ -161,9 +161,10 @@ def record_conclusion(
     primary_obj = ""
     acts: List[str] = []
     if pack.judgment is not None:
-        if pack.judgment.root_cause is not None:
-            rc_title = pack.judgment.root_cause.title
-            primary_obj = pack.judgment.root_cause.primary_object
+        roots = pack.judgment.confirmed_root_causes()
+        if roots:
+            rc_title = "；".join(r.title for r in roots[:2] if r.title)
+            primary_obj = "、".join(r.primary_object for r in roots[:2] if r.primary_object)
         acts = ["[%s] %s" % (a.priority, a.text[:60]) for a in pack.judgment.actions[:3]]
 
     entry = MemoryConclusion(

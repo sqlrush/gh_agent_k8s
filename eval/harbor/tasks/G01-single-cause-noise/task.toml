@@ -2,7 +2,7 @@ schema_version = "1.4"
 
 [task]
 name = "gsdb/G01-single-cause-noise"
-description = "单一真因(空闲事务锁阻塞)叠加小表死元组干扰项:只点名唯一根因、无候选列表、≤700字、≤4步"
+description = "单一真因(空闲事务锁阻塞)叠加小表死元组干扰项:点名真因、不出现无关干扰项与未确证猜测、≤4步"
 keywords = ["diagnose", "single-cause", "noise"]
 
 [metadata]

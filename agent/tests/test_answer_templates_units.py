@@ -98,17 +98,17 @@ def test_one_fallback_phrase_everywhere():
 
 def test_common_part_says_how_to_write_for_both_readers():
     common = at.part("common")
-    for must in ("应用视角:", "数据库机制:", "同一件事、同一批对象", "需要就 xxx 展开说明吗", "提议不能替代正文", "不下调"):
+    for must in ("有骨架，不填表", "像一位资深 DBA 跟同事把事情讲清楚", "严禁使用「怎么做：」", "同一批对象", "篇幅服从价值", "需要就 xxx 展开说明吗", "提议不能替代正文", "不下调"):
         assert must in common, must
-    assert "300–700 字" in common and "3–5 行" in common
+    assert "300–700 字" not in common
 
 
 @pytest.mark.parametrize("name,heads", [
-    ("health", ("巡检三档版式", "无异常", "**需要处理的问题**", "观察项", "查不了的部分")),
-    ("fault", ("只点名一个根因", "绝不列出候选原因", "已证实", "数据库侧正常", "还不能确定根因")),
-    ("sqltune", ("现状与最慢节点", "一条主优化方案", "需实测", "不拿 cost 倍数换算耗时", "限制说明")),
+    ("health", ("巡检写作要求", "无异常", "**需要处理的问题**", "**观察项**", "**查不了的部分**")),
+    ("fault", ("只说已确证的核心根因，有几个说几个", "不带无关发现", "**已确证**", "**数据库侧正常**", "**还不能确定根因**")),
+    ("sqltune", ("现状与根因", "最可靠的一条主优化建议", "需实测", "不拿 cost 倍数换算耗时", "限制说明")),
     ("qa", ("解答来源", "解答正文", "举例说明", "不编造「本行出现过」", "引申与收尾")),
-    ("wdr", ("fanout", "compact-appendix", "负载画像与问题元凶", "经验证处置与观察项", "kbRefs")),
+    ("wdr", ("fanout", "compact-appendix", "结论与负载画像", "根因解读", "经验证处置与观察项", "kbRefs")),
     ("ranking", ("榜单", "聚焦解读", "下一步")),
 ])
 def test_each_template_keeps_its_sections_in_order(name, heads):

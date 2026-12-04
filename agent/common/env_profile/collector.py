@@ -163,7 +163,10 @@ def collect_env_profile(
             if not wdr_series_res.ok:
                 skipped.append("env.wdr_load_series:%s" % (wdr_series_res.reason or "失败"))
 
-    version_layer = parsers.parse_version_layer(conn, fingerprint, res_map["env.version_probe"], res_map["login.account_privs"])
+    version_layer = parsers.parse_version_layer(
+        conn, fingerprint, res_map["env.version_probe"], res_map["login.account_privs"],
+        settings_res=res_map["config.settings"],
+    )
     kb_ctx, kb_defects = _load_kb_context(conn, version_layer)
     if kb_defects:
         version_layer = replace(version_layer, known_defects=kb_defects)
@@ -181,7 +184,8 @@ def collect_env_profile(
         stats_count_24h=len(res_map["change.recent_stats"].rows) if res_map["change.recent_stats"].ok else 0,
     )
     expectations = derive_expectations(version_layer, param_layer, config_layer, monitor_layer)
-    summary = parsers.build_summary_line(version_layer, config_layer, monitor_layer)
+    alias_name = conn.name if (conn.name and not conn.name.startswith("api/")) else (conn.database or conn.name or "")
+    summary = parsers.build_summary_line(version_layer, config_layer, monitor_layer, alias=alias_name)
     return EnvProfile(
         schema_version=SCHEMA_VERSION,
         instance_key=store.instance_key_for(conn),

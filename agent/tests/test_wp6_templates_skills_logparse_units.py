@@ -165,9 +165,9 @@ def test_peer_review_triggers_on_high_risk_p0_and_passes_after_reviewed(tmp_path
     # 未复核触发 exit 3 输出检查单
     assert diag_cli.main(["render", "--ledger", str(lpath), "--judgment", str(jf)]) == 3
     assert "同行复核检查单" in capsys.readouterr().err
-    # 带 --peer-reviewed 放行渲染 exit 0
+    # 带 --peer-reviewed 放行输出写作素材 exit 0
     assert diag_cli.main(["render", "--ledger", str(lpath), "--judgment", str(jf), "--peer-reviewed"]) == 0
-    assert "## 根因" in capsys.readouterr().out
+    assert "已确证核心根因" in capsys.readouterr().out
 
 
 # ================================================================ 4. gaussdb-logparse

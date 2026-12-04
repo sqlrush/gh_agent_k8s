@@ -156,6 +156,7 @@ def parse_version_layer(
     fp: Optional[EnvFingerprint],
     probe_res: SafeResult,
     priv_res: SafeResult,
+    settings_res: Optional[SafeResult] = None,
 ) -> VersionLayer:
     raw_ver = fp.version_raw if fp else ""
     in_rec = fp.in_recovery if fp else False
@@ -180,12 +181,21 @@ def parse_version_layer(
             "replication": p.get("is_replication"), "can_dbe_perf": p.get("can_dbe_perf"),
             "can_snapshot": p.get("can_snapshot"), "member_of": p.get("member_of"),
         })
+    compat = str(getattr(conn, "compat", "") or "").strip().upper()
+    lctn = str(getattr(conn, "lctn", "") or "").strip()
+    if settings_res is not None and settings_res.ok:
+        for r in settings_res.rows:
+            sname = str(r.get("name") or "").strip().lower()
+            if not compat and sname == "sql_compatibility":
+                compat = str(r.get("setting") or "").strip().upper()
+            elif not lctn and sname == "lower_case_table_names":
+                lctn = str(r.get("setting") or "").strip()
     product, major, patch = parse_version_meta(raw_ver)
     role = "standby" if in_rec else ("primary" if (fp is not None or probe_res.ok) else "unknown")
     return VersionLayer(
         product=product, major=major, patch=patch, deployment="centralized",
-        compat_mode=str(getattr(conn, "compat", "") or ""),
-        lctn=str(getattr(conn, "lctn", "") or ""),
+        compat_mode=compat,
+        lctn=lctn,
         role=role, account=privs.rolname or str(getattr(conn, "user", "") or ""),
         privs=privs, capabilities=caps, verified_on=VERIFIED_ON_NOTE,
     )
@@ -317,27 +327,27 @@ def parse_monitor_layer(
     return MonitorLayer(wdr=wdr, statement_history=stmt, gs_asp=asp, baselines=baselines, skipped_items=tuple(skipped))
 
 
-def build_summary_line(version: VersionLayer, config: ConfigLayer, monitor: MonitorLayer) -> str:
+def build_summary_line(
+    version: VersionLayer,
+    config: ConfigLayer,
+    monitor: MonitorLayer,
+    *,
+    alias: str = "",
+) -> str:
+    """生成规范第一行环境前提摘要:「[实例名｜]数据库版本，兼容模式，主备」。"""
     head = ("%s %s" % (version.product, version.patch)).strip() or "未知内核"
-    attrs: List[str] = []
+    parts: List[str] = [head]
     if version.compat_mode:
-        attrs.append("%s 兼容" % version.compat_mode)
+        parts.append("%s 兼容" % version.compat_mode)
     if version.role == "primary":
-        attrs.append("主库")
+        parts.append("主库")
     elif version.role == "standby":
-        attrs.append("备机")
-    cpus = config.os_runtime.get("num_cpus")
-    mem_b = config.os_runtime.get("physical_memory_bytes")
-    if cpus and mem_b:
-        attrs.append("%dC/%.0fGB" % (int(cpus), float(mem_b) / (1024 ** 3)))
-    elif cpus:
-        attrs.append("%dC" % int(cpus))
-    snaps = to_int(monitor.wdr.get("total_snaps", 0))
-    if snaps > 0:
-        attrs.append("WDR %d 快照" % snaps)
-    elif monitor.wdr:
-        attrs.append("WDR 未开启或无快照")
-    return "%s（%s）" % (head, "，".join(attrs)) if attrs else head
+        parts.append("备机")
+    env_core = "，".join(parts)
+    clean_alias = str(alias or "").strip()
+    if clean_alias:
+        return "%s｜%s" % (clean_alias, env_core)
+    return env_core
 
 
 def format_login_summary(profile: EnvProfile, *, from_cache: bool = False) -> str:
@@ -345,7 +355,21 @@ def format_login_summary(profile: EnvProfile, *, from_cache: bool = False) -> st
     source_tag = "复用缓存（指纹未变）" if from_cache else "实时建档"
     lines = ["\n## 环境档案摘要（%s）\n" % source_tag]
     if profile.summary_line:
-        lines.append("- **实例画像**：%s" % profile.summary_line)
+        extra_bits: List[str] = []
+        os_rt = profile.config_layer.os_runtime
+        cpus = os_rt.get("num_cpus")
+        mem_b = os_rt.get("physical_memory_bytes")
+        if cpus and mem_b:
+            extra_bits.append("%dC/%.0fGB" % (int(cpus), float(mem_b) / (1024 ** 3)))
+        elif cpus:
+            extra_bits.append("%dC" % int(cpus))
+        snaps = to_int(profile.monitor_layer.wdr.get("total_snaps", 0))
+        if snaps > 0:
+            extra_bits.append("WDR %d 快照" % snaps)
+        elif profile.monitor_layer.wdr:
+            extra_bits.append("WDR 未开启或无快照")
+        suffix = ("（%s）" % "，".join(extra_bits)) if extra_bits else ""
+        lines.append("- **实例画像**：%s%s" % (profile.summary_line, suffix))
     privs = profile.version_layer.privs
     if privs.rolname:
         lines.append("- **账号权限**：%s" % privs.brief_label())

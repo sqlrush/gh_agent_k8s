@@ -1,4 +1,4 @@
-"""通用证据台账、五道硬校验证据门、单根因渲染器与结论包统一导出。"""
+"""通用证据台账、五道硬校验证据门、写作素材生成器与结论包统一导出。"""
 from .gate import GateResult, GateViolation, MAX_RETRIES, validate
 from .ledger import (
     MAX_BRANCH_BYTES,
@@ -21,6 +21,7 @@ from .renderer import (
     is_past_render_deadline,
     render_degraded_inconclusive,
     render_judgment,
+    render_writing_brief,
 )
 from .schema import (
     VALID_PRIORITIES,
@@ -51,5 +52,5 @@ __all__ = [
     "append_items", "build_critic_checklist", "build_pack", "elapsed_since_start", "from_triage_pack",
     "is_past_render_deadline", "load_latest", "load_ledger", "merge_branch_results", "needs_peer_review",
     "parse_branch_result", "render_degraded_inconclusive", "render_judgment", "render_trace",
-    "save_ledger", "save_pack", "validate", "with_retry_count",
+    "render_writing_brief", "save_ledger", "save_pack", "validate", "with_retry_count",
 ]

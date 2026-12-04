@@ -30,7 +30,7 @@ for _anc in _HERE.parents:
 
 import render  # noqa: E402
 import sessinfo  # noqa: E402
-from common import access, compat, config, session  # noqa: E402
+from common import access, compat, config, env_profile, session  # noqa: E402
 from common.config import MODE_API, MODE_GSQL, ConfigError, Connection  # noqa: E402
 from common.credential import secret_for  # noqa: E402
 from common.db import Database  # noqa: E402
@@ -435,9 +435,16 @@ def _whitelist_note(conn: Connection, names: List[str], body: Optional["stale.Fi
 
 def _describe(conn: Connection, note: str, path, role: str = "", handle: str = "",
               db_note: str = "", facts: Optional["sessinfo.Facts"] = None,
-              names: Optional[List[str]] = None, wl_note: str = "") -> str:
+              names: Optional[List[str]] = None, wl_note: str = "",
+              profile: Optional["env_profile.EnvProfile"] = None,
+              profile_cached: bool = False) -> str:
     # 数据库版本、登录账号两种模式同样的两行(v1.5.9,2026-12-03 现场:问版本 / 账号时模型没处取,翻了十几轮源码)
     basics = sessinfo.rows(facts or sessinfo.Facts())
+    priv_rows = (
+        [["账号权限", profile.version_layer.privs.brief_label()]]
+        if profile is not None and profile.version_layer.privs.rolname
+        else []
+    )
     out = "# 已登录\n\n"
     if handle:
         out += _handle_banner(handle, conn)
@@ -459,7 +466,8 @@ def _describe(conn: Connection, note: str, path, role: str = "", handle: str = "
          ["验证", note],
          *([["白名单", wl_note]] if wl_note else []),
          ["主备", role or "未探测"],
-         *basics])
+         *basics,
+         *priv_rows])
     else:
          out += render.table(
         ["项", "值"],
@@ -472,7 +480,8 @@ def _describe(conn: Connection, note: str, path, role: str = "", handle: str = "
          ["驱动", conn.driver],
          ["验证", note],
          ["主备", role or "未探测"],
-         *basics])
+         *basics,
+         *priv_rows])
    
     if conn.exec_database:
         out += ROUTED_NOTE % {"target": conn.database, "exec": conn.exec_database}
@@ -505,6 +514,8 @@ def _describe(conn: Connection, note: str, path, role: str = "", handle: str = "
     if conn.driver == "grmp":
         out += ("\n> 中间件模式下 hypopg 虚拟索引验证不可用（白名单模型没有"
                 "跨语句持久会话）。sqltune 会改用代价推演给证据。\n")
+    if profile is not None:
+        out += env_profile.format_login_summary(profile, from_cache=profile_cached)
     return out + _kb_note()
 
 
@@ -571,6 +582,27 @@ def _facts(conn: Connection, role: str, account: str, no_verify: bool) -> "sessi
                           checked_at=sessinfo.now())
 
 
+_ENV_CORE_SCRIPTS = frozenset({"env.fingerprint", "env.version_probe", "login.account_privs"})
+
+
+def _build_env_profile(
+    conn: Connection,
+    names: Optional[List[str]],
+    no_verify: bool,
+    force_refresh: bool,
+) -> Tuple[Optional["env_profile.EnvProfile"], bool]:
+    """登录成功后并发建档或按指纹复用本地缓存;任意失败不阻断登录。"""
+    if no_verify:
+        return None, False
+    if conn.driver == "grmp" and names is not None and not (set(names) & _ENV_CORE_SCRIPTS):
+        return None, False
+    try:
+        runner = access.runner_for(conn)
+        return env_profile.build_or_reuse_profile(runner, conn, force_refresh=force_refresh)
+    except Exception:                             # noqa: BLE001 —— 环境建档降级不阻断登录
+        return None, False
+
+
 def _status(handle: str) -> int:
     """只看本对话的会话。不带句柄就是未登录——沙箱里别人的会话一个字不提(2026-09-11 行方反馈的越权)。"""
     import time
@@ -587,6 +619,9 @@ def _status(handle: str) -> int:
                          time.strftime("%m-%d %H:%M", time.localtime(info.last_used))]]))
     # 版本、账号、主备:登录时记下的,直接读,不查库(v1.5.9)
     print(sessinfo.status_table(sessinfo.load(info.handle)), end="")
+    cached = env_profile.load_profile(env_profile.instance_key_for(info.conn))
+    if cached is not None:
+        print(env_profile.format_login_summary(cached, from_cache=True), end="")
     return 0
 
 
@@ -606,6 +641,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--all", action="store_true", help="配合 --logout：运维清空沙箱里全部会话（模型不要主动用）")
     ap.add_argument("--no-verify", action="store_true",
                     help="跳过连通性验证（不建议：失败会推迟到下一个 skill）")
+    ap.add_argument("--refresh-env", action="store_true",
+                    help="强制重新采集并刷新该实例的本地环境档案缓存")
     args = ap.parse_args(argv)
 
     try:
@@ -739,10 +776,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         role = "未探测（--no-verify）" if args.no_verify else _probe_role(conn)
         facts = _facts(conn, role, account, args.no_verify)
         names, wl_note = _whitelist_check(conn, args.no_verify)
+        profile, profile_cached = _build_env_profile(conn, names, args.no_verify, args.refresh_env)
         handle = session.save(conn)
         sessinfo.save(handle, facts)
         print(_describe(conn, note, session.path_for(handle), role, handle=handle, db_note=db_note, facts=facts,
-                        names=names, wl_note=wl_note))
+                        names=names, wl_note=wl_note, profile=profile, profile_cached=profile_cached))
         return 0
 
     except ConfigError as exc:

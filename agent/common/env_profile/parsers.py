@@ -1,0 +1,371 @@
+"""环境深挖原始结果行解析器(纯函数,无 IO / 无数据库调用)。"""
+from __future__ import annotations
+
+import datetime
+import re
+import statistics
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from ..config import Connection
+from ..grmp.safe_call import SafeResult
+from .schema import (
+    VERIFIED_ON_NOTE,
+    AccountPrivs,
+    ConfigLayer,
+    EnvFingerprint,
+    EnvProfile,
+    MonitorLayer,
+    ParamLayer,
+    VersionLayer,
+)
+
+PARAM_GROUPS: Dict[str, Tuple[str, ...]] = {
+    "memory": (
+        "max_process_memory", "shared_buffers", "work_mem",
+        "maintenance_work_mem", "temp_buffers", "wal_buffers",
+    ),
+    "connection": (
+        "max_connections", "enable_thread_pool", "thread_pool_attr", "session_timeout",
+    ),
+    "autovacuum": (
+        "autovacuum", "autovacuum_max_workers", "autovacuum_naptime",
+        "autovacuum_vacuum_threshold", "autovacuum_vacuum_scale_factor",
+        "autovacuum_analyze_threshold", "autovacuum_analyze_scale_factor",
+    ),
+    "checkpoint_wal": (
+        "synchronous_commit", "checkpoint_timeout", "checkpoint_segments",
+        "checkpoint_completion_target", "archive_mode", "fsync", "full_page_writes",
+    ),
+    "optimizer": (
+        "enable_codegen", "enable_pbe_optimization", "enable_cachedplan_mgr",
+        "lc_collate", "lc_ctype", "query_dop", "default_statistics_target",
+    ),
+    "timeout": (
+        "lockwait_timeout", "update_lockwait_timeout",
+        "idle_in_transaction_session_timeout", "statement_timeout", "deadlock_timeout",
+    ),
+    "observability": (
+        "enable_wdr_snapshot", "wdr_snapshot_interval", "wdr_snapshot_retention_days",
+        "enable_asp", "enable_stmt_track", "track_stmt_stat_level",
+        "enable_resource_track", "resource_track_level", "track_functions",
+    ),
+}
+_GROUP_BY_PARAM = {p: g for g, ps in PARAM_GROUPS.items() for p in ps}
+
+
+def to_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(float(str(val).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def to_float(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(str(val).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def to_bool(val: Any) -> bool:
+    return str(val or "").strip().lower() in ("1", "t", "true", "yes", "on")
+
+
+def parse_version_meta(raw: str) -> Tuple[str, str, str]:
+    """把 version() 原始串解析为 (product, major, patch)。"""
+    text = " ".join(str(raw or "").split())
+    m = re.search(
+        r"(GaussDB\s+Kernel|GaussDB|openGauss-lite|openGauss|MogDB)\s+"
+        r"([0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9]+)?(?:\.SPC[0-9]+)?)",
+        text,
+        re.I,
+    )
+    if not m:
+        return ("PostgreSQL", "", text[:60]) if "postgresql" in text.lower() else ("", "", text[:60])
+    prod_raw, patch = m.group(1), m.group(2)
+    low = prod_raw.lower()
+    product = "GaussDB" if "gaussdb" in low else ("openGauss" if "opengauss" in low else prod_raw)
+    nums = re.findall(r"\d+", patch)
+    major = ".".join(nums[:2]) if len(nums) >= 2 else (nums[0] if nums else "")
+    return product, major, patch
+
+
+def _fmt_kb(kb: int) -> str:
+    if kb % (1024 * 1024) == 0:
+        return "%dGB" % (kb // (1024 * 1024))
+    if kb % 1024 == 0:
+        return "%dMB" % (kb // 1024)
+    return "%dkB" % kb
+
+
+def format_guc_value(setting: str, unit: str) -> str:
+    val = str(setting or "").strip()
+    u = str(unit or "").strip()
+    if not val or not u or not re.fullmatch(r"-?[0-9]+", val):
+        return val
+    num = int(val)
+    if num == 0:
+        return "0"
+    if u == "8kB":
+        return _fmt_kb(num * 8)
+    if u == "kB":
+        return _fmt_kb(num)
+    return "%s%s" % (val, u)
+
+
+def parse_fingerprint(res: SafeResult) -> Optional[EnvFingerprint]:
+    if not res.ok or not res.rows:
+        return None
+    r = res.rows[0]
+    return EnvFingerprint(
+        version_raw=str(r.get("version") or ""),
+        start_time=str(r.get("start_time") or ""),
+        in_recovery=to_bool(r.get("in_recovery")),
+        nondefault_guc_cnt=to_int(r.get("nondefault_guc_cnt")),
+        guc_md5=str(r.get("guc_md5") or ""),
+        stats_reset=str(r.get("stats_reset") or ""),
+    )
+
+
+def build_param_layer(res: SafeResult) -> ParamLayer:
+    if not res.ok:
+        return ParamLayer()
+    groups: Dict[str, Dict[str, str]] = {g: {} for g in PARAM_GROUPS}
+    nondefault: List[Dict[str, Any]] = []
+    for r in res.rows:
+        name = str(r.get("name") or "").strip()
+        if not name:
+            continue
+        unit = str(r.get("unit") or "").strip()
+        setting = format_guc_value(str(r.get("setting") or ""), unit)
+        boot = format_guc_value(str(r.get("boot_val") or ""), unit)
+        grp = _GROUP_BY_PARAM.get(name)
+        if grp:
+            groups[grp][name] = setting
+        source = str(r.get("source") or "").strip().lower()
+        if source and source != "default":
+            nondefault.append({
+                "name": name, "setting": setting, "boot_val": boot,
+                "context": str(r.get("context") or ""), "kb_spec": None, "deviates_kb": False,
+            })
+    return ParamLayer(groups={g: v for g, v in groups.items() if v}, nondefault_params=tuple(nondefault))
+
+
+def parse_version_layer(
+    conn: Connection,
+    fp: Optional[EnvFingerprint],
+    probe_res: SafeResult,
+    priv_res: SafeResult,
+) -> VersionLayer:
+    raw_ver = fp.version_raw if fp else ""
+    in_rec = fp.in_recovery if fp else False
+    caps: Dict[str, bool] = {}
+    if probe_res.ok:
+        for r in probe_res.rows:
+            item = str(r.get("item") or "").strip()
+            val = str(r.get("val") or "").strip()
+            if item == "version" and val:
+                raw_ver = val
+            elif item == "in_recovery":
+                in_rec = to_bool(val)
+            elif item.startswith(("rel:", "col:", "func:")):
+                caps[item] = True
+    privs = AccountPrivs()
+    if priv_res.ok and priv_res.rows:
+        p = priv_res.rows[0]
+        privs = AccountPrivs.from_dict({
+            "rolname": p.get("rolname"), "is_super": p.get("is_super"),
+            "sysadmin": p.get("is_sysadmin"), "monadmin": p.get("is_monadmin"),
+            "opradmin": p.get("is_opradmin"), "auditadmin": p.get("is_auditadmin"),
+            "replication": p.get("is_replication"), "can_dbe_perf": p.get("can_dbe_perf"),
+            "can_snapshot": p.get("can_snapshot"), "member_of": p.get("member_of"),
+        })
+    product, major, patch = parse_version_meta(raw_ver)
+    role = "standby" if in_rec else ("primary" if (fp is not None or probe_res.ok) else "unknown")
+    return VersionLayer(
+        product=product, major=major, patch=patch, deployment="centralized",
+        compat_mode=str(getattr(conn, "compat", "") or ""),
+        lctn=str(getattr(conn, "lctn", "") or ""),
+        role=role, account=privs.rolname or str(getattr(conn, "user", "") or ""),
+        privs=privs, capabilities=caps, verified_on=VERIFIED_ON_NOTE,
+    )
+
+
+def parse_os_runtime(res: SafeResult) -> Dict[str, Any]:
+    if not res.ok or not res.rows:
+        return {}
+    raw = {str(r.get("name") or "").upper(): r.get("value") for r in res.rows}
+    out: Dict[str, Any] = {}
+    if "NUM_CPUS" in raw:
+        out["num_cpus"] = to_int(raw["NUM_CPUS"])
+    if "PHYSICAL_MEMORY_BYTES" in raw:
+        out["physical_memory_bytes"] = to_int(raw["PHYSICAL_MEMORY_BYTES"])
+    if "LOAD" in raw:
+        out["load"] = round(to_float(raw["LOAD"]), 2)
+    for key in ("BUSY_TIME", "IDLE_TIME", "IOWAIT_TIME"):
+        if key in raw:
+            out[key.lower()] = to_int(raw[key])
+    return out
+
+
+def parse_config_layer(
+    conn: Connection,
+    os_res: SafeResult,
+    repl_res: SafeResult,
+    slots_res: SafeResult,
+    stor_res: SafeResult,
+    tables_res: SafeResult,
+    apps_res: SafeResult,
+    jobs_res: SafeResult,
+) -> ConfigLayer:
+    standbys = [dict(r) for r in repl_res.rows] if repl_res.ok else []
+    slots = [dict(r) for r in slots_res.rows] if slots_res.ok else []
+    db_size = None
+    target_db = conn.route_db or conn.database or "postgres"
+    if stor_res.ok:
+        for r in stor_res.rows:
+            if r.get("kind") == "database" and str(r.get("name") or "").lower() == target_db.lower():
+                if r.get("bytes") not in (None, ""):
+                    db_size = to_int(r.get("bytes"))
+                break
+    tables = tuple(
+        {
+            "schema": str(r.get("schema_name") or ""), "table": str(r.get("table_name") or ""),
+            "total_bytes": to_int(r.get("total_bytes")), "n_live_tup": to_int(r.get("n_live_tup")),
+            "n_dead_tup": to_int(r.get("n_dead_tup")), "reloptions": str(r.get("reloptions") or ""),
+        }
+        for r in (tables_res.rows if tables_res.ok else ())
+    )
+    apps = tuple(
+        {
+            "datname": str(r.get("datname") or ""), "usename": str(r.get("usename") or ""),
+            "app_name": str(r.get("app_name") or ""), "client_ip": str(r.get("client_ip") or ""),
+            "state": str(r.get("state") or ""), "conn_cnt": to_int(r.get("conn_cnt")),
+        }
+        for r in (apps_res.rows if apps_res.ok else ())
+    )
+    return ConfigLayer(
+        os_runtime=parse_os_runtime(os_res),
+        replication={"mode": "primary_standby" if standbys else "single_node", "standbys": standbys[:8], "slots": slots[:16]},
+        storage={"db_size_bytes": db_size, "disk_free_bytes": None},
+        top_tables=tables,
+        apps=apps,
+        scheduled_jobs=tuple(dict(r) for r in (jobs_res.rows if jobs_res.ok else ())),
+    )
+
+
+def compute_wdr_baselines(rows: Sequence[Mapping[str, str]]) -> Dict[str, Any]:
+    if len(rows) < 2:
+        return {"source": "generic", "metrics": {}}
+    series: Dict[str, List[float]] = {k: [] for k in ("db_time_ms_per_s", "cpu_time_ms_per_s", "data_io_time_ms_per_s", "xact_per_s")}
+    for prev, cur in zip(rows[:-1], rows[1:]):
+        try:
+            t0 = datetime.datetime.strptime(str(prev.get("end_ts") or ""), "%Y-%m-%d %H:%M:%S")
+            t1 = datetime.datetime.strptime(str(cur.get("end_ts") or ""), "%Y-%m-%d %H:%M:%S")
+            secs = (t1 - t0).total_seconds()
+        except ValueError:
+            continue
+        if secs <= 0:
+            continue
+        for key, col in (("db_time_ms_per_s", "db_time"), ("cpu_time_ms_per_s", "cpu_time"), ("data_io_time_ms_per_s", "data_io_time")):
+            diff = to_int(cur.get(col)) - to_int(prev.get(col))
+            if diff >= 0:
+                series[key].append(round((diff / 1000.0) / secs, 2))
+        d_tx = (to_int(cur.get("xact_commit")) + to_int(cur.get("xact_rollback"))) - (
+            to_int(prev.get("xact_commit")) + to_int(prev.get("xact_rollback"))
+        )
+        if d_tx >= 0:
+            series["xact_per_s"].append(round(d_tx / secs, 2))
+    metrics: Dict[str, Any] = {}
+    for key, vals in series.items():
+        if vals:
+            svals = sorted(vals)
+            metrics[key] = {
+                "p50": round(statistics.median(svals), 2),
+                "p90": svals[min(len(svals) - 1, int(len(svals) * 0.9))],
+                "kb_limit": None,
+            }
+    return {"source": "wdr_7d" if metrics else "generic", "metrics": metrics}
+
+
+def parse_monitor_layer(
+    obs_res: SafeResult,
+    wdr_cov_res: SafeResult,
+    wdr_series_res: Optional[SafeResult],
+    skipped: Sequence[str],
+) -> MonitorLayer:
+    stmt: Dict[str, Any] = {}
+    asp: Dict[str, Any] = {}
+    if obs_res.ok:
+        for r in obs_res.rows:
+            src = str(r.get("src") or "")
+            if src == "statement_history":
+                stmt = {"rows": to_int(r.get("row_cnt")), "earliest": r.get("earliest") or "", "latest": r.get("latest") or ""}
+            elif src == "gs_asp":
+                asp = {"rows": to_int(r.get("row_cnt")), "earliest": r.get("earliest") or "", "latest": r.get("latest") or ""}
+    wdr: Dict[str, Any] = {"enabled": False, "total_snaps": 0}
+    if wdr_cov_res.ok and wdr_cov_res.rows:
+        r = wdr_cov_res.rows[0]
+        total = to_int(r.get("total_snaps"))
+        wdr = {
+            "enabled": total > 0, "total_snaps": total,
+            "min_snap": to_int(r.get("min_snap_id")), "max_snap": to_int(r.get("max_snap_id")),
+            "earliest": str(r.get("earliest_ts") or ""), "latest": str(r.get("latest_ts") or ""),
+            "snaps_24h": to_int(r.get("snaps_24h")), "snaps_7d": to_int(r.get("snaps_7d")),
+        }
+    baselines = compute_wdr_baselines(wdr_series_res.rows if (wdr_series_res and wdr_series_res.ok) else ())
+    return MonitorLayer(wdr=wdr, statement_history=stmt, gs_asp=asp, baselines=baselines, skipped_items=tuple(skipped))
+
+
+def build_summary_line(version: VersionLayer, config: ConfigLayer, monitor: MonitorLayer) -> str:
+    head = ("%s %s" % (version.product, version.patch)).strip() or "未知内核"
+    attrs: List[str] = []
+    if version.compat_mode:
+        attrs.append("%s 兼容" % version.compat_mode)
+    if version.role == "primary":
+        attrs.append("主库")
+    elif version.role == "standby":
+        attrs.append("备机")
+    cpus = config.os_runtime.get("num_cpus")
+    mem_b = config.os_runtime.get("physical_memory_bytes")
+    if cpus and mem_b:
+        attrs.append("%dC/%.0fGB" % (int(cpus), float(mem_b) / (1024 ** 3)))
+    elif cpus:
+        attrs.append("%dC" % int(cpus))
+    snaps = to_int(monitor.wdr.get("total_snaps", 0))
+    if snaps > 0:
+        attrs.append("WDR %d 快照" % snaps)
+    elif monitor.wdr:
+        attrs.append("WDR 未开启或无快照")
+    return "%s（%s）" % (head, "，".join(attrs)) if attrs else head
+
+
+def format_login_summary(profile: EnvProfile, *, from_cache: bool = False) -> str:
+    """生成给登录输出用的 3~5 行精简环境档案摘要。"""
+    source_tag = "复用缓存（指纹未变）" if from_cache else "实时建档"
+    lines = ["\n## 环境档案摘要（%s）\n" % source_tag]
+    if profile.summary_line:
+        lines.append("- **实例画像**：%s" % profile.summary_line)
+    privs = profile.version_layer.privs
+    if privs.rolname:
+        lines.append("- **账号权限**：%s" % privs.brief_label())
+    exp = profile.expectations
+    beh_parts: List[str] = []
+    if exp.sort_spill_threshold_mb is not None:
+        beh_parts.append("排序落盘线 work_mem≈%.0fMB" % exp.sort_spill_threshold_mb)
+    if exp.conn_queue_threshold is not None:
+        beh_parts.append("连接上限 %d" % exp.conn_queue_threshold)
+    if exp.like_prefix_btree_usable is not None:
+        beh_parts.append(
+            "前缀 LIKE 普通索引%s（lc_collate=%s）"
+            % ("可用" if exp.like_prefix_btree_usable else "默认不可用", exp.lc_collate or "未知")
+        )
+    if exp.lock_wait_behavior:
+        beh_parts.append(exp.lock_wait_behavior)
+    if beh_parts:
+        lines.append("- **行为预期**：%s" % "；".join(beh_parts))
+    if profile.monitor_layer.skipped_items:
+        skipped = "、".join(profile.monitor_layer.skipped_items[:4])
+        extra = "等 %d 项" % len(profile.monitor_layer.skipped_items) if len(profile.monitor_layer.skipped_items) > 4 else ""
+        lines.append("- **跳过项**：%s%s（单项降级，不影响其余诊断）" % (skipped, extra))
+    return "\n".join(lines) + "\n"

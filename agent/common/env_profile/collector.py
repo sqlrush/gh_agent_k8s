@@ -1,0 +1,221 @@
+"""实例环境深挖并发采集器(两段式:指纹秒级复用 + 首次/变更并发建档)。
+
+严格遵守单项降级契约:
+  - 并发度默认 max_workers=4,单项超时默认 10s;
+  - 任意单项报错、未登记或超时仅记录到 monitor_layer.skipped_items,绝不中断登录或诊断;
+  - 本地知识库若已接入则顺带匹配实例画像、规范、基线与适用缺陷;未接入时静默返回空上下文。
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import datetime
+from dataclasses import replace
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+
+from ..config import Connection
+from ..grmp.safe_call import SafeResult, safe_run
+from . import parsers, store
+from .expectations import derive_expectations
+from .schema import (
+    SCHEMA_VERSION,
+    EnvFingerprint,
+    EnvProfile,
+    KbContext,
+    RecentChangesSummary,
+    VersionLayer,
+)
+
+DEFAULT_ITEM_TIMEOUT_S = 10.0
+DEFAULT_MAX_WORKERS = 4
+
+
+def _load_kb_context(conn: Connection, version: VersionLayer) -> Tuple[KbContext, Tuple[str, ...]]:
+    """只读方式检索本地知识库画像、规范、基线与适用缺陷;未接入或失败时静默返回空对象。"""
+    try:
+        from ..kb import catalog as kbcat
+        from ..kb import config as kbcfg
+        from ..kb import versions as kbver
+        kb_dir = kbcfg.resolve_kb_dir(None)
+        if not kb_dir.is_dir():
+            return KbContext(), ()
+        cat = kbcat.load(kb_dir, with_docsets=False)
+    except Exception:  # noqa: BLE001 —— 知识库前置读取为增强项,绝不阻断环境建档
+        return KbContext(), ()
+    alias_hint = conn.database or conn.name
+    matched_entry = kbcat.profile_for_alias(cat, alias_hint) or kbcat.profile_for_alias(cat, conn.name)
+    prof_meta: Dict[str, Any] = dict(matched_entry.meta) if matched_entry is not None else {}
+    if version.product and not prof_meta.get("product"):
+        prof_meta["product"] = version.product
+    if version.patch and not prof_meta.get("version"):
+        prof_meta["version"] = version.patch
+    rules = tuple(
+        e.id for e in cat.of_type("norm", "errata")
+        if kbver.judge(e.meta, prof_meta).state == kbver.APPLICABLE
+    )[:20]
+    baselines = tuple(
+        e.id for e in cat.of_type("baseline")
+        if kbver.judge(e.meta, prof_meta).state == kbver.APPLICABLE
+    )[:20]
+    defects: List[str] = []
+    for e in cat.of_type("defect"):
+        verdict = kbver.defect_verdict(e.meta, prof_meta)
+        if "受影响" in verdict and "不受影响" not in verdict and "是否受影响未知" not in verdict:
+            defects.append(e.id)
+    return (
+        KbContext(
+            profile_id=matched_entry.id if matched_entry is not None else "",
+            system=str(prof_meta.get("system") or ""),
+            applied_rules=rules,
+            matched_baselines=baselines,
+            matched_defects=tuple(defects),
+        ),
+        tuple(defects),
+    )
+
+
+def _restarted_within_24h(start_time: str) -> bool:
+    if not start_time:
+        return False
+    try:
+        started = datetime.datetime.strptime(start_time[:19], "%Y-%m-%d %H:%M:%S")
+        return (datetime.datetime.now() - started).total_seconds() < 86400
+    except ValueError:
+        return False
+
+
+def _run_concurrent(
+    tasks: Mapping[str, Callable[[], SafeResult]],
+    *,
+    max_workers: int,
+    timeout_s: float,
+) -> Tuple[Dict[str, SafeResult], List[str]]:
+    """并发执行多个单项查询;任一项超时或报错仅记录到 skipped,不阻塞返回。"""
+    results: Dict[str, SafeResult] = {}
+    skipped: List[str] = []
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers)))
+    try:
+        futures = {ex.submit(fn): name for name, fn in tasks.items()}
+        done, not_done = concurrent.futures.wait(futures, timeout=max(0.1, float(timeout_s)))
+        for fut in done:
+            name = futures[fut]
+            try:
+                res = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                res = SafeResult(script=name, ok=False, error=str(exc).splitlines()[0][:120])
+            results[name] = res
+            if not res.ok:
+                skipped.append("%s:%s" % (name, res.reason or "失败"))
+        for fut in not_done:
+            name = futures[fut]
+            fut.cancel()
+            results[name] = SafeResult(script=name, ok=False, error="超时(>%.0fs)" % timeout_s)
+            skipped.append("%s:超时(>%.0fs)" % (name, timeout_s))
+    finally:
+        ex.shutdown(wait=False)
+    return results, sorted(skipped)
+
+
+def _build_tasks(runner: Any, top_limit: int) -> Dict[str, Callable[[], SafeResult]]:
+    return {
+        "env.version_probe": lambda: safe_run(runner, "env.version_probe"),
+        "login.account_privs": lambda: safe_run(runner, "login.account_privs"),
+        "config.settings": lambda: safe_run(runner, "config.settings"),
+        "env.os_runtime": lambda: safe_run(runner, "env.os_runtime"),
+        "health.replication": lambda: safe_run(runner, "health.replication"),
+        "health.wal_slots": lambda: safe_run(runner, "health.wal_slots"),
+        "health.storage": lambda: safe_run(runner, "health.storage"),
+        "env.top_tables": lambda: safe_run(runner, "env.top_tables", {"limit": top_limit}),
+        "env.app_connections": lambda: safe_run(runner, "env.app_connections", {"limit": 50}),
+        "env.scheduled_jobs": lambda: safe_run(runner, "env.scheduled_jobs", {"limit": 50}),
+        "env.obs_coverage": lambda: safe_run(runner, "env.obs_coverage"),
+        "env.wdr_coverage": lambda: safe_run(runner, "env.wdr_coverage"),
+        "change.recent_ddl": lambda: safe_run(runner, "change.recent_ddl", {"hours": 24, "limit": 50}),
+        "change.recent_stats": lambda: safe_run(runner, "change.recent_stats", {"hours": 24, "limit": 50}),
+    }
+
+
+def collect_env_profile(
+    runner: Any,
+    conn: Connection,
+    *,
+    fingerprint: Optional[EnvFingerprint] = None,
+    timeout_s: float = DEFAULT_ITEM_TIMEOUT_S,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+    top_limit: int = 20,
+) -> EnvProfile:
+    """并发采集四层环境档案 + 本地知识库前置上下文 + 行为预期推导。"""
+    fp_res = None
+    if fingerprint is None:
+        fp_res = safe_run(runner, "env.fingerprint")
+        fingerprint = parsers.parse_fingerprint(fp_res)
+    res_map, skipped = _run_concurrent(_build_tasks(runner, top_limit), max_workers=max_workers, timeout_s=timeout_s)
+    if fp_res is not None and not fp_res.ok:
+        skipped = ["env.fingerprint:%s" % (fp_res.reason or "失败")] + skipped
+
+    wdr_cov = res_map["env.wdr_coverage"]
+    wdr_series_res: Optional[SafeResult] = None
+    if wdr_cov.ok and wdr_cov.rows:
+        min_s = parsers.to_int(wdr_cov.rows[0].get("min_snap_id"))
+        max_s = parsers.to_int(wdr_cov.rows[0].get("max_snap_id"))
+        if max_s > min_s > 0:
+            begin_s = max(min_s, max_s - 48)
+            wdr_series_res = safe_run(runner, "env.wdr_load_series", {"begin_snap": begin_s, "end_snap": max_s})
+            if not wdr_series_res.ok:
+                skipped.append("env.wdr_load_series:%s" % (wdr_series_res.reason or "失败"))
+
+    version_layer = parsers.parse_version_layer(conn, fingerprint, res_map["env.version_probe"], res_map["login.account_privs"])
+    kb_ctx, kb_defects = _load_kb_context(conn, version_layer)
+    if kb_defects:
+        version_layer = replace(version_layer, known_defects=kb_defects)
+    param_layer = parsers.build_param_layer(res_map["config.settings"])
+    config_layer = parsers.parse_config_layer(
+        conn,
+        res_map["env.os_runtime"], res_map["health.replication"], res_map["health.wal_slots"],
+        res_map["health.storage"], res_map["env.top_tables"], res_map["env.app_connections"],
+        res_map["env.scheduled_jobs"],
+    )
+    monitor_layer = parsers.parse_monitor_layer(res_map["env.obs_coverage"], wdr_cov, wdr_series_res, skipped)
+    recent_changes = RecentChangesSummary(
+        restarted_within_24h=_restarted_within_24h(fingerprint.start_time if fingerprint else ""),
+        ddl_count_24h=len(res_map["change.recent_ddl"].rows) if res_map["change.recent_ddl"].ok else 0,
+        stats_count_24h=len(res_map["change.recent_stats"].rows) if res_map["change.recent_stats"].ok else 0,
+    )
+    expectations = derive_expectations(version_layer, param_layer, config_layer, monitor_layer)
+    summary = parsers.build_summary_line(version_layer, config_layer, monitor_layer)
+    return EnvProfile(
+        schema_version=SCHEMA_VERSION,
+        instance_key=store.instance_key_for(conn),
+        built_at=datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        fingerprint=fingerprint or EnvFingerprint(),
+        version_layer=version_layer,
+        param_layer=param_layer,
+        config_layer=config_layer,
+        monitor_layer=monitor_layer,
+        kb_context=kb_ctx,
+        recent_changes_summary=recent_changes,
+        expectations=expectations,
+        summary_line=summary,
+    )
+
+
+def build_or_reuse_profile(
+    runner: Any,
+    conn: Connection,
+    *,
+    force_refresh: bool = False,
+    timeout_s: float = DEFAULT_ITEM_TIMEOUT_S,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+) -> Tuple[EnvProfile, bool]:
+    """优先用轻量指纹 env.fingerprint 比对本地缓存;未变直接复用,否则并发重建并落盘。"""
+    key = store.instance_key_for(conn)
+    cached = None if force_refresh else store.load_profile(key)
+    fp_res = safe_run(runner, "env.fingerprint")
+    live_fp = parsers.parse_fingerprint(fp_res)
+    if not force_refresh and store.fingerprint_matches(cached, live_fp):
+        assert cached is not None
+        return cached, True
+    profile = collect_env_profile(
+        runner, conn, fingerprint=live_fp, timeout_s=timeout_s, max_workers=max_workers,
+    )
+    store.save_profile(profile)
+    return profile, False

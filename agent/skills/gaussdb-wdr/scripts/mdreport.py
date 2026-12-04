@@ -195,7 +195,7 @@ def _nothing_collected(m) -> str:
     return out + wdr_degrade.NOTHING_COLLECTED + "\n\n" + wdr_degrade.block(m.unavailable_text)
 
 
-def emit_markdown(m) -> str:
+def emit_markdown(m, *, compact_appendix: bool = False, appendix_dir=None) -> str:
     if getattr(m, "nothing_collected", False):
         return _nothing_collected(m)
     load, culprit, rest = split_tables(m.raw_tables)
@@ -206,4 +206,17 @@ def emit_markdown(m) -> str:
     if rest:
         appendix += "## 其余全景数据\n\n" + "".join(_table(t) for t in rest)
     appendix += _emit_next_steps(m) + _emit_sql_appendix(m) + _emit_quarantine_md(m) + _kb_dropped(m)
-    return out + "## 附录\n\n" + demote(appendix)
+    rendered_appendix = demote(appendix)
+    if compact_appendix and len(rendered_appendix.encode("utf-8")) > 2048:
+        from common import output_split  # 仅在紧凑落盘模式导入,保持旧单测零额外路径依赖
+        saved = output_split.persist_text_appendix(
+            "gaussdb-wdr", "## 附录\n\n" + rendered_appendix,
+            name_prefix="wdr-appendix", instance_key=m.conn or "default", detail_dir=appendix_dir,
+        )
+        if saved is not None:
+            quarantine = _emit_quarantine_md(m) + _kb_dropped(m)
+            brief = "## 附录\n\n- 完整全景数据与 SQL/执行计划附录已落盘：`%s`（共 %d 字节，需要查看全部原始表格时可展开）。\n\n" % (
+                saved, len(rendered_appendix.encode("utf-8")),
+            )
+            return out + brief + (demote(quarantine) if quarantine else "")
+    return out + "## 附录\n\n" + rendered_appendix

@@ -14,6 +14,7 @@ from .ledger import (
     with_retry_count,
 )
 from .pack import ConclusionPack, build_pack, load_latest, render_trace, save_pack
+from .peer_review import PeerReviewChecklist, build_critic_checklist, needs_peer_review
 from .renderer import (
     DEFAULT_RENDER_DEADLINE_S,
     elapsed_since_start,
@@ -45,10 +46,10 @@ __all__ = [
     "DEFAULT_RENDER_DEADLINE_S", "DbNormalInfo", "EvidenceItem", "EvidenceLedger",
     "ExcludedHypothesis", "FollowupItem", "GateResult", "GateViolation", "HealthIssue",
     "InconclusiveInfo", "InvestigationTrace", "KbAdoption", "MAX_BRANCH_BYTES", "MAX_RETRIES",
-    "ObservationItem", "RootCause", "SecondaryCause", "StructuredJudgment",
+    "ObservationItem", "PeerReviewChecklist", "RootCause", "SecondaryCause", "StructuredJudgment",
     "VALID_PRIORITIES", "VALID_STATUSES",
-    "append_items", "build_pack", "elapsed_since_start", "from_triage_pack",
-    "is_past_render_deadline", "load_latest", "load_ledger", "merge_branch_results",
+    "append_items", "build_critic_checklist", "build_pack", "elapsed_since_start", "from_triage_pack",
+    "is_past_render_deadline", "load_latest", "load_ledger", "merge_branch_results", "needs_peer_review",
     "parse_branch_result", "render_degraded_inconclusive", "render_judgment", "render_trace",
     "save_ledger", "save_pack", "validate", "with_retry_count",
 ]

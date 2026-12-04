@@ -26,13 +26,14 @@ metadata:
      JSON
      ```
    - 涉及终止根会话或表级 DDL 前，调用 `confirm --ledger <台账路径> --pid <pid>` 或 `--table <表名>` 补充确证与量化风险。
-3. **证据门渲染（必经）**：把结构化判断提交 `render` 过五道硬校验并直接采用脚本输出正文；若退回（退出码 2）则按提示修正后重交（最多退回 2 次，第 3 次或到 45s 截止线自动按「还不能确定根因」降级输出）：
+3. **证据门渲染（必经）**：把结构化判断提交 `render` 过五道硬校验并直接采用脚本输出正文；若退回（退出码 2）则按提示修正后重交（最多退回 2 次，第 3 次或到 45s 截止线自动按「还不能确定根因」降级输出）；若涉及高风险 P0 触发同行复核（退出码 3），按检查单完成反证自检后带 `--peer-reviewed` 重交：
    ```bash
    python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py render --ledger <台账路径> --judgment - <<'JSON'
    {...}
    JSON
    ```
-4. **应急 / 复查 / 回放**：
+4. **深挖对比 / 应急 / 复查 / 回放**：
+   - 时段对比（深挖档，约 30–60s）：`python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py compare --session <句柄> --cur-begin <B1> --cur-end <E1> --base-begin <B0> --base-end <E0>`
    - 应急先留证并止血快查：`python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py emergency --session <句柄>`
    - 处置后定向复查：`python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py recheck --session <句柄>`
    - 用户追问排查过程（零连库）：`python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py trace --session <句柄>`

@@ -41,9 +41,9 @@ EXTRACT = ("agent", "delivery", WHITELIST_DIR, ROOTSPEC_SCRIPT[0])
 
 DIAG_SKILLS = (
     "gaussdb-changes", "gaussdb-config", "gaussdb-diagnose", "gaussdb-explain", "gaussdb-health", "gaussdb-kb",
-    "gaussdb-lockwait", "gaussdb-login", "gaussdb-memanalyze", "gaussdb-procinfo", "gaussdb-proctune",
-    "gaussdb-slowsql", "gaussdb-sqlfetch", "gaussdb-sqlreview", "gaussdb-sqltune", "gaussdb-topproc",
-    "gaussdb-topsql", "gaussdb-vacuum", "gaussdb-waitevent", "gaussdb-wdr",
+    "gaussdb-lockwait", "gaussdb-login", "gaussdb-logparse", "gaussdb-memanalyze", "gaussdb-procinfo",
+    "gaussdb-proctune", "gaussdb-slowsql", "gaussdb-sqlfetch", "gaussdb-sqlreview", "gaussdb-sqltune",
+    "gaussdb-topproc", "gaussdb-topsql", "gaussdb-vacuum", "gaussdb-waitevent", "gaussdb-wdr",
 )
 KBIMPORT_SKILLS = ("gaussdb-kb", "gaussdb-kb-import", "gaussdb-kb-init")
 
@@ -88,17 +88,18 @@ COMMON = {
         "config.yaml", "config.example.yaml", "red_lines.md", "answer_templates/*",
     ),
     "diag": (
-        "access.py", "action_risk.py", "catalog_scope.py", "cli.py", "exec_db.py", "explain_actual.py", "guc_policy.py",
+        "access.py", "action_risk.py", "catalog_scope.py", "cli.py", "exec_db.py", "explain_actual.py",
+        "finding_triage.py", "guc_policy.py",
         "kbsection.py", "kernel_funcs.py",
-        "limits.py", "lockmodes.py", "plankind.py", "plantree.py", "proc_locate.py", "proc_source.py", "proccall.py", "procname.py",
+        "limits.py", "lockmodes.py", "output_split.py", "plankind.py", "plantree.py", "proc_locate.py", "proc_source.py", "proccall.py", "procname.py",
         "rewrite_cost.py", "rewritediff.py",
         "schema_infer.py", "search_path.py", "sqlpair.py",
         "spillnote.py", "sqlnotfound.py", "sqlqualify.py", "sqlrefs.py", "sysdict.py", "sysobjects.py",
         "syssql.py", "timeline.py", "timewin.py", "windata.py",
-        "triage/__init__.py", "triage/budget.py", "triage/changes.py", "triage/dispatch.py",
+        "triage/__init__.py", "triage/budget.py", "triage/changes.py", "triage/compare.py", "triage/dispatch.py",
         "triage/pack.py", "triage/sql_delta.py", "triage/summary.py", "triage/time_model.py",
         "evidence/__init__.py", "evidence/gate.py", "evidence/ledger.py", "evidence/pack.py",
-        "evidence/renderer.py", "evidence/schema.py",
+        "evidence/peer_review.py", "evidence/renderer.py", "evidence/schema.py",
         "memory/__init__.py", "memory/exemptions.py", "memory/store.py",
         # 交互耗时报告(v1.4.14):运维在终端里运行,不是技能(模型看不到)
         "timing/__init__.py", "timing/analysis.py", "timing/cli.py", "timing/grmplog.py", "timing/mask.py",

@@ -164,12 +164,21 @@ def build_model(ev: Evidence, r: Rechecked, in_: object = None, kb_dir=None) -> 
     return m
 
 
-def render_report(ev: Evidence, in_: Interp, fmt: str = "md", no_color: bool = False, kb_dir=None) -> str:
+def render_report(
+    ev: Evidence,
+    in_: Interp,
+    fmt: str = "md",
+    no_color: bool = False,
+    kb_dir=None,
+    *,
+    compact_appendix: bool = False,
+    appendix_dir=None,
+) -> str:
     """kb_dir:核对知识引用用的知识库目录;不给就按 $GSDB_KB_DIR / 安装根下的 kb/ 找。"""
     r = recheck(ev, in_)
     m = build_model(ev, r, in_, kb_dir if kb_dir is not None else kbrefs.default_kb_dir())
     if fmt in ("md", ""):
-        return emit_markdown(m)
+        return emit_markdown(m, compact_appendix=compact_appendix, appendix_dir=appendix_dir)
     if fmt == "ansi":
         return _emit_ansi(m, not no_color)
     raise ValueError(f"--format {fmt!r}: must be md or ansi")

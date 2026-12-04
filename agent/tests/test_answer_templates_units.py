@@ -100,15 +100,16 @@ def test_common_part_says_how_to_write_for_both_readers():
     common = at.part("common")
     for must in ("应用视角:", "数据库机制:", "同一件事、同一批对象", "需要就 xxx 展开说明吗", "提议不能替代正文", "不下调"):
         assert must in common, must
+    assert "300–700 字" in common and "3–5 行" in common
 
 
 @pytest.mark.parametrize("name,heads", [
-    ("health", ("① 现象", "② 根因和证据链", "③ 解决方案", "④ 总结和结论")),
-    ("fault", ("① 现象", "② 根因", "③ 解决方案", "④ 总结", "最多 3 个")),
-    ("sqltune", ("① 现状与趋势", "② SQL 文本和执行计划解读", "③ 怎么优化", "需实测", "不拿 cost 倍数换算", "④ 总结")),
-    ("qa", ("解答来源", "① 解答正文", "② 举例说明", "不编造「本行出现过」", "③ 引申和拓展")),
-    ("wdr", ("① 负载画像", "② 问题与元凶", "③ 解决方案", "④ 总结和结论", "附录", "kbRefs")),
-    ("ranking", ("① 榜单", "② 为什么排上来", "③ 建议下一步")),
+    ("health", ("巡检三档版式", "无异常", "**需要处理的问题**", "观察项", "查不了的部分")),
+    ("fault", ("只点名一个根因", "绝不列出候选原因", "已证实", "数据库侧正常", "还不能确定根因")),
+    ("sqltune", ("现状与最慢节点", "一条主优化方案", "需实测", "不拿 cost 倍数换算耗时", "限制说明")),
+    ("qa", ("解答来源", "解答正文", "举例说明", "不编造「本行出现过」", "引申与收尾")),
+    ("wdr", ("fanout", "compact-appendix", "负载画像与问题元凶", "经验证处置与观察项", "kbRefs")),
+    ("ranking", ("榜单", "聚焦解读", "下一步")),
 ])
 def test_each_template_keeps_its_sections_in_order(name, heads):
     text = at.part(name)
@@ -118,10 +119,11 @@ def test_each_template_keeps_its_sections_in_order(name, heads):
 
 def test_related_symptoms_cover_the_common_complaints():
     table = at.part("related")
-    rows = [l for l in table.splitlines() if l.startswith("| ") and not l.startswith("| 用户报的现象")]
-    assert len(rows) >= 10
+    rows = [l for l in table.splitlines() if l.startswith("| ") and not l.startswith("| 用户现象")]
+    assert len(rows) >= 5
     for complaint in ("交易超时", "锁等待", "死锁", "CPU 高", "临时文件", "连接数满", "表膨胀", "内存高"):
         assert complaint in table, complaint
+    assert "停止规则" in table and "fanout" in table and "gsdb-worker" in table
 
 
 def test_injector_updates_a_stale_copy_and_is_idempotent(tmp_path):

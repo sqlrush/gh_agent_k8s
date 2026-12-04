@@ -301,6 +301,54 @@ def all_down_block() -> str:
     return "\n".join([BLOCK_TITLE, "", ALL_DOWN]) + "\n"
 
 
+def build_wdr_dispatch_plan(
+    steps: List[Step],
+    *,
+    session_handle: str = "",
+    env: Optional[Dict[str, str]] = None,
+):
+    """将 WDR collect 的独立后续查证步骤转为受控并行调度计划(RULINGS 第三节 WP6)。"""
+    import pathlib
+    import sys
+
+    _here = pathlib.Path(__file__).resolve()
+    for _anc in _here.parents:
+        if (_anc / "common" / "__init__.py").exists():
+            if str(_anc) not in sys.path:
+                sys.path.insert(0, str(_anc))
+            break
+    from common.triage import dispatch as tdispatch
+
+    branches: List[tdispatch.DispatchBranch] = []
+    seen_cmds: set = set()
+    for idx, st in enumerate(steps, 1):
+        cmd = st.cmd.strip()
+        if not cmd or cmd in seen_cmds:
+            continue
+        seen_cmds.add(cmd)
+        skill = "gaussdb-diagnose"
+        for cand in ("gaussdb-sqltune", "gaussdb-explain", "gaussdb-lockwait", "gaussdb-vacuum", "gaussdb-health", "gaussdb-sqlfetch"):
+            if cand in cmd:
+                skill = cand
+                break
+        if session_handle and "--session" not in cmd:
+            cmd = "%s --session %s" % (cmd, session_handle)
+        branches.append(tdispatch.DispatchBranch(
+            id="W%d" % idx,
+            hypothesis=st.why[:60],
+            skill=skill,
+            command=cmd,
+            args=(),
+            question=st.why[:80],
+            est_seconds=22.0,
+        ))
+    return tdispatch.build_dispatch_plan(
+        intent="wdr",
+        candidates=branches,
+        env=env,
+    )
+
+
 def render_plan(steps: List[Step], stale_s: Optional[float],
                 manual: Optional[List[str]] = None, look: Optional[List[str]] = None, final: str = "") -> str:
     """给标准错误的文本:「## 给智能体的下一步（不转述给用户）」区块(2026-12-01 v1.5.5 N7)。

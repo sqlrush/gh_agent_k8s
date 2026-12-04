@@ -155,6 +155,28 @@ def _row(c: SlotCheck) -> list:
             "%s，保留位置无效（%s），不保留 WAL" % ("活跃" if c.active else "未活跃", c.why_invalid)]
 
 
+def estimate_slot_risk_window(
+    lag_bytes: int,
+    wal_bytes_per_hour: float = 0.0,
+    free_disk_bytes: Optional[int] = None,
+) -> str:
+    """结合 WAL 增速与磁盘剩余空间估算复制槽风险窗口;磁盘余量未知时明确提示人工核对。"""
+    if free_disk_bytes is None or free_disk_bytes <= 0:
+        return (
+            "当前无法只读获取 OS 磁盘剩余空间（已滞后 %s），请运维结合磁盘余量与 WAL 增速核对安全窗口，"
+            "先确认下游是否仍需该槽再决定恢复消费或删除。" % _size(max(0, int(lag_bytes)))
+        )
+    if wal_bytes_per_hour <= 0:
+        return "当前剩余磁盘 %s（槽滞后 %s），WAL 增速未知，请先确认下游状态。" % (
+            _size(int(free_disk_bytes)), _size(max(0, int(lag_bytes))),
+        )
+    hours = free_disk_bytes / wal_bytes_per_hour
+    level = "紧急（<6 小时）" if hours < 6 else ("较紧（<24 小时）" if hours < 24 else "充裕（≥24 小时）")
+    return "按当前 WAL 增速（%s/h）估算剩余磁盘 %s 约可支撑 %.1f 小时（%s）；先确认下游再恢复或删除。" % (
+        _size(int(wal_bytes_per_hour)), _size(int(free_disk_bytes)), hours, level,
+    )
+
+
 def env_note(checks: List[SlotCheck]) -> str:
     """保留位置无效的槽 → 「环境说明」里的一行(没有就空串)。按归属与是否活跃分组,一行说完。
     例:「复制槽：备份软件(Roach)的槽 gs_roach_full、gs_roach_inc 未活跃，保留位置无效（restart_lsn=0/0），

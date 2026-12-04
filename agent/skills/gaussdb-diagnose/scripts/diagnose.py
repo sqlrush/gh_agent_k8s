@@ -34,6 +34,7 @@ from common.evidence import (  # noqa: E402
     EvidenceItem,
     StructuredJudgment,
     append_items,
+    build_critic_checklist,
     build_pack,
     elapsed_since_start,
     from_triage_pack,
@@ -41,6 +42,7 @@ from common.evidence import (  # noqa: E402
     load_latest,
     load_ledger,
     merge_branch_results,
+    needs_peer_review,
     render_degraded_inconclusive,
     render_judgment,
     render_trace,
@@ -53,6 +55,7 @@ from common.grmp.safe_call import SafeResult, format_unavailable, safe_run  # no
 from common.kb import catalog as kbcatalog  # noqa: E402
 from common.kb import config as kbconfig  # noqa: E402
 from common.memory import store as mem_store  # noqa: E402
+from common.triage import compare as tcompare  # noqa: E402
 from common.triage import pack as tpack  # noqa: E402
 from common.triage import summary as tsummary  # noqa: E402
 
@@ -251,6 +254,11 @@ def _cmd_render(args: argparse.Namespace) -> int:
     res = validate(ledger, judgment, env_profile=profile, catalog=cat)
 
     if res.ok:
+        past_deadline = is_past_render_deadline(ledger, deadline_s=float(args.deadline))
+        if (not args.peer_reviewed) and (not past_deadline) and needs_peer_review(judgment, force=args.peer_review):
+            checklist = build_critic_checklist(ledger, judgment, force=args.peer_review)
+            print(checklist.render_markdown(), file=sys.stderr, end="")
+            return 3
         md = render_judgment(ledger, judgment, catalog=cat)
         pack = build_pack(ledger, md, judgment=judgment, degraded=False)
         save_pack(pack)
@@ -348,6 +356,34 @@ def _persist_incident(inst_key: str, payload: Mapping[str, Any]) -> pathlib.Path
     os.chmod(tmp, 0o600)
     tmp.replace(path)
     return path
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    try:
+        runner, _key, _profile = _resolve_runner_and_key(args.conn)
+    except (ConfigError, access.AccessError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+    if args.cur_end <= args.cur_begin or args.base_end <= args.base_begin:
+        print("error: 快照编号必须满足 cur_end > cur_begin 且 base_end > base_begin", file=sys.stderr)
+        return 2
+    report = tcompare.collect_compare(
+        runner,
+        cur_begin=int(args.cur_begin), cur_end=int(args.cur_end),
+        base_begin=int(args.base_begin), base_end=int(args.base_end),
+        timeout_s=max(1.0, float(args.timeout)),
+    )
+    if args.ledger:
+        try:
+            led = load_ledger(args.ledger, instance_key=args.instance_key)
+            save_ledger(append_items(led, report.evidence))
+        except OSError as exc:
+            print("warn: 追加台账失败(%s)" % exc, file=sys.stderr)
+    if args.format == "json":
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(tcompare.render_compare_markdown(report), end="")
+    return 0
 
 
 def _cmd_emergency(args: argparse.Namespace) -> int:
@@ -461,6 +497,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_rd.add_argument("--judgment", default="-", help="StructuredJudgment JSON 文件路径或 '-'")
     p_rd.add_argument("--kb", default=None)
     p_rd.add_argument("--deadline", type=float, default=DEFAULT_RENDER_DEADLINE_S)
+    p_rd.add_argument("--peer-review", action="store_true", help="显式触发同行复核反证自检")
+    p_rd.add_argument("--peer-reviewed", action="store_true", help="已完成同行复核自检,放行终稿渲染")
+
+    p_cmp = sub.add_parser("compare", help="深挖:故障时段与基线时段四维对比")
+    _add_conn_args(p_cmp)
+    p_cmp.add_argument("--cur-begin", type=int, required=True)
+    p_cmp.add_argument("--cur-end", type=int, required=True)
+    p_cmp.add_argument("--base-begin", type=int, required=True)
+    p_cmp.add_argument("--base-end", type=int, required=True)
+    p_cmp.add_argument("--ledger", default=None, help="可选:将对比证据追加至既有台账")
+    p_cmp.add_argument("--instance-key", default=None)
+    p_cmp.add_argument("--timeout", type=float, default=10.0)
+    p_cmp.add_argument("--format", choices=("md", "json"), default="md")
 
     p_tr = sub.add_parser("trace", help="零连库回放上一次排查过程")
     _add_conn_args(p_tr)
@@ -487,6 +536,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "render": _cmd_render,
         "trace": _cmd_trace,
         "recheck": _cmd_recheck,
+        "compare": _cmd_compare,
         "emergency": _cmd_emergency,
     }
     return dispatch[args.cmd](args)

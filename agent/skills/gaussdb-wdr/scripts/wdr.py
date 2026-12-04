@@ -135,7 +135,10 @@ def _cmd_render(args) -> int:
     try:
         ev = load_evidence(args.evidence)
         in_ = load_interp(args.interp)       # `-` = 标准输入(主流程);文件路径照样能用(老流程)
-        report = render_report(ev, in_, fmt=args.format, no_color=args.no_color)
+        report = render_report(
+            ev, in_, fmt=args.format, no_color=args.no_color,
+            compact_appendix=getattr(args, "compact_appendix", False),
+        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -205,9 +208,18 @@ def _announce_followup(ev, final: str = "") -> None:
     # Top SQL 表里文本被截断的:先弄清这条 SQL 做什么,再去看计划(2026-12-01 v1.5.6,Harbor A12)
     cuts = wdr_topsql.cut_texts(getattr(top, "rows", []) if top else [], getattr(ev, "sql_texts", {}) or {})
     fetch_steps, cut_notes = followup.fulltext_items(cuts)
-    text = followup.render_plan(fetch_steps + steps, stale,
+    all_steps = fetch_steps + steps
+    plan = followup.build_wdr_dispatch_plan(all_steps)
+    dispatch_hint = ""
+    if plan.mode == "fanout" and len(plan.branches) >= 2:
+        dispatch_hint = (
+            "调度计划：mode=fanout（并行上限 %d，可一步并发派发 gsdb-worker 子代理执行上述 %d 个独立查证分支，每支返回 ≤1 KB JSON）"
+            % (plan.max_parallel, len(plan.branches))
+        )
+    text = followup.render_plan(all_steps, stale,
                                 manual=followup.manual_notes(ev.findings),
-                                look=cut_notes + followup.look_instead_notes(ev.findings), final=final)
+                                look=cut_notes + followup.look_instead_notes(ev.findings),
+                                final=("\n".join(x for x in (dispatch_hint, final) if x)))
     if text:
         print(text, end="", file=sys.stderr)
 
@@ -275,6 +287,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     help="判断(interp JSON):`-` 从标准输入读(用 <<'JSON' … JSON 传,主流程);也可以是文件路径(老流程)")
     pr.add_argument("--format", choices=["md", "ansi"], default="md")
     pr.add_argument("--no-color", dest="no_color", action="store_true", help="ansi 模式去掉颜色")
+    pr.add_argument("--compact-appendix", dest="compact_appendix", action="store_true",
+                    help="大体积全景附录落盘为 .md 文件,正文仅留摘要与路径")
     pr.add_argument("--out", default="", help="落盘到文件（默认打印到 stdout）")
 
     args = ap.parse_args(argv)

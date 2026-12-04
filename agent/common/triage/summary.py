@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import List
 
+from .dispatch import branch_command
 from .pack import TriagePack
 
 MAX_SUMMARY_BYTES = 2048
@@ -29,31 +30,34 @@ def _trim_to_limit(lines: List[str], detail_file: str, max_bytes: int = MAX_SUMM
     return raw[:keep_len].decode("utf-8", errors="ignore").rstrip() + "…" + tail
 
 
-def render_triage_summary(pack: TriagePack, *, max_bytes: int = MAX_SUMMARY_BYTES) -> str:
+def render_triage_summary(pack: TriagePack, *, ledger_path: str = "", max_bytes: int = MAX_SUMMARY_BYTES) -> str:
     """渲染首诊包 stdout 摘要(严格 ≤2 KB):环境、证据 E1..En、KB 命中、停止规则与调度计划。"""
     win = "%s ~ %s" % (pack.eval_window.get("begin", "now"), pack.eval_window.get("end", "now"))
     tm = pack.time_model
-    tm_line = (
-        "时间模型(实时采样)：等锁=%d/%d活跃(%.1f%%) 发作=%s%s"
-        % (tm.realtime_waiting_sessions, max(tm.realtime_active_sessions, tm.realtime_waiting_sessions),
-           tm.dominant_pct, tm.onset_shape, ("@" + tm.onset_ts) if tm.onset_ts else "")
-        if tm.source_kind == "derived"
-        else "时间模型：主类=%s(%.1f%%) 发作=%s%s 数据库总耗时=%.1fms" % (
-            tm.dominant_wait_class, tm.dominant_pct, tm.onset_shape,
-            ("@" + tm.onset_ts) if tm.onset_ts else "", tm.db_time_ms,
-        )
-    )
+    if tm.source_kind == "derived" and tm.dominant_pct is not None:
+        tm_line = "实时会话：等锁 %d/%d 活跃（%.1f%%）" % (
+            tm.realtime_waiting_sessions, tm.realtime_active_sessions, tm.dominant_pct)
+    elif tm.db_time_ms is not None:
+        tm_line = "快照窗口数据库总耗时 %.1f ms" % tm.db_time_ms
+    else:
+        tm_line = "当前缺少可计算耗时占比的完整采样"
     lines: List[str] = [
         "实例：%s ｜ 评估：%s ｜ 首诊耗时：%.1fs" % (pack.env_summary, win, pack.elapsed_s),
         tm_line,
     ]
-    if pack.reliability.warnings:
-        lines.append("可信度提醒：" + "；".join(pack.reliability.warnings[:2]))
+    plan = pack.dispatch_plan
+    if plan is not None:
+        lines.insert(1, "调度计划：mode=%s，%s" % (plan.mode, plan.reason))
+        if plan.mode == "fanout" or any(br.stdin for br in plan.branches):
+            lines[2:2] = ["%s %s" % (br.id, branch_command(br, plan, ledger_path)) for br in plan.branches]
 
     if pack.evidence:
         lines.append("核心证据：")
         for ev in pack.evidence[:5]:
-            lines.append("- [%s] %s" % (ev.id, ev.summary[:160]))
+            lines.append("- [%s] %s" % (ev.id, ev.summary))
+
+    if pack.reliability.warnings:
+        lines.append("可信度提醒：" + "；".join(pack.reliability.warnings[:2]))
 
     precs = pack.kb_hits.get("precedents") or []
     defects = pack.kb_hits.get("defects") or []
@@ -74,15 +78,6 @@ def render_triage_summary(pack: TriagePack, *, max_bytes: int = MAX_SUMMARY_BYTE
     stop = pack.stop_decision
     lines.append("停止评估：%s — %s" % (stop.code or "CONTINUE", stop.reason[:90]))
 
-    plan = pack.dispatch_plan
-    if plan is not None:
-        lines.append("调度计划：mode=%s(上限=%d, 串行≈%.0fs, 并发≈%.0fs, 截止=%.0fs) — %s" % (
-            plan.mode, plan.max_parallel, plan.serial_est_s, plan.parallel_est_s,
-            plan.render_deadline_s, plan.reason[:80],
-        ))
-        for br in plan.branches[:3]:
-            lines.append("- [%s] %s → %s (%s)" % (br.id, br.hypothesis[:40], br.skill, br.question[:48]))
-
     if pack.skipped_items:
         lines.append("单项降级：" + "；".join(pack.skipped_items[:2]))
 
@@ -98,9 +93,13 @@ def build_judgment_template(pack: TriagePack) -> dict:
     measured = [ev for ev in pack.evidence if ev.id and ev.kind == "measured" and ev.confirmed]
     cause = next((ev for ev in measured if ev.source == "triage.lock_chain"), None)
     timing = next((ev for ev in measured if ev.category == "time_model"), None)
+    if cause is None:
+        cause = next((ev for ev in measured if ev.category in ("sql", "sql_delta", "change", "time_model", "io")), None)
     cause_ids = [cause.id] if cause else []
     time_ids = [timing.id] if timing and cause and timing.metric in ("realtime_lock_wait_ratio_pct",
                 "dominant_wait_pct") and pack.time_model.dominant_wait_class == "LOCK_EVENT" else []
+    if not time_ids and cause and (cause.ts or cause.category in ("change", "sql", "sql_delta", "time_model", "io")):
+        time_ids = [cause.id]
     precs = pack.kb_hits.get("precedents") or []
     rules = pack.kb_hits.get("rules") or []
     kb_tpl: dict = {
@@ -174,18 +173,15 @@ def render_judgment_template(pack: TriagePack, ledger_path: str = "", *, compact
     if compact and tpl.get("status") == "confirmed":
         # 紧凑版保留完整字段骨架,压缩占位中文提示以严守总 stdout ≤ 2048 B
         rc = tpl["root_causes"][0]
-        rc.update({"title": "<根因>", "primary_object": "<对象>", "impact": "<影响>",
-                   "app_view": "<应用视角>", "db_mechanism": "<机制>"})
+        rc.update(dict.fromkeys(("title", "primary_object", "impact", "app_view", "db_mechanism"), ""))
         act = tpl["actions"][0]
-        act.update({"text": "<做法>", "why": "<理由>", "verify": "<验证指标>", "risk_reason": "<风险>"})
+        act.update(dict.fromkeys(("text", "why", "verify", "risk_reason"), ""))
         if tpl["kb_adoption"].get("precedent_id"):
             tpl["kb_adoption"]["precedent_note"] = "<核对区分证据后填true/false>"
     tpl_json = _json.dumps(tpl, ensure_ascii=False, separators=(",", ":"))
     led_arg = ledger_path or "<台账>"
     if compact:
-        return "判断模板(证据[%s]，提交`diagnose.py render --ledger %s --judgment -`)：\n%s\n" % (
-            ev_hint, led_arg, tpl_json,
-        )
+        return "判断模板（render --ledger 取上方路径 --judgment -）：\n%s\n" % tpl_json
     lines = [
         "判断模板（证据编号取自上方核心证据 [%s]；已确证核心根因有几个就在 root_causes 写几个，提交 `diagnose.py render --ledger %s --judgment -` 校验拿写作素材，再用自然语言写最终回答）：" % (ev_hint, led_arg),
         tpl_json,
@@ -201,7 +197,7 @@ def render_triage_stdout(pack: TriagePack, ledger_path: str = "", *, max_bytes: 
     tpl_block = render_judgment_template(pack, ledger_path, compact=True)
     tail_bytes = len((led_line + tpl_block).encode("utf-8"))
     summary_budget = max(256, max_bytes - tail_bytes - 4)
-    summary_txt = render_triage_summary(pack, max_bytes=summary_budget).rstrip()
+    summary_txt = render_triage_summary(pack, ledger_path=ledger_path, max_bytes=summary_budget).rstrip()
     combined = (summary_txt + "\n" + led_line + tpl_block).rstrip() + "\n"
     if len(combined.encode("utf-8")) <= max_bytes:
         return combined

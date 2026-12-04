@@ -45,7 +45,7 @@ def test_ddl_queue_finding_names_the_ddl_and_the_queue_and_says_cancel_first():
     pairs = pairs + lockwait._queued_behind(RAW, pairs)
     fs = {f.code: f for f in lockwait._ddl_findings(pairs)}
     q = fs["LOCK_QUEUE_BEHIND_DDL"]
-    assert q.value == "2" and "会话 200" in q.evidence and "pay-svc" in q.evidence and "已等 120 秒" in q.evidence
+    assert q.value == "2" and "会话 200" in q.evidence and "pay-svc" in q.evidence and "等待方语句已运行 120 秒" in q.evidence and "已等 120 秒" not in q.evidence
     assert "取消这条 DDL" in q.evidence and "低峰" in q.evidence
     assert not guc_policy.violations(q.evidence)                    # lockwait_timeout 按会话级写
 

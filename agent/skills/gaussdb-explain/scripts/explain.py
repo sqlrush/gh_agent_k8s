@@ -439,7 +439,7 @@ def _emit_history(args, fr, hist) -> int:
     source = _history_source(args, hist)
     why = (f"文本被截断({fr.truncated_reason})" if fr.truncated
            else f"文本是归一化的(带 {fr.placeholders} 个占位符)")
-    notes = (f"这是当时真实执行的计划(带 actual time / rows),不是此刻重新 EXPLAIN 的结果;{why},此刻 EXPLAIN 不了。"
+    notes = (f"这是执行当时采集的计划。算子实际耗时与行数仅在节点带 actual 时可读；{why},此刻 EXPLAIN 不了。"
              f"要看现在的估算计划或做调优,用 gaussdb-sqltune 按这个 id 调优(按列类型合成占位符值)。",)
     return _emit(args, fr.sql, hist.plan, source, notes, kind=plankind.ACTUAL_HISTORY)
 

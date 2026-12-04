@@ -18,7 +18,7 @@ sql: |
          query_plan
     FROM dbe_perf.statement_history
    WHERE unique_query_id = {{sid}}
-     AND query_plan IS NOT NULL AND query_plan <> ''
+     AND length(query_plan) > 0
    ORDER BY start_time DESC
    LIMIT 1;
 params:

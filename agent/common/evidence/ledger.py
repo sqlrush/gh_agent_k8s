@@ -402,7 +402,11 @@ def merge_branch_results(
         if not isinstance(raw, Mapping):
             continue
         br = parse_branch_result(raw, max_bytes=max_branch_bytes)
+        if any(b.branch_id == br.branch_id and b == br for b in ledger.branches + tuple(parsed)):
+            continue
         parsed.append(br)
+        if br.status != "ok":
+            continue
         for ev in br.evidence:
             new_evs.append(ev)
     updated = append_items(ledger, new_evs)

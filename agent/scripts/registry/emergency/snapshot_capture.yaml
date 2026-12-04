@@ -10,6 +10,7 @@ params:
 sql: |
   SELECT a.pid,
          a.sessionid,
+         CASE WHEN a.client_port IS NULL THEN 0 ELSE 1 END AS client_connection,
          COALESCE(a.datname::text, '') AS datname,
          COALESCE(a.usename::text, '') AS usename,
          COALESCE(a.application_name::text, '') AS app_name,

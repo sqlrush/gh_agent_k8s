@@ -251,7 +251,7 @@ def test_table_ddl_analyze_low_risk_and_fk_notes():
     r = ar.assess_table_ddl("analyze", {
         "table_name": "orders", "total_bytes": str(500 * 1024 * 1024), "fk_in_cnt": "2", "fk_out_cnt": "1",
     })
-    assert r.level == ar.LEVEL_LOW and r.est_duration == "<5 秒"
+    assert r.level == ar.LEVEL_LOW and "实测" in r.est_duration and "<5 秒" not in r.est_duration
     assert any("外键" in n for n in r.notes)
 
 
@@ -630,6 +630,11 @@ def test_realtime_single_blocking_chain_derives_lock_model_and_single_plan(tmp_p
     """RULINGS 第八节 #2：无 WDR 快照但有单一明确阻塞链且无冲突信号时，得出 LOCK_EVENT + STOP_EXPLAINED + mode=single。"""
     now_str = _dt.datetime.now(tl.TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
     runner = FakeRunner({
+        "emergency.snapshot_capture": [
+            {"sessionid": "200", "state": "active", "block_sessionid": "100", "client_connection": 1},
+            {"sessionid": "100", "state": "idle in transaction", "client_connection": 1},
+            {"sessionid": "101", "state": "active", "client_connection": 0},
+        ],
         "lockwait.chain": [{"sessionid": "200", "block_sessionid": "100"}],
         "lockwait.pairs": [{
             "holder_pid": "100", "holder_sessionid": "100", "holder_app": "order-api",
@@ -652,8 +657,9 @@ def test_realtime_single_blocking_chain_derives_lock_model_and_single_plan(tmp_p
         kb_dir=tmp_path / "no-kb", detail_dir=tmp_path / "details",
     )
     assert pack.time_model.dominant_wait_class == "LOCK_EVENT"
-    assert pack.time_model.dominant_pct >= 70.0
-    assert pack.time_model.onset_shape == "sudden"
+    assert pack.time_model.dominant_pct == 100.0
+    assert pack.time_model.onset_shape == "unknown"
+    assert pack.time_model.db_time_ms is None and pack.time_model.lock_wait_ms is None
     assert pack.stop_decision.should_stop is True
     assert pack.stop_decision.code == STOP_EXPLAINED
     assert pack.dispatch_plan is not None and pack.dispatch_plan.mode == "single"

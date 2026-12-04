@@ -153,10 +153,12 @@ def test_r1_01_whitelist_sql_columns_match_consumers():
     rep = tcompare.compute_compare(
         cur_window=(20, 21),
         base_window=(10, 11),
-        cur_load_rows=[{"snapshot_id": 20, "end_ts": "2026-12-04 10:00:00", "db_time": 4000000}],
-        base_load_rows=[{"snapshot_id": 10, "end_ts": "2026-12-04 09:00:00", "db_time": 1000000}],
-        cur_wait_rows=[{"wait_type": "LOCK_EVENT", "total_wait_us": 2500000}],
-        base_wait_rows=[{"wait_type": "LOCK_EVENT", "total_wait_us": 500000}],
+        cur_load_rows=[{"snapshot_id": 20, "db_time": 0}, {"snapshot_id": 21, "end_ts": "2026-12-04 10:00:00", "db_time": 4000000}],
+        base_load_rows=[{"snapshot_id": 10, "db_time": 0}, {"snapshot_id": 11, "end_ts": "2026-12-04 09:00:00", "db_time": 1000000}],
+        cur_wait_rows=[{"snapshot_id": 20, "wait_type": "LOCK_EVENT", "total_wait_us": 0},
+                       {"snapshot_id": 21, "wait_type": "LOCK_EVENT", "total_wait_us": 2500000}],
+        base_wait_rows=[{"snapshot_id": 10, "wait_type": "LOCK_EVENT", "total_wait_us": 0},
+                        {"snapshot_id": 11, "wait_type": "LOCK_EVENT", "total_wait_us": 500000}],
         sql_compare_rows=[],
         config_diff_rows=[{"param_name": "work_mem", "old_val": "64MB", "new_val": "16MB"}],
     )
@@ -475,7 +477,7 @@ order-api 空闲事务持有行锁阻塞订单更新。
 ## 处置
 排查应用长事务连接。
 """
-    (kb / "cases" / f"{act_id}.md").write_text(f"---\nid: {act_id}\ntitle: 空闲事务行锁阻塞现行方案\n" + common_body, encoding="utf-8")
+    (kb / "cases" / f"{act_id}.md").write_text(f"---\nid: {act_id}\ntitle: 空闲事务行锁阻塞现用方案\n" + common_body, encoding="utf-8")
     (kb / "cases" / f"{sup_id}.md").write_text(f"---\nid: {sup_id}\ntitle: 空闲事务行锁阻塞旧方案\n" + common_body, encoding="utf-8")
     (kb / "cases" / f"{c503_id}.md").write_text(f"""---
 id: {c503_id}

@@ -55,7 +55,7 @@ services:
 
   # 中间件替身(env/grmp/)
   grmp:
-    image: gsdb-eval-grmp:latest
+    image: ${EVAL_GRMP_IMAGE:-gsdb-eval-grmp:latest}
     environment:
       EVAL_WL: ${EVAL_WL:?}
       GRMP_AUTH_TOKEN: ${EVAL_GRMP_TOKEN:?}

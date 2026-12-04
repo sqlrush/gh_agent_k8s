@@ -73,7 +73,7 @@ SKILL_EXCLUDE_DIRS = ("testdata", "tests", "__pycache__")
 COMMON = {
     "shared": (
         "__init__.py", "audit.py", "compat.py", "config.py", "credential.py", "credential_cli.py", "db.py", "finding.py",
-        "io_util.py", "reports.py", "session.py", "version.py", "VERSION",
+        "cli.py", "io_util.py", "reports.py", "session.py", "version.py", "VERSION",
         "backends/__init__.py", "backends/base.py", "backends/gsql_backend.py", "backends/gsql_protocol.py",
         "backends/psycopg2_backend.py",
         "kb/__init__.py", "kb/atomic.py", "kb/bm25.py", "kb/cases.py", "kb/catalog.py", "kb/chmdoc.py",
@@ -88,7 +88,7 @@ COMMON = {
         "config.yaml", "config.example.yaml", "red_lines.md", "answer_templates/*",
     ),
     "diag": (
-        "access.py", "action_risk.py", "catalog_scope.py", "cli.py", "exec_db.py", "explain_actual.py",
+        "access.py", "action_risk.py", "catalog_scope.py", "exec_db.py", "explain_actual.py",
         "finding_triage.py", "guc_policy.py",
         "kbsection.py", "kernel_funcs.py",
         "limits.py", "lockmodes.py", "output_split.py", "plankind.py", "plantree.py", "proc_locate.py", "proc_source.py", "proccall.py", "procname.py",

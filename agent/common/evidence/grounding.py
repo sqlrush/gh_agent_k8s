@@ -12,7 +12,7 @@ from .ledger import EvidenceItem, EvidenceLedger
 from .schema import ActionItem, RootCause
 
 _TABLE = r'[a-z_][a-z0-9_$]*\.[a-z_][a-z0-9_$]*'
-_IDENTIFIER = re.compile(r'(?<![a-z0-9_$])(?:' + _TABLE + r'|(?:pid|sql_id|会话号?|进程号)\s*[=:：]?\s*\d+(?!\d|\s*(?:个|条)))', re.I)
+_IDENTIFIER = re.compile(r'(?<![a-z0-9_$])(?:' + _TABLE + r'|(?:pid|sql_id|会话号?|进程号)\s*[=:：]?\s*\d+(?![\d.]|\s*(?:个|条|[%％]|毫秒|秒|分钟|小时|等待|超时|被阻塞)))', re.I)
 _NUM = r'\d+(?:,\d{3})*(?:\.\d+)?'
 _AMOUNT = re.compile(r'(?<![a-z0-9_.])(' + _NUM + r')\s*(毫秒/秒|ms/s(?![a-z])|毫秒|分钟|小时|秒|ms\b|s(?![a-z])|%|个|条|行|次|页|字节|[kmgt]?b(?![a-z]))', re.I | re.ASCII)
 _NUMBER = re.compile(r'(?<![a-z0-9_])' + _NUM + r'(?![a-z0-9_])', re.I)
@@ -21,7 +21,7 @@ _KB_CODE = re.compile(r'(?<![a-z0-9_])(?:GS-[A-Z]+-\d+|S[1-4]-\d{8}(?:-[\w-]+)?|
 _DURATION = {"毫秒": 1, "ms": 1, "秒": 1000, "s": 1000, "分钟": 60000, "小时": 3600000}
 _SIZE = {"字节": 1, "b": 1, "kb": 1024, "mb": 1024**2, "gb": 1024**3, "tb": 1024**4}
 _LOCK = re.compile(r'阻塞|持锁|等锁|锁等待|排队|挡住|lock|block|waiter', re.I)
-_SCAN = re.compile(r'扫描|索引|查询|执行计划|读盘|落盘|seq scan|index scan|sort', re.I)
+_SCAN = re.compile(r'扫描|索引|查询|执行计划|读盘|落盘|\bselect\b|seq scan|index scan|sort', re.I)
 _LINK = re.compile(r'阻塞|排队|等待|挡住|持锁|落盘|扫描|耗时|突增|导致|引发|致使|造成|超时|拖慢|回收受阻|blocked|scan|waiter|spill|timeout', re.I)
 _TIME = re.compile(r'\d{1,2}:\d{2}|持续|时段|同时|实时|采样|拐点|窗口|快照|当时|同期|发版前后|\d\s*(?:ms|s\b|秒|分钟|小时)', re.I)
 # 根因中的具体机制需要同类实测；环境、应用及 SQL 的一般说明不作为异常信号。
@@ -29,7 +29,8 @@ _MECHANISMS = (
     (r"磁盘.{0,5}(?:满|耗尽|不足)|空间耗尽", r"磁盘|可用空间|disk|free_bytes"),
     (r"死元组|表膨胀", r"死元组|膨胀|dead_tup|bloat"),
     (r"统计信息(?:过期|陈旧|失真)", r"统计信息|上次收集|last_analyze|reltuples"),
-    (r"索引(?:缺失|缺少)|缺(?:少)?索引|无索引", r"无索引|没有.{0,10}索引|缺.{0,8}索引|索引缺|仅有.{0,15}索引|无可用索引"),
+    (r"索引(?:缺失|缺少)|缺(?:少)?索引|无索引", r"无索引|没有.{0,10}索引|缺.{0,8}索引|索引缺|仅有.{0,15}索引|无可用索引|已核对索引目录"),
+    (r"(?:锁住|阻塞|挡住)(?:整张表|整个表|全表)(?:的)?(?:更新|写入)?", r"表级排他锁|AccessExclusiveLock|阻塞全表写入"),
     (r"全表扫描", r"全表扫描|顺序扫描|seq(?:uential)?\s*scan"),
     (r"网络抖动|网络丢包|网络延迟|tcp\s*重传", r"网络|丢包|重传|net_time|tcp"),
     (r"cpu.{0,4}(?:饱和|打满|耗尽)", r"cpu|处理器"),
@@ -363,6 +364,11 @@ def _root_claim_errors(root, ledger, common):
     values = (root.title, root.impact, root.app_view, root.db_mechanism, root.mechanism, *root.evidence_points)
     direct = entries(ids, ledger)
     for value in values:
+        for hit in re.finditer(r"(?:等锁|锁等待)(?:已持续|已达|长达|了|耗时|时间为|时长为)?\s*(\d+(?:\.\d+)?)\s*(毫秒|分钟|小时|秒|ms|s)(?![A-Za-z])", value, re.I):
+            # 等待方语句的开始时间只能证明运行年龄。直接等待计时或等待区间才证明锁等待时长。
+            clocks = [it for it in direct if re.search(r"lock_wait_(?:ms|s)|锁等待时长|(?:等锁|锁等待)(?:已持续|了|长达|耗时|时间为)?\s*\d|等待锁耗时|已等(?:待)?\s*\d", it.metric + " " + it.summary)]
+            if not clocks or ungrounded_number(hit[1] + hit[2], clocks):
+                yield "root_causes", "gate2.unsupported_number", "所引记录没有测得该锁等待时长"
         foreign = _named_facts(value, direct, common)
         if foreign:
             yield "root_causes", "gate2.unsupported_object", f"所引实测记录没有涉及对象 {foreign}"

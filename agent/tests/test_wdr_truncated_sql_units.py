@@ -176,7 +176,7 @@ def test_final_report_lists_top3_full_text_in_markdown_and_ansi():
 def test_fulltext_items_fetch_only_what_the_evidence_cannot_show():
     cuts = [T.CutText("11", "select 11", False), T.CutText("-22", "select 22", True)]
     steps, notes = followup.fulltext_items(cuts)
-    assert [s.cmd for s in steps] == ["python3 ../gaussdb-sqlfetch/scripts/sqlfetch.py -22"]
+    assert [s.cmd for s in steps] == ["python3 $GSDB_SKILLS_DIR/gaussdb-sqlfetch/scripts/sqlfetch.py -22"]
     assert "先用 gaussdb-sqlfetch 取全文，再解释它做什么" in steps[0].why
     assert len(notes) == 1 and "sql_id 11 " in notes[0] and "照全文解释它做什么" in notes[0]
     assert "不要按看得到的列名猜表" in notes[0]
@@ -201,7 +201,7 @@ def test_agent_block_asks_for_sqlfetch_when_the_text_does_not_fit():
     long_sql = Q_SELF_JOIN + " union all " + Q_SELF_JOIN + " union all " + Q_SELF_JOIN
     ev = a12_evidence(rows=[stmt(SID_SELF_JOIN, 2.4, long_sql, cpu_s=2.38)])
     block = _block(ev)
-    assert "python3 ../gaussdb-sqlfetch/scripts/sqlfetch.py %s" % SID_SELF_JOIN in block
+    assert "python3 $GSDB_SKILLS_DIR/gaussdb-sqlfetch/scripts/sqlfetch.py %s" % SID_SELF_JOIN in block
     assert "先用 gaussdb-sqlfetch 取全文，再解释它做什么" in block
 
 

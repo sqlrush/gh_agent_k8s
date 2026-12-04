@@ -120,7 +120,7 @@ def _cmd_collect(args) -> int:
         # 点开就该是那一段,而不是全部历史再让他自己去顶栏选一次。
         # 快照时间形如 `2026-10-17 10:46:29`,大盘的时间段参数要 `2026-10-17T10:46`。
         reports.announce("wdr", saved, ev.conn, span=_dash_span(ev.window))
-        _announce_followup(ev, followup.render_step(SCRIPT_PATH, evidence_path, save_error))
+        _announce_followup(ev, followup.render_step(SCRIPT_PATH, evidence_path, save_error), session_handle=args.session)
         return 0
     except common.DBError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -134,6 +134,8 @@ def _cmd_render(args) -> int:
         return 1
     try:
         ev = load_evidence(args.evidence)
+        if getattr(args, "session", "") and common.config.resolved_name("") != ev.conn:
+            raise ValueError("所选会话与 WDR 证据属于不同连接")
         in_ = load_interp(args.interp)       # `-` = 标准输入(主流程);文件路径照样能用(老流程)
         report = render_report(
             ev, in_, fmt=args.format, no_color=args.no_color,
@@ -189,7 +191,7 @@ def default_native_path(instance: str, now: Optional[str] = None) -> str:
     return str(d / (reports.utc_stamp(now) + ".native.html"))
 
 
-def _announce_followup(ev, final: str = "") -> None:
+def _announce_followup(ev, final: str = "", session_handle: str = "") -> None:
     """在**标准错误**给出「## 给智能体的下一步（不转述给用户）」区块,放在整个输出的最后(2026-12-01 v1.5.5 N7)。
 
     为什么走标准错误、而不是写进报告:见 `followup.py` 的模块说明。一句话是 ——
@@ -209,13 +211,15 @@ def _announce_followup(ev, final: str = "") -> None:
     cuts = wdr_topsql.cut_texts(getattr(top, "rows", []) if top else [], getattr(ev, "sql_texts", {}) or {})
     fetch_steps, cut_notes = followup.fulltext_items(cuts)
     all_steps = fetch_steps + steps
-    plan = followup.build_wdr_dispatch_plan(all_steps)
+    plan = followup.build_wdr_dispatch_plan(all_steps, session_handle=session_handle)
     dispatch_hint = ""
     if plan.mode == "fanout" and len(plan.branches) >= 2:
         dispatch_hint = (
             "调度计划：mode=fanout（并行上限 %d，可一步并发派发 gsdb-worker 子代理执行上述 %d 个独立查证分支，每支返回 ≤1 KB JSON）"
             % (plan.max_parallel, len(plan.branches))
         )
+        from common.triage.dispatch import branch_command
+        dispatch_hint += "\n" + "\n".join(branch_command(br, plan) for br in plan.branches)
     text = followup.render_plan(all_steps, stale,
                                 manual=followup.manual_notes(ev.findings),
                                 look=cut_notes + followup.look_instead_notes(ev.findings),
@@ -282,6 +286,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     pc.add_argument("--timeout", type=int, default=None)
 
     pr = sub.add_parser("render", help="render final report from evidence + interp (no DB)")
+    cli.add_session_arg(pr)
     pr.add_argument("--evidence", default="", help="证据包路径:collect 自动存的那份(路径见它的「给智能体的下一步」)")
     pr.add_argument("--interp", default="",
                     help="判断(interp JSON):`-` 从标准输入读(用 <<'JSON' … JSON 传,主流程);也可以是文件路径(老流程)")

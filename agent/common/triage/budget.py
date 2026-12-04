@@ -92,6 +92,7 @@ def evaluate_stop_rules(
     mode: str = "diagnose",
     top_cause_share_pct: float = 0.0,
     top_cause_confirmed: bool = False,
+    share_measure: str = "异常增量占比",
     db_normal_signal: bool = False,
     dominant_wait_class: str = "",
     steps_used: int = 1,
@@ -132,7 +133,7 @@ def evaluate_stop_rules(
         triggered.append(STOP_EXPLAINED)
         return StopDecision(
             should_stop=True, code=STOP_EXPLAINED,
-            reason="主因已证实且解释异常增量 %.1f%%(≥70%%)，停止继续挖掘" % top_cause_share_pct,
+            reason="原因已确证，%s %.1f%%，停止扩展" % (share_measure, top_cause_share_pct),
             dominant_wait_only=dominant_wait_class, elapsed_s=elapsed_s,
             steps_used=steps_used, budget=spec, triggered_rules=tuple(triggered),
         )
@@ -142,7 +143,7 @@ def evaluate_stop_rules(
         triggered.append(STOP_DB_NORMAL)
         return StopDecision(
             should_stop=True, code=STOP_DB_NORMAL,
-            reason="数据库时间模型处于低负载或相对基线增幅 <20%，直接给出数据库侧正常结论",
+            reason="当前时间模型达到低负载或基线门槛，按实际采样范围回答",
             dominant_wait_only=dominant_wait_class, elapsed_s=elapsed_s,
             steps_used=steps_used, budget=spec, triggered_rules=tuple(triggered),
         )

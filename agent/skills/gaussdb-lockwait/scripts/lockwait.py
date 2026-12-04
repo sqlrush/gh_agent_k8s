@@ -191,7 +191,7 @@ def _ddl_findings(pairs: list) -> list:
             "DDL 改到业务低峰执行,并在执行 DDL 的会话上设锁等待上限(会话级 lockwait_timeout),等不到锁就自己退出、不堵业务。"
             % (d.get("lock_object") or d.get("locktype"), sid,
                ("，应用 %s" % d.get("holder_app")) if d.get("holder_app") else "",
-               ("已等 %s 秒" % wait) if not is_null(wait) and wait != "" else "等待时长未知",
+               ("等待方语句已运行 %s 秒" % wait) if not is_null(wait) and wait != "" else "等待时长未知",
                len(ps), ("(应用 %s)" % "、".join(apps[:5])) if apps else "", sid)))
     held = {}
     for p in pairs:
@@ -276,7 +276,7 @@ def _judge(pairs: list, deadlocks: list) -> list:
         value = "%.1fs" % longest_known
 
     out.append(Finding(
-        DIM, code, sev, "最长锁等待", value, thr,
+        DIM, code, sev, "等待方最长语句运行时间", value, thr,
         "%d 个会话被阻塞；最久的一条等在 %s 上"
         % (len(pairs), pairs[0].get("lock_object") or pairs[0].get("locktype"))))
 
@@ -395,7 +395,7 @@ def render_markdown(rep: LockReport) -> str:
     out.append("## 阻塞明细\n")
     out.append(render.table(
         ["等待会话", "持有会话", "模式对(waiter←holder)", "锁对象",
-         "等待秒", "根阻塞会话", "持有者正在执行"], body))
+         "等待方语句运行秒数", "根阻塞会话", "持有者正在执行"], body))
 
     out.append("\n## 互斥关系\n")
     for p in rep.pairs[:5]:

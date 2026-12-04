@@ -582,3 +582,19 @@ def test_required_operation_is_used_by_the_recommendation(ledger, judgment, advi
     judgment["actions"][0]["text"] = advice
     judgment["kb_adoption"]["adopted_rule_ids"] = [RULE]
     assert check(replace(ledger, kb_hits={"rules": [rule]}), judgment).ok is allowed
+
+
+def test_statement_runtime_is_not_lock_wait_duration(ledger, judgment):
+    measured = replace(ledger.items[0], summary=ledger.items[0].summary + "，等待方语句已运行 8 秒")
+    observed = replace(ledger, items=(measured,) + ledger.items[1:])
+    judgment["root_causes"][0]["evidence_points"] = ["等锁已持续 8 秒"]
+    assert any(v.rule == "gate2.unsupported_number" for v in check(observed, judgment).violations)
+
+
+def test_writing_material_names_causes_and_preserves_database_version(ledger, judgment):
+    from common.evidence.renderer import render_writing_brief
+    model = StructuredJudgment.from_dict(judgment)
+    material = render_writing_brief(replace(ledger, env_summary="openGauss 7.0.0-RC3"), model)
+    assert "openGauss 7.0.0-RC3" in material
+    assert model.confirmed_root_causes()[0].title in material
+    assert "[E1]" not in material and "根因 RC1" not in material and "[RC1]" not in material

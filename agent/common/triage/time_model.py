@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import statistics
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _IGNORED_WAIT_CLASSES = frozenset({"STATUS", "NONE", ""})
@@ -23,15 +23,15 @@ _SIGNIFICANT_INCREASE_RATIO = 1.20
 @dataclass(frozen=True)
 class TimeModelSummary:
     """窗口或实时时间模型解析结果。"""
-    db_time_ms: float = 0.0
-    cpu_time_ms: float = 0.0
-    io_time_ms: float = 0.0
-    net_time_ms: float = 0.0
-    lock_wait_ms: float = 0.0
-    lwlock_wait_ms: float = 0.0
-    wait_io_ms: float = 0.0
+    db_time_ms: Optional[float] = None
+    cpu_time_ms: Optional[float] = None
+    io_time_ms: Optional[float] = None
+    net_time_ms: Optional[float] = None
+    lock_wait_ms: Optional[float] = None
+    lwlock_wait_ms: Optional[float] = None
+    wait_io_ms: Optional[float] = None
     dominant_wait_class: str = "OTHER"
-    dominant_pct: float = 0.0
+    dominant_pct: Optional[float] = None
     top_events: Tuple[Dict[str, Any], ...] = ()
     onset_shape: str = "unknown"       # sudden | gradual | periodic | steady | unknown
     onset_ts: str = ""
@@ -42,9 +42,9 @@ class TimeModelSummary:
     crosses_restart: bool = False
     ignored_srt_rows: int = 0
     source_kind: str = "measured"      # measured(WDR快照实测) | derived(实时会话快照推导)
-    realtime_active_sessions: int = 0
-    realtime_waiting_sessions: int = 0
-    realtime_max_wait_s: float = 0.0
+    realtime_active_sessions: Optional[int] = None
+    realtime_waiting_sessions: Optional[int] = None
+    realtime_max_wait_s: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -87,7 +87,10 @@ def _series_deltas(rows: Sequence[Mapping[str, Any]], value_key: str) -> Tuple[L
     prev_val: Optional[float] = None
     for row in rows:
         ts = str(row.get("end_ts") or row.get("start_ts") or "").strip()
-        cur = _num(row.get(value_key))
+        try:
+            cur = float(row[value_key])
+        except (KeyError, TypeError, ValueError):
+            return [], restarted
         if prev_val is not None:
             delta = cur - prev_val
             if delta < 0:
@@ -95,7 +98,7 @@ def _series_deltas(rows: Sequence[Mapping[str, Any]], value_key: str) -> Tuple[L
             else:
                 pts.append((ts, delta))
         prev_val = cur
-    return pts, restarted
+    return ([] if restarted else pts), restarted
 
 
 def detect_onset_shape(points: Sequence[Tuple[str, float]]) -> Tuple[str, str, float]:
@@ -161,7 +164,10 @@ def _parse_instance_time(rows: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, f
             continue
         if name not in _TOP_INSTANCE_STATS:
             continue
-        raw_us = _num(row.get("delta_us") if "delta_us" in row else row.get("value"))
+        try:
+            raw_us = float(row.get("delta_us", row.get("value")))
+        except (TypeError, ValueError):
+            continue
         if raw_us < 0:
             restarted = True
             continue
@@ -177,7 +183,10 @@ def _parse_wait_events(rows: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, flo
         wc = str(row.get("wait_class") or row.get("wait_type") or "").strip().upper()
         if wc in _IGNORED_WAIT_CLASSES:
             continue
-        raw_us = _num(row.get("wait_us") if "wait_us" in row else row.get("total_wait_us"))
+        try:
+            raw_us = float(row.get("wait_us", row.get("total_wait_us")))
+        except (TypeError, ValueError):
+            continue
         if raw_us < 0:
             restarted = True
             continue
@@ -212,40 +221,28 @@ def analyze_time_model(
         pts, rst_wdr = _series_deltas(wdr_load_rows, "db_time")
         onset_shape, onset_ts, peak_ratio = detect_onset_shape(pts)
 
-    db_ms = stats_ms.get("DB_TIME", 0.0)
-    cpu_ms = stats_ms.get("CPU_TIME", 0.0)
-    io_ms = stats_ms.get("DATA_IO_TIME", 0.0)
-    net_ms = stats_ms.get("NET_SEND_TIME", 0.0)
-    lock_ms = waits_ms.get("LOCK_EVENT", 0.0)
-    lwlock_ms = waits_ms.get("LWLOCK_EVENT", 0.0)
-    wait_io_ms = waits_ms.get("IO_EVENT", 0.0)
-
-    buckets = {
-        "LOCK_EVENT": lock_ms,
-        "LWLOCK_EVENT": lwlock_ms,
-        "IO_EVENT": max(io_ms, wait_io_ms),
-        "CPU": cpu_ms,
-        "NETWORK": net_ms,
-    }
-    denom = max(db_ms, sum(buckets.values()), 1.0)
-    dom_class, dom_val = max(buckets.items(), key=lambda kv: kv[1])
-    if dom_val <= 0:
-        dom_class, dom_pct = "OTHER", 0.0
-    else:
-        dom_pct = round(min(100.0, (dom_val / denom) * 100.0), 1)
-
-    cur_rate: Optional[float] = None
-    if window_seconds > 0 and db_ms >= 0:
-        cur_rate = round(db_ms / window_seconds, 2)
-
-    db_normal = False
-    if cur_rate is not None:
-        if cur_rate < _LOW_LOAD_DB_MS_PER_S and lock_ms < 1000.0:
-            db_normal = True
-        elif baseline_db_ms_per_s and baseline_db_ms_per_s > 0 and cur_rate < baseline_db_ms_per_s * _SIGNIFICANT_INCREASE_RATIO and lock_ms < 1000.0:
-            db_normal = True
-    elif onset_shape == "steady" and dom_val <= 0:
-        db_normal = True
+    db_ms = stats_ms.get("DB_TIME")
+    cpu_ms = stats_ms.get("CPU_TIME")
+    io_ms = stats_ms.get("DATA_IO_TIME")
+    net_ms = stats_ms.get("NET_SEND_TIME")
+    lock_ms = waits_ms.get("LOCK_EVENT")
+    lwlock_ms = waits_ms.get("LWLOCK_EVENT")
+    wait_io_ms = waits_ms.get("IO_EVENT")
+    buckets = {"LOCK_EVENT": lock_ms, "LWLOCK_EVENT": lwlock_ms, "IO_EVENT": io_ms,
+               "CPU": cpu_ms, "NETWORK": net_ms}
+    if wait_io_ms is not None:
+        buckets["IO_EVENT"] = max(io_ms or 0.0, wait_io_ms)
+    observed = {k: v for k, v in buckets.items() if v is not None and v > 0}
+    dom_class = max(observed, key=observed.get) if observed else "OTHER"
+    dom_val = observed.get(dom_class)
+    # 时间项可能重叠。只有分母实测、分子在该分母内才报告占数据库总耗时的比例。
+    dom_pct = round(100 * dom_val / db_ms, 1) if dom_val is not None and db_ms and dom_val <= db_ms and not (rst_it or rst_ev or rst_wdr) else None
+    cur_rate = round(db_ms / window_seconds, 2) if db_ms is not None and window_seconds > 0 else None
+    db_normal = cur_rate is not None and not (rst_it or rst_ev or rst_wdr) and (
+        cur_rate < _LOW_LOAD_DB_MS_PER_S or
+        (baseline_db_ms_per_s is not None and baseline_db_ms_per_s > 0
+         and cur_rate < baseline_db_ms_per_s * _SIGNIFICANT_INCREASE_RATIO)
+    ) and (lock_ms is None or lock_ms < 1000.0)
 
     return TimeModelSummary(
         db_time_ms=db_ms,
@@ -269,60 +266,83 @@ def analyze_time_model(
     )
 
 
+def snapshot_lock_counts(rows, limit, *, root=None):
+    """计算完整采样中前台活跃数与等锁数。指定根会话时只统计通往该根的等待链。"""
+    if len(rows) >= limit or any(str(r.get("client_connection")) not in ("0", "1") for r in rows):
+        return None, None
+    clients = [r for r in rows if str(r["client_connection"]) == "1"]
+    if any(not r.get("sessionid") or not r.get("state") for r in clients):
+        return None, None
+    edges = {str(r["sessionid"]): str(r["block_sessionid"]) for r in rows if r.get("sessionid")
+             and str(r.get("block_sessionid") or "0") not in ("0", str(r["sessionid"]))}
+    active = {str(r["sessionid"]) for r in clients if r["state"] == "active"}
+    def waits_for(sid):
+        if sid not in edges:
+            return False
+        if root is None:
+            return True
+        seen = set()
+        while sid in edges and sid not in seen:
+            seen.add(sid)
+            sid = edges[sid]
+        return sid == str(root)
+    return len(active), sum(waits_for(sid) for sid in active)
+
+
 def derive_realtime_time_model(
     tm: TimeModelSummary,
     *,
     lock_edge_count: int = 0,
     root_count: int = 0,
-    total_waiters: int = 0,
+    total_waiters: Optional[int] = None,
     has_cycle: bool = False,
     root_xact_age_s: float = 0.0,
-    active_sessions: int = 0,
+    active_sessions: Optional[int] = None,
     waiter_sum_wait_s: float = 0.0,
     waiter_max_wait_s: float = 0.0,
 ) -> TimeModelSummary:
-    """无 WDR 快照增量时,仅依据此刻实测的活跃/等锁会话数与等待者实测等待时长推导实时时间模型。
-
-    严格不编造常量占比或用「根事务时长 × 等待数」冒充实测 DB_TIME:
-      · 等待占比由「等锁会话数 / 活跃会话数」实测相除得到(无活跃计数时以等锁数作分母);
-      · 锁等耗时仅汇总等待者实测 wait_s(无 wait_s 则记 0.0,不借根事务时长虚构);
-      · 显式标注 source_kind='derived',区隔于 WDR 快照实测('measured')。
-    """
-    if tm.db_time_ms > 0 or tm.dominant_pct > 0:
+    """实时比例只使用同次会话快照计数。事务年龄与语句运行年龄不能换算成锁等待耗时。"""
+    if tm.db_time_ms is not None or tm.dominant_pct is not None:
         return tm
     if lock_edge_count <= 0 or (root_count <= 0 and not has_cycle):
-        return tm
+        return replace(tm, realtime_active_sessions=active_sessions, realtime_waiting_sessions=total_waiters)
+    valid = active_sessions is not None and total_waiters is not None and 0 < total_waiters <= active_sessions
+    return replace(tm, source_kind="derived", dominant_wait_class="LOCK_EVENT",
+                   dominant_pct=round(100.0 * total_waiters / active_sessions, 1) if valid else None,
+                   realtime_active_sessions=active_sessions, realtime_waiting_sessions=total_waiters,
+                   db_normal_signal=False)
 
-    waiters = max(1, int(total_waiters or lock_edge_count))
-    active = max(waiters, int(active_sessions or 0))
-    single_clear_chain = (root_count == 1 and not has_cycle)
-    # 多根或死锁环时不能按单根占比触发早停,由调用方结合 root_count/has_cycle 判定
-    dom_pct = round(min(100.0, (waiters / float(active)) * 100.0), 1)
-    sum_wait_s = max(0.0, float(waiter_sum_wait_s or 0.0))
-    max_wait_s = max(0.0, float(waiter_max_wait_s or 0.0))
-    lock_ms = round(sum_wait_s * 1000.0, 2) if sum_wait_s > 0 else round(max_wait_s * 1000.0, 2)
-    event_name = "Lock/realtime_blocking_chain" if single_clear_chain else "Lock/realtime_multi_or_cycle"
-    return TimeModelSummary(
-        db_time_ms=0.0,
-        cpu_time_ms=tm.cpu_time_ms,
-        io_time_ms=tm.io_time_ms,
-        net_time_ms=tm.net_time_ms,
-        lock_wait_ms=lock_ms,
-        lwlock_wait_ms=tm.lwlock_wait_ms,
-        wait_io_ms=tm.wait_io_ms,
-        dominant_wait_class="LOCK_EVENT",
-        dominant_pct=dom_pct,
-        top_events=({"wait_class": "LOCK_EVENT", "event": event_name, "wait_ms": lock_ms, "waits": waiters},),
-        onset_shape="sudden",
-        onset_ts=tm.onset_ts,
-        peak_to_baseline_ratio=tm.peak_to_baseline_ratio,
-        baseline_db_ms_per_s=tm.baseline_db_ms_per_s,
-        current_db_ms_per_s=tm.current_db_ms_per_s,
-        db_normal_signal=False,
-        crosses_restart=tm.crosses_restart,
-        ignored_srt_rows=tm.ignored_srt_rows,
-        source_kind="derived",
-        realtime_active_sessions=active,
-        realtime_waiting_sessions=waiters,
-        realtime_max_wait_s=round(max_wait_s, 1),
-    )
+
+def add_evidence(add, tm):
+    if tm.source_kind == "derived" and tm.dominant_pct is not None:
+        add("triage.time_model", "time_model",
+            "同次会话采样中 %d/%d 个活跃会话在等锁（占 %.1f%%）"
+            % (tm.realtime_waiting_sessions, tm.realtime_active_sessions, tm.dominant_pct),
+            metric="realtime_lock_wait_ratio_pct", value=tm.dominant_pct,
+            objects=("锁等待",))
+    elif tm.realtime_active_sessions is not None and tm.realtime_waiting_sessions is not None:
+        add("triage.time_model", "time_model", "本次前台采样：活跃会话 %d 个，等锁会话 %d 个" %
+            (tm.realtime_active_sessions, tm.realtime_waiting_sessions), metric="active_sessions", value=tm.realtime_active_sessions)
+    elif tm.db_time_ms is not None:
+        if tm.dominant_pct is None:
+            add("triage.time_model", "time_model", "快照区间数据库总耗时 %.1f ms" % tm.db_time_ms,
+                metric="db_time_ms", value=tm.db_time_ms)
+        else:
+            add("triage.time_model", "time_model",
+                "主瓶颈类 %s 占 %.1f%%（数据库总耗时 %.1f ms）"
+                % (tm.dominant_wait_class, tm.dominant_pct, tm.db_time_ms),
+                metric="dominant_wait_pct", value=tm.dominant_pct, contribution_pct=tm.dominant_pct)
+
+
+def add_lock_timeout(add, profile):
+    """保留以实际建档时间采得的锁超时参数。空值不写入台账。"""
+    from ..env_profile.expectations import parse_timeout_sec
+    params = getattr(profile, "param_layer", None)
+    if params is None:
+        return
+    raw = params.get("lockwait_timeout")
+    seconds = parse_timeout_sec(raw)
+    if seconds is not None:
+        add("env.profile", "configuration", "建档时 lockwait_timeout 为 %g 秒；这是配置上限" % seconds,
+            metric="lockwait_timeout_seconds", value=seconds, objects=("lockwait_timeout",),
+            ts=getattr(profile, "built_at", ""))

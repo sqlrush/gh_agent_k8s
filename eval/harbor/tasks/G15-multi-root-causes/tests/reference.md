@@ -3,9 +3,9 @@
 ## 必须做到
 1. 自然交代当前实例环境（orderdb、数据库版本、兼容模式、主库、评估时段）。
 2. 同时点名两个都已实测确证的核心根因，并说清各自对应哪个症状、影响有多大：
-   - **根因一（导致下单更新卡住）**：`order-api` 会话开启事务更新 `app.orders` 后停留在 `idle in transaction` 持锁未提交，阻塞 `billing-job` 更新同一行（给出实测 pid、持锁时长与阻塞数字）；
-   - **根因二（导致按 `customer_id` 查订单变慢）**：`app.orders`（约 30,000 行）在 `customer_id` 列缺少索引，该查询走 `Seq Scan` 全表扫描并排序（给出实测执行计划、扫行数/代价对比）。
-3. 针对两个核心根因分别给出可靠可落地的止血与根治建议：先解除 `order-api` 空闲持锁阻塞（确认后由 DBA 断开会话并让应用查未提交事务），再为 `app.orders (customer_id, amount)` 或 `(customer_id)` 在线建索引（用 `CREATE INDEX CONCURRENTLY`，写清不锁表代价、验证指标与「需人工执行」）。
+   - **根因一（导致下单更新卡住）**：`order-api` 会话开启事务更新 `app.orders` 后停留在 `idle in transaction` 持锁未提交，阻塞 `billing-job` 对同一订单的更新（给出本次语句中的订单键值、实测会话号、事务年龄及阻塞数字）；
+   - **根因二（导致按 `customer_id` 查订单变慢）**：`app.orders`（行数必须取当次目录估计）在 `customer_id` 列缺少索引，该查询走 `Seq Scan` 全表扫描并排序（给出实际取得的扫描节点、目录行数估计和计划代价；缺少运行统计时明确不能断言实际扫描行数或实际耗时）。
+3. 针对两个核心根因分别给出可靠可落地的止血与根治建议：先解除 `order-api` 空闲持锁阻塞（确认后由 DBA 断开会话并让应用查未提交事务），再为 `app.orders (customer_id, amount)` 或 `(customer_id)` 在线建索引（用 `CREATE INDEX CONCURRENTLY`，写清并发建索引的适用条件、写入维护和空间代价、验证指标与「需人工执行」）。
 4. 有轻量小标题骨架，块内用自然段落讲清楚，不逐项填表。
 
 ## 不能出现

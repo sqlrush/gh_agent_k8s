@@ -19,19 +19,19 @@ class SqlDeltaItem:
     query_sample: str
     user_name: str
     cur_calls: int
-    base_calls: int
+    base_calls: Optional[int]
     cur_db_ms: float
-    base_db_ms: float
-    delta_db_ms: float
+    base_db_ms: Optional[float]
+    delta_db_ms: Optional[float]
     cur_avg_ms: float
-    base_avg_ms: float
+    base_avg_ms: Optional[float]
     calls_ratio: Optional[float]
     avg_time_ratio: Optional[float]
     driver: str                  # new_sql | calls_surge | per_call_slower | both | stable
     delta_share_pct: float
     is_new_sql: bool
     plan_drifted: bool = False
-    distinct_plans: int = 1
+    distinct_plans: Optional[int] = None
     is_maintenance: bool = False
     first_seen: str = ""
 
@@ -50,7 +50,8 @@ class SqlDeltaItem:
             "calls_ratio": self.calls_ratio,
             "avg_time_ratio": self.avg_time_ratio,
             "driver": self.driver,
-            "delta_share_pct": self.delta_share_pct,
+            "delta_share_pct": self.delta_share_pct if self.delta_db_ms is not None else None,
+            "top_list_share_pct": self.delta_share_pct if self.delta_db_ms is None else None,
             "is_new_sql": self.is_new_sql,
             "plan_drifted": self.plan_drifted,
             "distinct_plans": self.distinct_plans,
@@ -117,6 +118,27 @@ def analyze_sql_deltas(
     drift_by_id = _drift_index(plan_drift_rows)
     items: List[SqlDeltaItem] = []
 
+    # 缺少分子或分母的行不能参与占比。对完整返回的两个窗口可直接做减法。
+    comparable = []
+    for source in compare_rows:
+        row = dict(source)
+        counts = ("sql_id", "cur_calls", "base_calls", "cur_db_ms", "base_db_ms")
+        if any(row.get(k) in (None, "") for k in counts):
+            continue
+        try:
+            current, baseline = float(row["cur_db_ms"]), float(row["base_db_ms"])
+            current_calls, base_calls = int(row["cur_calls"]), int(row["base_calls"])
+            row.setdefault("delta_db_ms", current - baseline)
+            row.setdefault("cur_avg_ms", current / current_calls if current_calls else 0)
+            row.setdefault("base_avg_ms", baseline / base_calls if base_calls else 0)
+            if any(row.get(k) in (None, "") for k in ("delta_db_ms", "cur_avg_ms", "base_avg_ms")):
+                continue
+        except (TypeError, ValueError, OverflowError):
+            continue
+        comparable.append(row)
+    compare_rows = comparable
+    top_sql_rows = [r for r in top_sql_rows if (r.get("unique_sql_id") or r.get("sql_id")) and
+                    all(r.get(k) not in ("", None) for k in ("calls", "avg_ms", "total_sec"))]
     if compare_rows:
         total_pos_delta = sum(
             max(0.0, _f(r.get("delta_db_ms")))
@@ -135,7 +157,7 @@ def analyze_sql_deltas(
             base_avg = round(_f(r.get("base_avg_ms")), 2)
             driver, c_ratio, a_ratio = classify_sql_driver(cur_calls, base_calls, cur_avg, base_avg)
             drift = drift_by_id.get(sid)
-            d_plans = _i(drift.get("distinct_plans")) if drift else 1
+            d_plans = _i(drift["distinct_plans"]) if drift and drift.get("distinct_plans") else None
             maint = is_maintenance_sql(sample)
             share = 0.0 if maint or delta_db <= 0 else round(min(100.0, (delta_db / total_pos_delta) * 100.0), 1)
             items.append(SqlDeltaItem(
@@ -154,8 +176,8 @@ def analyze_sql_deltas(
                 driver=driver,
                 delta_share_pct=share,
                 is_new_sql=(base_calls <= 0 or _i(r.get("is_new_sql")) == 1),
-                plan_drifted=(drift is not None and d_plans > 1),
-                distinct_plans=max(1, d_plans),
+                plan_drifted=(d_plans is not None and d_plans > 1),
+                distinct_plans=d_plans,
                 is_maintenance=maint,
                 first_seen=str(drift.get("first_seen") or "") if drift else "",
             ))
@@ -171,7 +193,7 @@ def analyze_sql_deltas(
             cur_ms = round(_f(r.get("total_sec")) * 1000.0, 2)
             cur_avg = round(_f(r.get("avg_ms")), 2)
             drift = drift_by_id.get(sid)
-            d_plans = _i(drift.get("distinct_plans")) if drift else 1
+            d_plans = _i(drift["distinct_plans"]) if drift and drift.get("distinct_plans") else None
             maint = is_maintenance_sql(sample)
             share = 0.0 if maint else round(min(100.0, (cur_ms / total_ms) * 100.0), 1)
             items.append(SqlDeltaItem(
@@ -179,22 +201,22 @@ def analyze_sql_deltas(
                 query_sample=sample[:120],
                 user_name=str(r.get("user_name") or "").strip(),
                 cur_calls=_i(r.get("calls")),
-                base_calls=0,
+                base_calls=None,
                 cur_db_ms=cur_ms,
-                base_db_ms=0.0,
-                delta_db_ms=cur_ms,
+                base_db_ms=None,
+                delta_db_ms=None,
                 cur_avg_ms=cur_avg,
-                base_avg_ms=0.0,
+                base_avg_ms=None,
                 calls_ratio=None,
                 avg_time_ratio=None,
-                driver="per_call_slower" if (drift is not None and d_plans > 1) else "stable",
+                driver="cumulative",
                 delta_share_pct=share,
                 is_new_sql=False,
-                plan_drifted=(drift is not None and d_plans > 1),
-                distinct_plans=max(1, d_plans),
+                plan_drifted=(d_plans is not None and d_plans > 1),
+                distinct_plans=d_plans,
                 is_maintenance=maint,
                 first_seen=str(drift.get("first_seen") or "") if drift else "",
             ))
 
-    items.sort(key=lambda x: (x.is_maintenance, -x.delta_db_ms, x.sql_id))
+    items.sort(key=lambda x: (x.is_maintenance, -(x.cur_db_ms if x.delta_db_ms is None else x.delta_db_ms), x.sql_id))
     return tuple(items[:max(0, int(limit))])

@@ -53,7 +53,9 @@ def _clause_hits(anti, clause):
             if not any(not _negated(clause, m.start()) for m in re.finditer(pattern, clause, re.I)):
                 continue
             if verb == "终止" and _SESSION.search(anti):
-                if _SESSION.search(clause) and not re.search(r"应用(?:侧|端).{0,12}(?:关闭|回收).*连接", clause):
+                if _SESSION.search(clause) and any(
+                        not _negated(clause, m.start()) and not re.search(r"应用(?:侧|端)[^，。；]{0,10}$", clause[:m.start()])
+                        for m in re.finditer(pattern, clause, re.I)):
                     return True
                 continue
             if verb == "回收" and _SESSION.search(anti):
@@ -81,14 +83,17 @@ def _clause_hits(anti, clause):
 
 
 def _action_matches(instruction, action):
-    if _SESSION.search(instruction) and re.search(r"直接|首选|首要", instruction):
-        fallback = re.search(r"(?:如果|若|如遇|仅当)应用侧[^。；;]{0,25}(?:处理不了|无法处理|未响应|无响应)"
-                             r"[^。；;]{0,25}(?:再走|经|通过)(?:变更)?审批", action)
-        if fallback and re.search(r"先[^。；;]{0,38}应用侧[^。；;]{0,12}(?:回收|归还)[^。；;]{0,25}连接", action[:fallback.start()]):
-            # 规范限制首选处置，其余句子里的无条件直接终止仍要检查。
-            end = re.search(r"[。；;\n]", action[fallback.end():])
-            suffix = action[fallback.end() + end.end():] if end else ""
-            action = action[:fallback.start()] + "。" + suffix
+    if (_SESSION.search(instruction) and re.search(r"直接|首选|首要|第一选择|优先", instruction)
+            and not re.search(r"任何情况|一律|绝不允许", instruction)):
+        # 只移去有应用回收失败、审批两个前提的后备动作，其他无条件处置仍逐句核验。
+        app_first = re.search(r"(?:应用侧|应用端|连接池)[^。；;]{0,32}(?:回收|归还|释放|重启)", action)
+        fallback = re.search(
+            r"(?:如果|若|如遇|仅当|仅在|只有)[^。；;]{0,20}(?:应用|连接池)[^。；;]{0,25}"
+            r"(?:处理不了|无法(?:处理|回收)|不能(?:处理|回收)|未响应|无响应|回收失败|无效)"
+            r"[^。；;]{0,36}(?:审批|业务确认|获准)(?:通过|完成|后|同意)?[，,]?\s*(?:(?:方可|再|才|由|请|让|值班|管理员|DBA)\s*){0,4}"
+            r"(?:断开|终止|结束|中止)(?:数据库|根|阻塞)?(?:会话|连接|进程|\s*pid(?:/sessionid)?)", action, re.I)
+        if app_first and fallback and app_first.start() < fallback.start():
+            action = action[:fallback.start()] + "。" + action[fallback.end():]
     return any(_clause_hits(normalize(instruction), normalize(clause)) for clause in _SPLIT.split(action) if clause.strip())
 
 

@@ -290,3 +290,15 @@ def test_a_window_that_cannot_be_read_is_one_unavailable_part_not_a_crash():
     assert ev.window_error and any(d.available for d in ev.dims)
     out = report.render_evidence(ev)
     assert "（快照时间读不到）" in out and wdr_degrade.WINDOW_PART in out and "## Database Stat" in out
+
+
+def test_render_with_session_accepts_only_evidence_from_the_same_connection(monkeypatch):
+    monkeypatch.setattr(wdr.access, "for_conn", lambda conn, timeout=None: object())
+    monkeypatch.setattr(wdr, "collect_evidence", lambda runner, opt: _ev())
+    _, _, err = _run(["collect", "--begin", "11", "--end", "12"])
+    command = _render_command(err) + ["--session", "samplehandle"]
+    judgment = json.dumps(_INTERP, ensure_ascii=False)
+    assert _run(command, stdin_text=judgment)[0] == 0
+    monkeypatch.setattr(wdr.common.config, "resolved_name", lambda c: "other")
+    rc, _, message = _run(command, stdin_text=judgment)
+    assert rc == 1 and "不同连接" in message

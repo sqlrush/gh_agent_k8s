@@ -72,6 +72,11 @@ _INTERNAL_CODE_MAP = (
     ("DB_TIME", "数据库总耗时"),
     ("STOP_EXPLAINED", "主因已确证"),
     ("STOP_DB_NORMAL", "数据库侧正常"),
+    ("STOP_TIME_BUDGET", "已到采集截止时间"), ("STOP_BUDGET", "已到采集步数上限"),
+    ("STOP_HEALTH_NO_DRILLDOWN", "健康巡检已收敛"), ("CPU_TIME", "处理器耗时"),
+    ("DATA_IO_TIME", "数据读写耗时"), ("NET_SEND_TIME", "网络发送耗时"),
+    ("calls_surge", "调用量上升"), ("per_call_slower", "单次执行变慢"),
+    ("new_sql", "对照窗口未执行的语句"),
 )
 
 
@@ -104,13 +109,13 @@ def _format_evidence_detail(ev_ids: Sequence[str], ev_map: Dict[str, EvidenceIte
             details.append(f"采集时间={it.ts}")
         if it.objects:
             details.append("对象=" + "、".join(it.objects))
-        lines.append(f"  - [{it.id}] {summary}" + ("（" + "，".join(details) + "）" if details else ""))
+        lines.append(f"  - {summary}" + ("（" + "，".join(details) + "）" if details else ""))
     return lines
 
 
-def _format_action_brief(act: ActionItem, ledger: EvidenceLedger, *, catalog: Optional[kbcatalog.Catalog] = None) -> List[str]:
+def _format_action_brief(act: ActionItem, ledger: EvidenceLedger, *, cause_title: str = "", catalog: Optional[kbcatalog.Catalog] = None) -> List[str]:
     owner = _OWNER_LABEL.get(act.owner, act.owner)
-    rc_tag = (" -> 对应根因 %s" % act.root_cause_id) if act.root_cause_id else ""
+    rc_tag = ("，针对%s" % cause_title) if cause_title else ""
     role_tag = ("（%s）" % act.role) if act.role else ""
     head = "- [%s / %s%s]%s：%s" % (act.priority, owner, role_tag, rc_tag, act.text)
     out = [head]
@@ -141,8 +146,9 @@ def _format_action_brief(act: ActionItem, ledger: EvidenceLedger, *, catalog: Op
         details.append("回退=%s" % act.rollback)
     if act.manual:
         details.append("需人工执行")
-    if act.evidence_ids:
-        details.append("实测依据=%s" % ",".join(act.evidence_ids))
+    supporting = [item.summary for item in entries(act.evidence_ids, ledger) if item.summary]
+    if supporting:
+        details.append("实测依据=" + "；".join(supporting))
     if act.kb_ref_id:
         details.append("知识库出处=%s" % _format_kb_cite(act.kb_ref_id, ledger, catalog))
     if details:
@@ -203,9 +209,9 @@ def _partition_timeline(ledger, cited):
 
 
 def _excluded_brief(ledger, judgment, cited, unrelated_events):
-    names = [f"[{it.id}] " + ("、".join(it.objects) or it.summary) for it in ledger.items if it.id not in cited]
+    names = ["、".join(it.objects) or it.summary for it in ledger.items if it.id not in cited]
     names.extend(unrelated_events)
-    names.extend(f"已排除 {ex.hypothesis} [{ex.evidence_id}]" for ex in judgment.investigation_trace.excluded if ex.hypothesis)
+    names.extend(f"已排除 {ex.hypothesis}" for ex in judgment.investigation_trace.excluded if ex.hypothesis)
     if not names:
         return []
     return ["", "### 正文禁提的无关、未采用或已排除项", *("- " + n for n in dict.fromkeys(names))]
@@ -214,7 +220,7 @@ def _excluded_brief(ledger, judgment, cited, unrelated_events):
 def _root_brief(rc, ev_map):
     obj_tag = ("｜对象=%s" % rc.primary_object) if rc.primary_object else ""
     imp_tag = ("｜影响=%s" % rc.impact) if rc.impact else ""
-    lines = ["- [%s] %s%s%s" % (rc.id or "RC", rc.title, obj_tag, imp_tag),
+    lines = ["- %s%s%s" % (rc.title, obj_tag, imp_tag),
              "  应用视角：%s" % rc.app_view, "  数据库机制：%s" % rc.db_mechanism]
     if rc.mechanism:
         lines.append("  机制与版本/参数展开：%s" % rc.mechanism)
@@ -252,8 +258,9 @@ def _render_confirmed_brief(
     if judgment.actions:
         lines.extend(["", "### 建议要素（写成连贯自然段，不要逐项填表）"])
         ordered = sorted(judgment.actions, key=lambda a: _PRIORITY_ORDER.get(a.priority, 9))
+        titles = {rc.id: rc.title for rc in roots}
         for act in ordered:
-            lines.extend(_format_action_brief(act, ledger, catalog=catalog))
+            lines.extend(_format_action_brief(act, ledger, cause_title=titles.get(act.root_cause_id, ""), catalog=catalog))
 
     root_evidence = {eid for rc in roots for eid in root_ids(rc)}
     cited = root_evidence | {eid for act in judgment.actions for eid in act.evidence_ids}
@@ -269,7 +276,7 @@ def _render_confirmed_brief(
     lines.append("### 写作要求（请据此用自然语言写出最终回答，不要照抄本素材）")
     lines.append("- 骨架：用少量轻量小标题分块（如 **根因**、**止血（P0）**、**根治（P1）** 或 **优化建议（P1）**），按问题需要取舍，不必凑齐。")
     lines.append("- 口吻：像资深 DBA 跟同事讲明白，每块内写连贯的自然段落；严禁出现「怎么做：」「为什么是它：」「做完看：」「风险：」这类逐项标签。")
-    lines.append("- 内容：把上面实测数字、基线/预期对比、因果链与机制讲透；每条建议自然写清做法、理由、做完看什么、代价/风险及「需人工执行」；数字多需对比可用小表，合法维护语句用代码块。")
+    lines.append("- 内容：把上面实测数字、基线/预期对比、因果链与机制讲透；每条建议自然写清做法、理由、做完看什么、代价/风险及「需人工执行」；事务年龄、等待方语句运行时间和实际等锁时长应各按原口径书写。没有应用日志时只建议排查外部调用。数字多需对比可用小表，合法维护语句用代码块。")
     lines.append("- 严禁：不写未确证猜测（「可能是」/候选列表）；不提与本次问题无关的其他发现或全景表；严禁写系统 SQL（如 pg_terminate_backend / pg_* / gs_*）。")
     if judgment.followup_prompt:
         followup = re.sub(r"[，,]?\s*(?:大约|约需|预计|约)\s*\d+(?:\.\d+)?\s*(?:分钟|秒)", "", judgment.followup_prompt)

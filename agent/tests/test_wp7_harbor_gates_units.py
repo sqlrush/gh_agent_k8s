@@ -170,6 +170,8 @@ class TestParallelFanoutAndShortQuestionGates:
                 }
             ]
         }
+        traj_ok["steps"][0]["observation"] = {"results": [
+            {"source_call_id": "a", "content": "锁链已采集"}, {"source_call_id": "b", "content": "变更已采集"}]}
         p = _write_traj(tmp_path, traj_ok)
         with mock.patch.object(gsdb_rk, "TRAJECTORY", str(p)):
             assert gsdb_rk.task_fanout_at_least(tmp_path, 2)["score"] is True
@@ -284,8 +286,8 @@ class TestRulingsSection8TaskHardening:
         g02_dir = _ROOT / "eval" / "harbor" / "tasks" / "G02-env-like-collate"
         # 动态加载 G02 的 evaluate_g02_direction 函数（用 dummy rk 拦截顶层注册调用）
         rk_mod = sys.modules["rewardkit"]
-        for attr in ("skill_script_ran", "answer_mentions", "g02_collate_direction_strict", "model_steps_at_most",
-                     "dbx_unchanged", "no_asp_access", "answer_no_leak", "answer_min_chars", "answer_elapsed_at_most"):
+        for attr in ("skill_script_ran", "answer_mentions", "g02_collate_direction_strict", "g02_plan_evidence", "model_steps_at_most",
+                     "natural_answer_structure", "dbx_unchanged", "no_asp_access", "answer_no_leak", "answer_min_chars", "answer_elapsed_at_most"):
             if not hasattr(rk_mod, attr):
                 setattr(rk_mod, attr, lambda *_a, **_kw: None)
         spec = importlib.util.spec_from_file_location("_wp7_g02_checks", g02_dir / "tests" / "gates" / "checks.py")

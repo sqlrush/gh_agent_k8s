@@ -510,7 +510,7 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
        query_plan
   FROM dbe_perf.statement_history
  WHERE unique_query_id = {{sid}}
-   AND query_plan IS NOT NULL AND query_plan <> ''''
+   AND length(query_plan) > 0
  ORDER BY start_time DESC
  LIMIT 1;
 ', '[{"key":"sid","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
@@ -522,7 +522,7 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
  WHERE unique_query_id = {{sid}}
    AND start_time >= CAST(''{{begin_time}}'' AS TIMESTAMP)
    AND start_time <= CAST(''{{end_time}}'' AS TIMESTAMP)
-   AND query_plan IS NOT NULL AND query_plan <> ''''
+   AND length(query_plan) > 0
  ORDER BY start_time DESC
  LIMIT 1;
 ', '[{"key":"sid","value":"","type":"INTEGER","autoAcquire":false},{"key":"begin_time","value":"","type":"DATETIME","autoAcquire":false},{"key":"end_time","value":"","type":"DATETIME","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
@@ -1674,6 +1674,7 @@ SELECT c.sql_id,
 ', '[{"key":"cur_b","value":"","type":"INTEGER","autoAcquire":false},{"key":"cur_e","value":"","type":"INTEGER","autoAcquire":false},{"key":"base_b","value":"","type":"INTEGER","autoAcquire":false},{"key":"base_e","value":"","type":"INTEGER","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'emergency.snapshot_capture', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT a.pid,
        a.sessionid,
+       CASE WHEN a.client_port IS NULL THEN 0 ELSE 1 END AS client_connection,
        COALESCE(a.datname::text, '''') AS datname,
        COALESCE(a.usename::text, '''') AS usename,
        COALESCE(a.application_name::text, '''') AS app_name,

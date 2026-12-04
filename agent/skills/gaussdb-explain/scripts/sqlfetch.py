@@ -181,5 +181,5 @@ def history_plan(runner, sid: int):
     if plan.startswith("Datanode Name:"):
         plan = plan.split("\n", 1)[1] if "\n" in plan else ""
     return HistoryPlan(plan=plan.rstrip(), start_time=str(r.get("start_time") or ""),
-                       db_time_ms=str(r.get("db_time_ms") or ""), rows=str(r.get("n_returned_rows") or ""),
+                       db_time_ms=str(r["db_time_ms"]) if r.get("db_time_ms") is not None else "", rows=str(r["n_returned_rows"]) if r.get("n_returned_rows") is not None else "",
                        schema=str(r.get("schema_name") or "")), ""

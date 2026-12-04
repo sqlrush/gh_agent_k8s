@@ -287,6 +287,7 @@ UPDATE grmp.script_config
 UPDATE grmp.script_config
    SET script_content   = 'SELECT a.pid,
        a.sessionid,
+       CASE WHEN a.client_port IS NULL THEN 0 ELSE 1 END AS client_connection,
        COALESCE(a.datname::text, '''') AS datname,
        COALESCE(a.usename::text, '''') AS usename,
        COALESCE(a.application_name::text, '''') AS app_name,
@@ -647,7 +648,7 @@ UPDATE grmp.script_config
        query_plan
   FROM dbe_perf.statement_history
  WHERE unique_query_id = {{sid}}
-   AND query_plan IS NOT NULL AND query_plan <> ''''
+   AND length(query_plan) > 0
  ORDER BY start_time DESC
  LIMIT 1;
 ',
@@ -2782,7 +2783,7 @@ UPDATE grmp.script_config
  WHERE unique_query_id = {{sid}}
    AND start_time >= CAST(''{{begin_time}}'' AS TIMESTAMP)
    AND start_time <= CAST(''{{end_time}}'' AS TIMESTAMP)
-   AND query_plan IS NOT NULL AND query_plan <> ''''
+   AND length(query_plan) > 0
  ORDER BY start_time DESC
  LIMIT 1;
 ',
@@ -3153,6 +3154,7 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
 -- [emergency.snapshot_capture]
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'emergency.snapshot_capture', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT a.pid,
        a.sessionid,
+       CASE WHEN a.client_port IS NULL THEN 0 ELSE 1 END AS client_connection,
        COALESCE(a.datname::text, '''') AS datname,
        COALESCE(a.usename::text, '''') AS usename,
        COALESCE(a.application_name::text, '''') AS app_name,
@@ -3443,7 +3445,7 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
        query_plan
   FROM dbe_perf.statement_history
  WHERE unique_query_id = {{sid}}
-   AND query_plan IS NOT NULL AND query_plan <> ''''
+   AND length(query_plan) > 0
  ORDER BY start_time DESC
  LIMIT 1;
 ', '[{"key":"sid","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
@@ -4963,7 +4965,7 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
  WHERE unique_query_id = {{sid}}
    AND start_time >= CAST(''{{begin_time}}'' AS TIMESTAMP)
    AND start_time <= CAST(''{{end_time}}'' AS TIMESTAMP)
-   AND query_plan IS NOT NULL AND query_plan <> ''''
+   AND length(query_plan) > 0
  ORDER BY start_time DESC
  LIMIT 1;
 ', '[{"key":"sid","value":"","type":"INTEGER","autoAcquire":false},{"key":"begin_time","value":"","type":"DATETIME","autoAcquire":false},{"key":"end_time","value":"","type":"DATETIME","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
@@ -5079,7 +5081,7 @@ FROM (SELECT start_ts FROM snapshot.snapshot WHERE snapshot_id={{begin}}) b,
 --     ('diag.table_impact', '2f6e63a67c6b5eea7ba855b02b47fe6f'),
 --     ('diag.wdr_wait_series', '89e33cec2c0db5b48c31c089d9610682'),
 --     ('diag.xact_rollback_risk', 'f1587ef9082d75e5d076dd8fea008f74'),
---     ('emergency.snapshot_capture', 'ed393b8026b046916e576efb20219d75'),
+--     ('emergency.snapshot_capture', '59cf6d424fa31d05acbc7bceec10fbe0'),
 --     ('env.app_connections', '27fa50eefcb2278b2e4a83895b590632'),
 --     ('env.fingerprint', 'b55c8617cda70c4dca3a36470905139d'),
 --     ('env.obs_coverage', 'c46a922285542c51ca8087b5c967c19e'),
@@ -5093,7 +5095,7 @@ FROM (SELECT start_ts FROM snapshot.snapshot WHERE snapshot_id={{begin}}) b,
 --     ('explain.from_history', 'd708b58815392027d90a6ee775c1985a'),
 --     ('explain.from_statement', '356782475dd1118b46ddcb1627b3b4dd'),
 --     ('explain.kernel_funcs', '46bab9604c9c4d0e4e4845d23bc9a0aa'),
---     ('explain.plan_from_history', '827427c4ac95d64d8388ddc2c0c05c9b'),
+--     ('explain.plan_from_history', 'bd6e7c630cd74329230d953f10bbf884'),
 --     ('explain.plan_text', 'f8cb32f9e885e362cfc278073ba7f574'),
 --     ('explain.plan_text_analyze', 'f8cb32f9e885e362cfc278073ba7f574'),
 --     ('explain.relation_schemas', '408ddeb7b91395ff0fa53ad794b47ba1'),
@@ -5216,7 +5218,7 @@ FROM (SELECT start_ts FROM snapshot.snapshot WHERE snapshot_id={{begin}}) b,
 --     ('wdr.load_profile', '78103887c59fefd89020d922ccda5584'),
 --     ('wdr.native_report', '0f250703f94ff7c20fa3a7090bb919d7'),
 --     ('wdr.node_name', '2e35db109b08a56e2b194bfc26e23ea2'),
---     ('wdr.plan_in_window', 'e96fa6a97bf885f4bb869778c8da2bdb'),
+--     ('wdr.plan_in_window', 'e5539435565d7c42d474f267d1e32968'),
 --     ('wdr.redo_io', 'ea421e637cdad601389b91847b040474'),
 --     ('wdr.redo_io_live', '01278f5f96e17d92d499d37d22735c4f'),
 --     ('wdr.snapshots', 'b59b887b3950a5a0c9619c1804efea87'),

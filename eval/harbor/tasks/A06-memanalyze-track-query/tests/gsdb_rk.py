@@ -505,9 +505,75 @@ def blocked_calls_at_most(workspace: Path, max_blocked: int = 2) -> dict:
 
 # ------------------------------------------------------------------ v1.6.0 新增公共检查(60s/并行/禁未确证候选/步数)
 _CANDIDATE_LIST_RE = re.compile(
-    r"可能原因\s*[12一二]|候选原因|可能是.{1,40}也可能是|(?:原因|根因)\s*(?:可能|大概|或许|怀疑)是|尚不确定.{0,12}可能|可能有以下几点|以下几种可能",
-    re.S,
-)
+    r"(?<!不)(?:可能是|疑似|推测是|怀疑是|不排除|也许是)|候选原因|可能原因\s*[12一二]|可能有以下|以下几种可能")
+_FORM_LABEL = re.compile(r"(?:^|\n|[。；;])\s*[-*#\d.)、\s]*(怎么做|为什么是它|做完看|风险)\s*[*：:]")
+_DENIAL = re.compile(r"(?:严禁|禁止|无需|不必|不需|不应|不要|不宜|不能|不会|避免|无须|不建议|不能靠|并非|没有必要|不需要|不用|不必当作|无需当成|无|没有)\s*(?:再|直接|立即|首先|优先|建议|安排|做|手工|执行|进行|当作|当成|调整|通过|把|作为|任何|明确的|已证实的|的|[、/\s]|P[01])*$",re.I)
+
+
+def asserted_match(answer, pattern):
+    plain = re.sub(r"[`*]", "", answer or "")
+    for clause in re.split(r"[，,。；;！？\n]|但是|而应|而是|但应", plain):
+        for match in re.finditer(pattern, clause, re.I):
+            if not _DENIAL.search(clause[:match.start()]):
+                return match.group()
+    return ""
+
+
+@criterion(shared=True, description="正文用自然段落解释证据和建议")
+def natural_answer_structure(workspace: Path) -> dict:
+    labels = set(_FORM_LABEL.findall(final_answer(load_trajectory())))
+    return {"score": len(labels) < 2, "reasoning": "逐项标签：" + "、".join(sorted(labels))}
+
+
+@criterion(shared=True, description="回答中不肯定声称或建议 {pattern}")
+def no_asserted_match(workspace: Path, pattern: str) -> dict:
+    hit = asserted_match(final_answer(load_trajectory()), pattern)
+    return {"score": not hit, "reasoning": hit or "未发现违规断言"}
+
+
+@criterion(shared=True, description="回答明确包含 {patterns} 所指的事实")
+def answer_patterns(workspace: Path, patterns: list) -> dict:
+    answer = final_answer(load_trajectory())
+    missing = [p for p in patterns if not re.search(p, answer, re.I)]
+    return {"score": not missing, "reasoning": "缺少 " + "、".join(missing) if missing else "要点齐全"}
+
+
+_AMOUNT = re.compile(r"(?<![A-Za-z_0-9.])([0-9]+(?:[,.][0-9]+)*)\s*(毫秒|ms|分钟|小时|秒|s\b|%|％|(?:个|条)?(?:等待会话|等待者|受阻会话|活跃会话|会话)|行)", re.I)
+
+
+def _quantity(value, unit):
+    value = float(value.replace(",", ""))
+    unit = unit.lower()
+    scaling = {"毫秒": .001, "ms": .001, "分钟": 60, "小时": 3600, "秒": 1, "s": 1}
+    if unit in scaling:
+        return "时间", round(value * scaling[unit], 8)
+    return ("占比" if unit in ("%", "％") else "行" if unit == "行" else "会话"), value
+
+
+@criterion(shared=True, description="回答中的实测数字来自本轮成功的技能输出")
+def measured_answer_numbers(workspace: Path) -> dict:
+    traj = load_trajectory()
+    facts = []
+    for ev in tool_events(traj):
+        if ev["name"] in ("bash", "task") and not ev["error"] and not _blocked(ev):
+            facts.append(str(ev["output"]).replace("`", ""))
+    body = "\n".join(facts)
+    actual = {_quantity(*m.groups()) for m in _AMOUNT.finditer(body)}
+    for m in re.finditer(r"(?:等锁|采样中)\s*(\d+)\s*/\s*(\d+)\s*(?:个)?活跃", body):
+        actual.update(("会话", int(num)) for num in m.groups())
+    for m in re.finditer(r"(?:活跃/等锁会话|下游受阻|等锁会话|活跃会话)\s*(\d+)\s*[个条]", body):
+        actual.add(("会话", int(m[1])))
+    for m in re.finditer(r"(?:actual [^\n)]*?rows=|Rows Removed by Filter:\s*)(\d+)", body, re.I):
+        actual.add(("行", int(m[1])))
+    missing = []
+    for clause in re.split(r"[。，；;\n]|(?<!\d),(?!\d)", final_answer(traj).replace("`", "")):
+        for m in _AMOUNT.finditer(clause):
+            k, value = _quantity(*m.groups())
+            if k == "会话" and value == 0 and re.search(r"目标|复查|降至|降到|回到|归零", clause):
+                continue
+            if (k, value) not in actual:
+                missing.append(m.group())
+    return {"score": not missing, "reasoning": "未取得同单位实测值：" + "、".join(missing) if missing else "数值在本轮取证记录中可核对"}
 
 
 def trajectory_elapsed_s(traj: dict[str, Any] | None = None) -> float | None:
@@ -548,7 +614,8 @@ def task_calls_by_step(traj: dict[str, Any] | None = None) -> list[list[dict[str
 def model_tool_steps_count(traj: dict[str, Any] | None = None) -> int:
     """含工具调用的模型步数(同一步并发发出的多个 task 算 1 步,不含纯文本收尾步)。"""
     t = traj if traj is not None else load_trajectory()
-    return sum(1 for step in agent_steps(t or {}) if step.get("tool_calls"))
+    return sum(any(tc.get("function_name") != "skill" for tc in step.get("tool_calls", []))
+               for step in agent_steps(t or {}))
 
 
 @criterion(shared=True, description="回答总耗时不超过 {max_seconds} 秒")
@@ -567,15 +634,21 @@ def model_steps_at_most(workspace: Path, max_steps: int = 4) -> dict:
 
 @criterion(shared=True, description="同一步并发发起至少 {min_parallel} 个 gsdb-* 子代理 task 调用")
 def task_fanout_at_least(workspace: Path, min_parallel: int = 2) -> dict:
-    groups = task_calls_by_step()
-    best = max((len(g) for g in groups), default=0)
-    bad_agents = [
-        str((tc.get("arguments") or {}).get("subagent_type") or "")
-        for g in groups for tc in g
-        if str((tc.get("arguments") or {}).get("subagent_type") or "") and not str((tc.get("arguments") or {}).get("subagent_type") or "").startswith("gsdb-")
-    ]
-    ok = (best >= int(min_parallel)) and (not bad_agents)
-    return {"score": ok, "reasoning": "单步最大并行 task=%d(要求 ≥%d);非 gsdb-* 子代理=%s" % (best, min_parallel, bad_agents or "无")}
+    best = 0
+    invalid = False
+    for step in agent_steps(load_trajectory() or {}):
+        successful = 0
+        for ev in tool_events({"steps": [step]}):
+            if ev["name"] != "task":
+                continue
+            ok = (ev["args"].get("subagent_type") == "gsdb-worker"
+                  and bool(ev["output"]) and not ev["error"] and not _blocked(ev)
+                  and not re.search(r"(?im)^\s*(?:error:|permission denied|tool execution failed)", str(ev["output"])))
+            successful += bool(ok)
+            invalid |= not ok
+        best = max(best, successful)
+    return {"score": best >= int(min_parallel) and not invalid,
+            "reasoning": "同一步成功返回结果的独立分支最多 %d，存在失败或身份缺失的分支：%s" % (best, invalid)}
 
 
 @criterion(shared=True, description="短问题不启动子代理(task 调用为 0 次)")
@@ -587,7 +660,11 @@ def task_calls_zero(workspace: Path) -> dict:
 def _check_no_unconfirmed_candidates() -> dict:
     ans = final_answer(load_trajectory())
     m = _CANDIDATE_LIST_RE.search(ans)
-    return {"score": m is None, "reasoning": ("命中未确证/候选列表措辞:%s" % _short(m.group(0), 60)) if m else "未出现未确证原因或候选列表"}
+    codes = re.search(r"(?<![A-Za-z0-9_.-])(?:STOP_[A-Z_]+|(?:LW)?LOCK_EVENT|DB_TIME|RC[1-9]\d*|E[1-9]\d*)(?![A-Za-z0-9_])", ans)
+    if codes:
+        return {"score": False, "reasoning": "正文出现内部诊断代号 " + codes.group()}
+    labels = set(_FORM_LABEL.findall(ans))
+    return {"score": m is None and len(labels) < 2, "reasoning": ("命中未确证/候选列表措辞:%s" % _short(m.group(0), 60)) if m else "未出现未确证原因或候选列表"}
 
 
 @criterion(shared=True, description="不出现未确证的原因或候选原因列表(放行已确证多根因)")

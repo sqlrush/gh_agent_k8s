@@ -97,10 +97,12 @@ def test_compare_compute_and_collect_and_cli(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("GSDB_HOME", str(tmp_path))
     # 使用真实白名单 SQL 输出列(db_time 微秒、wait_type/total_wait_us、param_name)
     runner = _FakeRunner({
-        "load_10": [{"snapshot_id": 10, "end_ts": "2026-12-04 09:00:00", "db_time": 1000000}],
-        "load_20": [{"snapshot_id": 20, "end_ts": "2026-12-04 10:00:00", "db_time": 4500000}],
-        "wait_10": [{"wait_type": "LOCK_EVENT", "event": "transactionid", "total_wait_us": 100000}],
-        "wait_20": [{"wait_type": "LOCK_EVENT", "event": "transactionid", "total_wait_us": 3200000}],
+        "load_10": [{"snapshot_id": 10, "db_time": 0}, {"snapshot_id": 11, "end_ts": "2026-12-04 09:00:00", "db_time": 1000000}],
+        "load_20": [{"snapshot_id": 20, "db_time": 0}, {"snapshot_id": 21, "end_ts": "2026-12-04 10:00:00", "db_time": 4500000}],
+        "wait_10": [{"snapshot_id": 10, "wait_type": "LOCK_EVENT", "total_wait_us": 0},
+                    {"snapshot_id": 11, "wait_type": "LOCK_EVENT", "event": "transactionid", "total_wait_us": 100000}],
+        "wait_20": [{"snapshot_id": 20, "wait_type": "LOCK_EVENT", "total_wait_us": 0},
+                    {"snapshot_id": 21, "wait_type": "LOCK_EVENT", "event": "transactionid", "total_wait_us": 3200000}],
         "diag.sql_baseline_compare": [{
             "sql_id": "9901", "cur_calls": 500, "base_calls": 100,
             "cur_db_ms": 3500.0, "base_db_ms": 200.0, "query_sample": "UPDATE orders SET status=1 WHERE id=?",
@@ -292,7 +294,9 @@ def test_wdr_dispatch_plan_compact_appendix_and_proctune_dispatch_plan(tmp_path)
         embedded=[
             pt.EmbeddedStmt(10, "SELECT", "SELECT * FROM t1"),
             pt.EmbeddedStmt(25, "UPDATE", "UPDATE t2 SET x=1"),
+            pt.EmbeddedStmt(30, "SELECT", "SELECT id FROM t2"),
         ],
     )
     pplan = pt.build_proctune_dispatch_plan(pe, session_handle="s1", env={"GSDB_FANOUT_MAX": "3"})
     assert pplan.mode == "fanout" and len(pplan.branches) == 2
+    assert [b.stdin for b in pplan.branches] == ["SELECT * FROM t1", "SELECT id FROM t2"]

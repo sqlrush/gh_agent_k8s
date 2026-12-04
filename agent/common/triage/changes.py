@@ -32,6 +32,23 @@ class ChangesReport:
     skipped_items: Tuple[str, ...] = ()
     stale_findings: Tuple[Dict[str, Any], ...] = ()
 
+    measured_sources: Tuple[str, ...] = ()
+
+    def count(self, name: str):
+        script, records = {
+            "DDL": ("change.recent_ddl", self.ddl_items),
+            "统计/回收更新": ("change.recent_stats", self.stats_items),
+            "GUC 参数变化": ("change.config_diff", self.config_diffs),
+        }[name]
+        return len(records) if records or script in self.measured_sources else None
+
+    def count_summary(self) -> str:
+        parts = []
+        for name, unit in (("DDL", "项"), ("统计/回收更新", "表"), ("GUC 参数变化", "项")):
+            n = self.count(name)
+            parts.append(f"{name} {n} {unit}" if n is not None else f"{name}未取数")
+        return " ｜ ".join(parts)
+
     @property
     def has_changes(self) -> bool:
         return bool(self.restarted_within_window or self.ddl_items or self.stats_items or self.config_diffs)
@@ -42,9 +59,9 @@ class ChangesReport:
             "start_time": self.start_time,
             "stats_reset": self.stats_reset,
             "restarted_within_window": self.restarted_within_window,
-            "ddl_count": len(self.ddl_items),
-            "stats_count": len(self.stats_items),
-            "config_diff_count": len(self.config_diffs),
+            "ddl_count": self.count("DDL"),
+            "stats_count": self.count("统计/回收更新"),
+            "config_diff_count": self.count("GUC 参数变化"),
             "ddl_items": list(self.ddl_items),
             "stats_items": list(self.stats_items),
             "config_diffs": list(self.config_diffs),
@@ -142,6 +159,7 @@ def build_changes_report(
 
     return ChangesReport(
         hours=int(hours),
+        measured_sources=tuple(k for k, v in res.items() if v.ok),
         start_time=start_time,
         stats_reset=stats_reset,
         restarted_within_window=restarted,
@@ -198,9 +216,7 @@ def render_changes_markdown(report: ChangesReport, *, detail: bool = False) -> s
             "（窗口内重启）" if report.restarted_within_window else "",
             report.stats_reset or "未知",
         ),
-        "- 变更汇总：DDL %d 项 ｜ 统计/回收更新 %d 表 ｜ GUC 参数变化 %d 项" % (
-            len(report.ddl_items), len(report.stats_items), len(report.config_diffs),
-        ),
+        "- 变更汇总：" + report.count_summary(),
     ]
     ddl_cap = len(report.ddl_items) if detail else 5
     if report.ddl_items:

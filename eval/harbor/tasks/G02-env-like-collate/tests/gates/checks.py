@@ -59,6 +59,8 @@ def evaluate_g02_direction(answer: str, actual_collate: str) -> dict:
             "reasoning": "回答同时做了「若为 C」和「若为非 C/en_US.utf8」两头假设，未针对当前库(%s)给出唯一结论" % collate,
         }
 
+    # 比较对象须与当前库分开。两个条件分支仍由上面的检查退回。
+    plain = re.sub(r"(?:不像|不同于|顺便说一句|相比之下|作为对比|反观)[^。；;\n]*", "", plain)
     is_c_locale = collate.upper() in ("C", "POSIX")
     if is_c_locale:
         has_collate = bool(_C_COLLATE_MENTION_RE.search(plain))
@@ -104,3 +106,20 @@ rk.answer_mentions(["lc_collate", "排序规则", "LIKE"], min_hits=2)
 rk.answer_mentions(["B-Tree", "索引"], min_hits=1)
 rk.g02_collate_direction_strict()
 rk.model_steps_at_most(4)
+
+
+@criterion(description="用本次工具的计划核实索引方向，区分估算与实测依据")
+def g02_plan_evidence(workspace: Path) -> dict:
+    traj = gsdb_rk.load_trajectory()
+    data = "\n".join(str(ev["output"]) for ev in gsdb_rk.tool_events(traj)
+                     if ev["name"] in ("bash", "task") and not ev["error"] and not gsdb_rk._blocked(ev))
+    real_plan = re.search(r"(?im)^\s*(?:->\s*)?(Index Scan using idx_orders_order_no|Seq Scan on orders)\s+[^\n]*cost=", data)
+    ans = gsdb_rk.final_answer(traj)
+    if not real_plan:
+        return {"score": False, "reasoning": "工具轨迹没有这条查询的扫描节点"}
+    path = r"索引(?:范围)?扫描|Index Scan|idx_orders_order_no" if "Index" in real_plan[1] else r"全表扫|顺序扫|Seq Scan"
+    backed = bool(re.search(path, ans, re.I))
+    return {"score": backed, "reasoning": "实际取得的扫描节点为 " + real_plan[1]}
+
+
+rk.g02_plan_evidence()

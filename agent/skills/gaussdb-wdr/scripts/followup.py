@@ -1,7 +1,7 @@
 """下一步要查什么 —— 给**模型**执行的计划，不进用户看的报告。
 
 **为什么不能写进报告（上一版就是这么错的）。** 本 skill 的硬性要求是「最终报告 =
-`wdr.py render` 的原样输出，逐字呈现给用户」。把 `python3 ../gaussdb-explain/scripts/explain.py
+`wdr.py render` 的原样输出，逐字呈现给用户」。把 `python3 $GSDB_SKILLS_DIR/gaussdb-explain/scripts/explain.py
 --sql-id 4198238080` 写进报告，等于把一行 shell 命令贴进聊天窗口让用户自己去跑 ——
 用户要的是执行计划本身，不是取执行计划的命令。而且报告既然是「最终输出」，
 模型渲染完就收工了，那几条命令**一条都不会被执行**：两头落空。
@@ -50,12 +50,12 @@ class Step(NamedTuple):
 _PLAN: Dict[str, Tuple[str, List[str], bool]] = {
     "WDR_TOPSQL_CPU_HEAVY": (
         "这条在真干活（CPU 占主导），要看它的执行计划慢在哪一步",
-        ["python3 ../gaussdb-explain/scripts/explain.py --sql-id {sql_id}",
-         "python3 ../gaussdb-sqltune/scripts/sqltune.py {sql_id}"],
+        ["python3 $GSDB_SKILLS_DIR/gaussdb-explain/scripts/explain.py --sql-id {sql_id}",
+         "python3 $GSDB_SKILLS_DIR/gaussdb-sqltune/scripts/sqltune.py {sql_id}"],
         False),
     "WDR_TOPSQL_LOW_CPU": (
         "这条在等（CPU 近零），要查谁挡着它；**不要**去调它的执行计划",
-        ["python3 ../gaussdb-lockwait/scripts/lockwait.py"],
+        ["python3 $GSDB_SKILLS_DIR/gaussdb-lockwait/scripts/lockwait.py"],
         True),
     # 等待类倾斜是实例级指标,要追到业务(2026-11-05:站在应用 / 运维 DBA 角度)。原先发 waitevent,
     # 它同样只到等待事件、给不出 SQL 与会话,是死胡同:元凶请求在本报告的 Top SQL 里按等待类找。
@@ -67,12 +67,12 @@ _PLAN: Dict[str, Tuple[str, List[str], bool]] = {
         "等待集中在某一类，这是实例级指标：先在本报告 Top SQL 里按等待类找元凶请求（IO → 物理读冠军；"
         "LOCK → CPU 近零而耗时高的被阻塞语句），锁类再回看这段时间谁持锁"
         "（只读已落表的活跃会话采样，最近还没落表的那段看不到，照脚本的说明写）",
-        ["python3 ../gaussdb-lockwait/scripts/lockwait.py --from '{begin_ts}' --to '{end_ts}'"],
+        ["python3 $GSDB_SKILLS_DIR/gaussdb-lockwait/scripts/lockwait.py --from '{begin_ts}' --to '{end_ts}'"],
         False),
     "WDR_DBTIME_WAIT_HEAVY": (
         "时间主要花在等待上，不是 CPU 不够：先在本报告 Top SQL 里找 CPU 近零而耗时高的语句（它们在等），"
         "锁类再回看这段时间谁挡着它们（只读已落表的活跃会话采样，最近还没落表的那段看不到，照脚本的说明写）",
-        ["python3 ../gaussdb-lockwait/scripts/lockwait.py --from '{begin_ts}' --to '{end_ts}'"],
+        ["python3 $GSDB_SKILLS_DIR/gaussdb-lockwait/scripts/lockwait.py --from '{begin_ts}' --to '{end_ts}'"],
         False),
     # **死锁不发 lockwait 当"看死锁对"的手段。** lockwait 是在 Python 里对
     # pg_thread_wait_status 的边做环检测 —— 它只能抓**正在发生**的环,而 og5 的
@@ -87,7 +87,7 @@ _PLAN: Dict[str, Tuple[str, List[str], bool]] = {
         False),
     "WDR_TEMP_SPILL": (
         "临时文件溢出，要定位落盘的语句：先改 SQL（加过滤、分页、用索引免大排序），确有必要时只对这条 SQL 的会话级调大 work_mem",
-        ["python3 ../gaussdb-sqltune/scripts/sqltune.py {sql_id}"],
+        ["python3 $GSDB_SKILLS_DIR/gaussdb-sqltune/scripts/sqltune.py {sql_id}"],
         False),
 }
 
@@ -99,9 +99,9 @@ _LOOK_INSTEAD: Dict[str, str] = {}
 # WDR 根本不覆盖的两件事，**每次都要查**：不查就等于让用户以为已经查全了。
 _ALWAYS: List[Tuple[str, str, bool]] = [
     ("WDR 不覆盖膨胀与回收水位（死元组、autovacuum 追不追得上、回收被谁卡住）",
-     "python3 ../gaussdb-vacuum/scripts/vacuum.py", True),
+     "python3 $GSDB_SKILLS_DIR/gaussdb-vacuum/scripts/vacuum.py", True),
     ("WDR 只统计**已完成**的执行；一直没跑完的 SQL 在这里一行都没有",
-     "python3 ../gaussdb-health/scripts/health.py --include slowsql", True),
+     "python3 $GSDB_SKILLS_DIR/gaussdb-health/scripts/health.py --include slowsql", True),
 ]
 
 
@@ -224,7 +224,7 @@ _MANUAL = {
         "只在**数据库日志**里。本工具读不到日志文件（需 initial account 权限）——"
         "告诉用户：到 `$PGDATA/pg_log/` 下找本窗口时间段的日志，"
         "`grep -A 12 'deadlock detected'`，紧随其后的 DETAIL 段就是完整的环，**把结果贴回对话里**。"
-        "贴过来之后交给 `python3 ../gaussdb-lockwait/scripts/lockwait.py --deadlock-log -`"
+        "贴过来之后交给 `python3 $GSDB_SKILLS_DIR/gaussdb-lockwait/scripts/lockwait.py --deadlock-log -`"
         "（日志段从标准输入给，不连库），它会逐个解析出环、各自的语句与牺牲者，按模式归类并给出改法。"
         "用户贴之前，从 Top SQL 反推候选语句时**必须标明是候选、不是证据**。"),
 }
@@ -259,7 +259,7 @@ def _stale_note(stale_s: Optional[float]) -> str:
 
 # Top SQL 表里文本被截断的(2026-12-01 v1.5.6,Harbor A12:截断的文本被按列名猜成不存在的表)。
 # 证据包里已给全文的,只提醒照全文说;证据包里也放不全的,先用 gaussdb-sqlfetch 按 sql_id 取全文。
-_FETCH_CMD = "python3 ../gaussdb-sqlfetch/scripts/sqlfetch.py {sql_id}"
+_FETCH_CMD = "python3 $GSDB_SKILLS_DIR/gaussdb-sqlfetch/scripts/sqlfetch.py {sql_id}"
 _FETCH_WHY = ("Top SQL 表里这条的文本被截断、证据包里也放不全：先用 gaussdb-sqlfetch 取全文，再解释它做什么"
               "（不要按看得到的列名猜表）")
 _CUT_NOTE = ("Top SQL 表里 sql_id %s 的文本被截断，全文在证据包「表里截断了的 SQL 全文」里：照全文解释它做什么，"

@@ -664,6 +664,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("sql_id", nargs="?", help="unique_sql_id (integer, may be negative)")
     ap.add_argument("-c", "--conn", default="", help="连接名（省略则用 gaussdb-login 建立的会话）")
     cli.add_session_arg(ap)
+    ap.add_argument("--ledger", help="将本次计划与索引实测记入同实例的主诊台账")
     ap.add_argument("--sql-stdin", action="store_true", help="read SQL text from stdin")
     ap.add_argument("--bind", action="append", default=[],
                     help="bind value for placeholder (repeatable, positional order)")
@@ -744,6 +745,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         payload = _to_jsonable(tr)
         payload["conn"] = common.config.resolved_name(args.conn)   # 归实例目录、大盘显示是哪个库
+        if args.ledger:
+            from ledger_evidence import record_plan
+            payload["evidence_id"] = record_plan(args.ledger, common.config.resolve(args.conn), tr.evidence)
+            if args.format != "json":
+                print("本次计划证据：[%s]" % payload["evidence_id"])
         if args.format == "json":
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
@@ -769,7 +775,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     # DBError），skill 只认这一个类型；common.DBError 仍要留着 —— 会话那条口子
     # 不经过 runner，报的还是原始的 DBError。
     # ColumnError / ParamError 刻意不接：那是脚本定义缺陷，必须响亮失败。
-    except (ValueError, KeyError, common.DBError, access.QueryError) as exc:
+    except (ValueError, KeyError, OSError, common.DBError, access.QueryError) as exc:
         conn = exec_db.routed(args.conn) if exec_db.object_missing(str(exc)) else None
         if conn is not None and has_id:
             # 目标库与取数库不同:按 SQL 历史里的真实执行计划出分析(行方「部分 SQL 无法调优」);取不到再报原因

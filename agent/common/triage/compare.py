@@ -18,14 +18,14 @@ from . import sql_delta as tsql
 DEFAULT_COMPARE_TIMEOUT_S = 10.0
 
 
-def _flt(row: Mapping[str, Any], *keys: str) -> float:
+def _flt(row: Mapping[str, Any], *keys: str) -> Optional[float]:
     for k in keys:
         if k in row and row[k] not in (None, ""):
             try:
                 return float(row[k])
             except (TypeError, ValueError):
                 continue
-    return 0.0
+    return None
 
 
 @dataclass(frozen=True)
@@ -50,9 +50,9 @@ class WaitDelta:
 class CompareReport:
     cur_window: Tuple[int, int]
     base_window: Tuple[int, int]
-    cur_db_time_ms: float
-    base_db_time_ms: float
-    db_time_delta_ms: float
+    cur_db_time_ms: Optional[float]
+    base_db_time_ms: Optional[float]
+    db_time_delta_ms: Optional[float]
     db_time_ratio: Optional[float]
     wait_deltas: Tuple[WaitDelta, ...] = ()
     sql_deltas: Tuple[tsql.SqlDeltaItem, ...] = ()
@@ -64,9 +64,9 @@ class CompareReport:
         return {
             "cur_window": list(self.cur_window),
             "base_window": list(self.base_window),
-            "cur_db_time_ms": round(self.cur_db_time_ms, 2),
-            "base_db_time_ms": round(self.base_db_time_ms, 2),
-            "db_time_delta_ms": round(self.db_time_delta_ms, 2),
+            "cur_db_time_ms": self.cur_db_time_ms,
+            "base_db_time_ms": self.base_db_time_ms,
+            "db_time_delta_ms": self.db_time_delta_ms,
             "db_time_ratio": round(self.db_time_ratio, 2) if self.db_time_ratio is not None else None,
             "wait_deltas": [w.to_dict() for w in self.wait_deltas],
             "sql_deltas": [s.to_dict() for s in self.sql_deltas],
@@ -76,26 +76,17 @@ class CompareReport:
         }
 
 
-def _sum_db_time_ms(series_rows: Sequence[Mapping[str, Any]]) -> float:
-    """计算窗口内 DB time 增量(ms):对齐 env.wdr_load_series 的累计 db_time(微秒),兼容预计算 ms 字段。"""
+def _sum_db_time_ms(series_rows: Sequence[Mapping[str, Any]]) -> Optional[float]:
+    """累计量需要两个有效端点；缺测、计数器重置时不计算差值。"""
     if not series_rows:
-        return 0.0
-    # 兼容直接传入预计算毫秒增量的测试/旧调用方
+        return None
     if any("db_time_ms" in r or "db_time_delta_ms" in r for r in series_rows):
-        total = 0.0
-        for r in series_rows:
-            val = _flt(r, "db_time_ms", "db_time_delta_ms")
-            if val > 0:
-                total += val
-        return round(total, 2)
-    # 真实 env.wdr_load_series 返回按 snapshot_id 升序的累计 db_time(微秒)
-    cum_us = [_flt(r, "db_time") for r in series_rows if r.get("db_time") not in (None, "")]
-    if not cum_us:
-        return 0.0
-    if len(cum_us) == 1:
-        return round(max(0.0, cum_us[0]) / 1000.0, 2)
-    delta_us = sum(max(0.0, cur - prev) for prev, cur in zip(cum_us[:-1], cum_us[1:]))
-    return round(delta_us / 1000.0, 2)
+        values = [_flt(r, "db_time_ms", "db_time_delta_ms") for r in series_rows]
+        return round(sum(values), 2) if all(v is not None and v >= 0 for v in values) else None
+    values = [_flt(r, "db_time") for r in series_rows]
+    if len(values) < 2 or any(v is None for v in values) or any(b < a for a, b in zip(values, values[1:])):
+        return None
+    return round((values[-1] - values[0]) / 1000, 2)
 
 
 def _agg_waits(rows: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
@@ -108,11 +99,13 @@ def _agg_waits(rows: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
             continue
         if "total_wait_us" in r or "wait_us" in r:
             us = _flt(r, "total_wait_us", "wait_us")
+            if us is None or us < 0:
+                continue
             snap = str(r.get("snapshot_id") or "")
             by_class_snaps.setdefault(cls, []).append((snap, us))
         else:
             ms = _flt(r, "wait_time_ms", "total_wait_time_ms", "wait_time")
-            if ms > 0:
+            if ms is not None and ms >= 0:
                 legacy_ms[cls] = legacy_ms.get(cls, 0.0) + ms
 
     out: Dict[str, float] = dict(legacy_ms)
@@ -128,11 +121,13 @@ def _agg_waits(rows: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
                     per_snap[s] = 0.0
                 per_snap[s] += us
             vals = [per_snap[s] for s in order]
-            delta_us = sum(max(0.0, b - a) for a, b in zip(vals[:-1], vals[1:]))
+            if any(b < a for a, b in zip(vals, vals[1:])):
+                continue
+            delta_us = vals[-1] - vals[0]
             ms = round(delta_us / 1000.0, 2)
         else:
-            ms = round(sum(max(0.0, us) for _, us in pts) / 1000.0, 2)
-        if ms > 0:
+            continue
+        if ms >= 0:
             out[cls] = round(out.get(cls, 0.0) + ms, 2)
     return out
 
@@ -152,15 +147,15 @@ def compute_compare(
     """纯函数计算故障窗口与基线窗口的 4 维差值与证据列表。"""
     cur_db = _sum_db_time_ms(cur_load_rows)
     base_db = _sum_db_time_ms(base_load_rows)
-    delta_db = cur_db - base_db
-    ratio_db = (cur_db / base_db) if base_db > 0 else None
+    delta_db = cur_db - base_db if cur_db is not None and base_db is not None else None
+    ratio_db = (cur_db / base_db) if cur_db is not None and base_db and base_db > 0 else None
 
     cur_w = _agg_waits(cur_wait_rows)
     base_w = _agg_waits(base_wait_rows)
-    all_cls = set(cur_w) | set(base_w)
+    all_cls = set(cur_w) & set(base_w)
     w_deltas: List[WaitDelta] = []
     for cls in all_cls:
-        c_ms, b_ms = cur_w.get(cls, 0.0), base_w.get(cls, 0.0)
+        c_ms, b_ms = cur_w[cls], base_w[cls]
         d_ms = c_ms - b_ms
         r_val = (c_ms / b_ms) if b_ms > 0 else None
         w_deltas.append(WaitDelta(wait_class=cls, cur_ms=c_ms, base_ms=b_ms, delta_ms=d_ms, ratio=r_val))
@@ -171,13 +166,14 @@ def compute_compare(
 
     evs: List[EvidenceItem] = []
     ratio_txt = ("（%.2fx）" % ratio_db) if ratio_db is not None else ""
-    evs.append(EvidenceItem(
-        id="", source="compare.load", kind="measured", category="time_model",
-        metric="db_time_delta_ms", value=round(delta_db, 1), baseline=round(base_db, 1),
-        summary="DB_TIME 故障段 %.1fms vs 基线段 %.1fms，变化 %+.1fms%s"
-        % (cur_db, base_db, delta_db, ratio_txt),
-        confirmed=True,
-    ))
+    if delta_db is not None:
+        evs.append(EvidenceItem(
+            id="", source="compare.load", kind="measured", category="time_model",
+            metric="db_time_delta_ms", value=round(delta_db, 1), baseline=round(base_db, 1),
+            summary="数据库总耗时：故障段 %.1fms vs 基线段 %.1fms，变化 %+.1fms%s"
+            % (cur_db, base_db, delta_db, ratio_txt),
+            confirmed=True,
+        ))
     if w_deltas and w_deltas[0].delta_ms > 0:
         top_w = w_deltas[0]
         evs.append(EvidenceItem(
@@ -274,8 +270,8 @@ def render_compare_markdown(report: CompareReport) -> str:
     lines = [
         "## 时段对比（故障快照 %d~%d vs 基线快照 %d~%d）"
         % (report.cur_window[0], report.cur_window[1], report.base_window[0], report.base_window[1]),
-        "- **时间模型差值**：DB_TIME %.1fms vs %.1fms（%+.1fms%s）"
-        % (report.cur_db_time_ms, report.base_db_time_ms, report.db_time_delta_ms, ratio_s),
+        (("- **数据库总耗时**：%.1fms vs %.1fms（%+.1fms%s）" % (report.cur_db_time_ms, report.base_db_time_ms,
+           report.db_time_delta_ms, ratio_s)) if report.db_time_delta_ms is not None else "- 时间模型差值缺少可比的完整快照"),
     ]
     if report.wait_deltas:
         top_w = report.wait_deltas[:3]
@@ -292,7 +288,7 @@ def render_compare_markdown(report: CompareReport) -> str:
         names = [str(r.get("param_name") or r.get("name") or r.get("param") or "?") for r in report.config_diffs[:5]]
         lines.append("- **快照间参数变更（%d 项）**：%s" % (len(report.config_diffs), "、".join(names)))
     else:
-        lines.append("- **快照间参数变更**：无变化")
+        lines.append("- **快照间参数变更**：本次未取得变更记录")
     if report.skipped_items:
         lines.append("- **单项降级**：%s" % "；".join(report.skipped_items[:2]))
     return "\n".join(lines).rstrip() + "\n"

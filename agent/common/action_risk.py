@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 LEVEL_LOW, LEVEL_MEDIUM, LEVEL_HIGH = "低", "中", "高"
 
@@ -52,14 +52,16 @@ class ActionRisk:
         }
 
 
-def _int(row: Mapping[str, Any], *keys: str, default: int = 0) -> int:
-    for k in keys:
-        if k in row and row[k] not in (None, ""):
-            try:
-                return int(float(str(row[k]).strip()))
-            except (TypeError, ValueError):
-                continue
-    return default
+def _number(row: Mapping[str, Any], *keys: str) -> Optional[float]:
+    import math
+    for key in keys:
+        try:
+            value = float(row[key])
+        except (KeyError, ValueError, TypeError):
+            continue
+        if math.isfinite(value) and value >= 0:
+            return value
+    return None
 
 
 def _fmt_bytes(n: int) -> str:
@@ -67,7 +69,7 @@ def _fmt_bytes(n: int) -> str:
         return "%.2f GB" % (n / _GIB)
     if n >= _MIB:
         return "%.1f MB" % (n / _MIB)
-    return "%d KB" % max(1, n // 1024)
+    return "%d B" % n if n < 1024 else "%.1f KB" % (n / 1024)
 
 
 def _fmt_duration_sec(sec: int) -> str:
@@ -78,72 +80,58 @@ def _fmt_duration_sec(sec: int) -> str:
     return "%.1f 小时" % (sec / 3600.0)
 
 
-def _float(row: Mapping[str, Any], *keys: str, default: float = 0.0) -> float:
-    for k in keys:
-        if k in row and row[k] not in (None, ""):
-            try:
-                return float(str(row[k]).strip())
-            except (TypeError, ValueError):
-                continue
-    return default
-
-
 def assess_terminate_session(row: Mapping[str, Any], *, is_system_session: bool = False) -> ActionRisk:
     """量化终止指定会话的回滚代价与阻塞解除影响(输入对齐 diag.xact_rollback_risk)。"""
-    xact_sec = _int(row, "xact_sec", "xact_age_s")
-    write_locks = _int(row, "write_locks")
-    held_locks = _int(row, "held_locks")
-    waiters = _int(row, "direct_waiters", "waiters")
-    if "used_mem_mb" in row and row["used_mem_mb"] not in (None, ""):
-        mem_mb = _float(row, "used_mem_mb")
-    elif "used_mem_kb" in row and row["used_mem_kb"] not in (None, ""):
-        mem_mb = _float(row, "used_mem_kb") / 1024.0
-    else:
-        mem_mb = 0.0
+    xact_sec = _number(row, "xact_sec", "xact_age_s")
+    write_locks = _number(row, "write_locks")
+    held_locks = _number(row, "held_locks")
+    waiters = _number(row, "direct_waiters", "waiters")
+    mem_mb = _number(row, "used_mem_mb")
+    mem_kb = _number(row, "used_mem_kb")
+    if mem_mb is None and mem_kb is not None:
+        mem_mb = mem_kb / 1024
     state = str(row.get("state") or "").strip().lower()
     usename = str(row.get("usename") or "").strip().lower()
     app_name = str(row.get("app_name") or "").strip()
 
     sys_sess = is_system_session or any(h in usename for h in _SYSTEM_USER_HINTS)
     notes: List[str] = []
-    if waiters > 0:
-        notes.append("终止后将解除 %d 个直接等待会话的阻塞" % waiters)
+    if waiters is not None and waiters > 0:
+        notes.append("本次观察到 %d 个直接等待会话，处置后复查阻塞链" % waiters)
     if state == "idle in transaction":
         notes.append("会话当前处于 idle in transaction，需同步排查应用侧连接池/外部调用")
     if app_name:
         notes.append("关联应用=%s" % app_name)
 
+    facts = []
+    if xact_sec is not None:
+        facts.append("事务持续 %s" % _fmt_duration_sec(xact_sec))
+    if write_locks is not None:
+        facts.append("持有 %d 个写锁" % write_locks)
+    if mem_mb is not None:
+        facts.append("会话内存 %.1f MB" % mem_mb)
+    rollback = "、".join(facts)
+    if rollback:
+        rollback += "。"
+    rollback += "断开前需由业务确认，未提交的修改将回滚。已修改的数据量和实际回滚耗时仍需核对"
+    est = "没有本事务的回滚用时记录"
     if sys_sess:
         level = LEVEL_HIGH
-        est = "不可预期"
-        rollback = "目标为系统/复制相关会话(%s)，直接终止可能导致备份或主备复制中断" % (usename or "system")
-        repl = "高：可能影响复制或运维任务"
-    elif write_locks >= 50 or xact_sec >= 1800 or mem_mb >= 1024.0:
+        repl = "目标账号可能承担系统或复制任务，断开前核对其用途"
+    elif (write_locks or 0) >= 50 or (xact_sec or 0) >= 1800 or (mem_mb or 0) >= 1024:
         level = LEVEL_HIGH
-        est = "数十秒至数分钟(视已修改数据量)"
-        rollback = (
-            "事务持续 %s、持有 %d 个写锁、内存 %.1f MB；强制终止会触发较大规模事务回滚，需应用侧确认"
-            % (_fmt_duration_sec(xact_sec), write_locks, mem_mb)
-        )
-        repl = "中：大规模回滚可能短暂增加备机 WAL 回放延迟"
-    elif write_locks > 0 or xact_sec >= 300:
+        repl = "需核对 WAL 产生量与主备回放延迟"
+    elif write_locks is None or xact_sec is None or write_locks > 0 or xact_sec >= 300:
         level = LEVEL_MEDIUM
-        est = "5–30 秒"
-        rollback = (
-            "事务持续 %s、持有 %d 个写锁(总持锁 %d)；未提交修改将回滚，需业务确认"
-            % (_fmt_duration_sec(xact_sec), write_locks, held_locks)
-        )
-        repl = "低：少量回滚 WAL"
+        repl = "复制影响需结合实际修改量和回放状态判断"
     else:
         level = LEVEL_LOW
-        est = "<5 秒"
-        rollback = "未检测到写锁且事务时长 %s，回滚代价低(仍需业务确认)" % _fmt_duration_sec(xact_sec)
-        repl = "无明显影响"
+        repl = "处置后复查回放状态"
 
     return ActionRisk(
         action_type="terminate_session",
         level=level,
-        lock_level="释放目标会话已持有的 %d 个锁" % held_locks,
+        lock_level=("释放目标会话已持有的 %d 个锁" % held_locks if held_locks is not None else "持锁数未取得"),
         est_duration=est,
         rollback_cost=rollback,
         replication_impact=repl,
@@ -152,28 +140,17 @@ def assess_terminate_session(row: Mapping[str, Any], *, is_system_session: bool 
     )
 
 
-def _ddl_duration_by_size(action: str, total_bytes: int) -> str:
-    if action == "analyze":
-        return "<5 秒" if total_bytes < 5 * _GIB else "5–30 秒"
-    if total_bytes < 100 * _MIB:
-        return "<10 秒"
-    if total_bytes < _GIB:
-        return "10 秒–2 分钟"
-    if total_bytes < 10 * _GIB:
-        return "2–15 分钟"
-    return ">15 分钟(建议变更窗口执行)"
-
-
 def assess_table_ddl(action: str, row: Mapping[str, Any], *, has_standby: bool = False) -> ActionRisk:
     """量化建索引/ANALYZE/VACUUM/ALTER 的锁级别、耗时与 WAL 复制放大(对齐 diag.table_impact)。"""
     act = str(action or "").strip().lower()
     lock_desc, lock_note, base_rank = _DDL_LOCK_TABLE.get(
         act, ("未知锁级别", "需人工确认该 DDL 锁级别", 1),
     )
-    total_bytes = _int(row, "total_bytes", "heap_bytes")
-    idx_cnt = _int(row, "index_cnt")
-    fk_in = _int(row, "fk_in_cnt")
-    fk_out = _int(row, "fk_out_cnt")
+    size = _number(row, "total_bytes", "heap_bytes")
+    total_bytes = size or 0
+    idx_cnt = _number(row, "index_cnt")
+    fk_in = _number(row, "fk_in_cnt")
+    fk_out = _number(row, "fk_out_cnt")
     table_name = str(row.get("table_name") or "").strip()
 
     rank = base_rank
@@ -185,11 +162,16 @@ def assess_table_ddl(action: str, row: Mapping[str, Any], *, has_standby: bool =
         rank = max(rank, 1)
 
     level = (LEVEL_LOW, LEVEL_MEDIUM, LEVEL_HIGH)[min(rank, 2)]
-    est = _ddl_duration_by_size(act, total_bytes)
+    est = "需在同规模测试表上实测耗时"
     notes: List[str] = [lock_note]
     if table_name:
-        notes.append("表=%s(体积 %s, 现有索引 %d 个)" % (table_name, _fmt_bytes(total_bytes), idx_cnt))
-    if fk_in + fk_out > 0:
+        facts = [table_name]
+        if size is not None:
+            facts.append("体积 %s" % _fmt_bytes(size))
+        if idx_cnt is not None:
+            facts.append("现有索引 %d 个" % idx_cnt)
+        notes.append("表=" + "，".join(facts))
+    if fk_in is not None and fk_out is not None and fk_in + fk_out > 0:
         notes.append("外键关联:入向 %d / 出向 %d(DDL 锁可能波及关联表)" % (fk_in, fk_out))
     if act == "create_index" and total_bytes >= 100 * _MIB:
         notes.append("优先评估改为 CREATE INDEX CONCURRENTLY 以避免 5 级锁阻塞写入")
@@ -200,7 +182,7 @@ def assess_table_ddl(action: str, row: Mapping[str, Any], *, has_standby: bool =
     elif wal_heavy:
         repl = "中：大表操作会产生较多 WAL，注意磁盘与归档空间"
     else:
-        repl = "低"
+        repl = "需核对实际写入量和回放状态"
 
     rollback = (
         "可取消(CREATE INDEX CONCURRENTLY 中断后需清理 INVALID 索引)"
@@ -238,7 +220,7 @@ def assess_guc_change(param_name: str, *, context: str = "sighup", scope: str = 
             action_type="guc_change",
             level=LEVEL_HIGH,
             lock_level="需重启数据库实例",
-            est_duration="变更窗口重启耗时(数分钟)",
+            est_duration="变更窗口内实测重启耗时",
             rollback_cost="需记录原值并在变更窗口二次重启回退",
             replication_impact="高：重启期间主备切换或短时不可用",
             peer_review_required=True,
@@ -248,7 +230,7 @@ def assess_guc_change(param_name: str, *, context: str = "sighup", scope: str = 
         action_type="guc_change",
         level=LEVEL_MEDIUM,
         lock_level="无表锁(全局参数重载)",
-        est_duration="<5 秒(gs_guc reload)",
+        est_duration="重载完成后复查实际生效值",
         rollback_cost="保留变更前取值，异常时执行 reload 回退",
         replication_impact="低：需确认主备参数一致性",
         peer_review_required=False,

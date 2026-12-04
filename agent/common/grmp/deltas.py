@@ -194,7 +194,7 @@ DELTAS: Tuple[Delta, ...] = (
               "env.version_probe", "env.wdr_coverage", "env.wdr_load_series",
               "lockwait.root_clues", "login.account_privs",
           ),
-          changed=(),
+          changed=("explain.plan_from_history", "wdr.plan_in_window"),
           routing=()),
 )
 

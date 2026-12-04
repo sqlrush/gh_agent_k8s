@@ -492,14 +492,16 @@ def build_proctune_dispatch_plan(
 ) -> tdispatch.DispatchPlan:
     """当存储过程含 ≥2 个独立热点嵌套 SQL 或动态子过程时生成受控并行调度计划(RULINGS 第三节 WP6)。"""
     branches: list = []
-    sess_arg = (" --session %s" % session_handle) if session_handle else ""
-    for idx, stmt in enumerate(pe.embedded[:3], 1):
+    sess_arg = ("--session", session_handle) if session_handle else ()
+    for idx, stmt in enumerate(pe.embedded, 1):
+        if not str(stmt.sql).lstrip().lower().startswith("select ") or len(branches) >= 3:
+            continue
         branches.append(tdispatch.DispatchBranch(
             id="P%d" % idx,
             hypothesis="分析第 %d 行 %s 热点语句执行计划" % (stmt.line, stmt.kind),
             skill="gaussdb-explain",
-            command="python3 $GSDB_SKILLS_DIR/gaussdb-explain/scripts/explain.py%s --sql -" % sess_arg,
-            args=(),
+            command="$GSDB_SKILLS_DIR/gaussdb-explain/scripts/explain.py",
+            args=sess_arg + ("--sql-stdin",), stdin=stmt.sql,
             question="第 %d 行 %s 是否存在全表扫/索引缺失" % (stmt.line, stmt.kind),
             est_seconds=22.0,
         ))
@@ -570,12 +572,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             else:
                 full_md = compat.report_line(runner) + proc_collect_report(pe)
                 if getattr(args, "summary", False):
-                    plan = build_proctune_dispatch_plan(pe)
+                    plan = build_proctune_dispatch_plan(pe, session_handle=args.session)
                     if plan.mode == "fanout":
-                        full_md += "\n调度计划：mode=fanout（并行上限 %d，可一步并发派发 gsdb-worker 验证 %d 条嵌套语句）\n" % (
-                            plan.max_parallel, len(plan.branches),
-                        )
-                    out = output_split.emit_split("gaussdb-proctune", full_md, {"proc": args.proc}).summary
+                        tasks = [tdispatch.branch_command(br, plan) for br in plan.branches]
+                        full_md = "调度计划：mode=fanout\n" + "\n".join(tasks) + "\n" + full_md
+                    detail = {"proc": args.proc, "markdown": full_md, "dispatch_plan": plan.to_dict()}
+                    out = output_split.emit_split("gaussdb-proctune", full_md, detail).summary
                 else:
                     out = full_md
         else:

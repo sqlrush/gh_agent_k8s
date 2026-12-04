@@ -209,7 +209,7 @@ def _collection_budget(ledger, timeout):
 def _skip_collection(args) -> int:
     message = "已到本次采集截止时间，请根据已有证据形成结论。"
     if getattr(args, "format", "json") == "json":
-        print(json.dumps({"ledger_file": args.ledger, "added_evidence": [], "risks": [],
+        print(json.dumps({"ledger_file": args.ledger, "added_evidence": [], "evidence": [], "risks": [],
                           "skipped": [message], "past_deadline": True}, ensure_ascii=False))
     else:
         print(message)
@@ -312,12 +312,20 @@ def _cmd_render(args: argparse.Namespace) -> int:
     except (OSError, ValueError, TypeError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
+    if getattr(args, "session", "") and ep_store.instance_key_for(gconfig.resolve("")) != ledger.instance_key:
+        print("所选会话与诊断台账属于不同实例", file=sys.stderr)
+        return 2
     if ledger.retry_count > MAX_RETRIES:
         return _degrade(ledger, (), "已用完修正机会")
     try:
         raw = _read_json_input(args.judgment)
         if not isinstance(raw, Mapping):
             raise ValueError("判断必须是 JSON 对象")
+        branches = raw.get("branch_results")
+        if branches is not None:
+            if not isinstance(branches, list) or any(not isinstance(b, dict) for b in branches):
+                raise ValueError("并行查证结果须为分支记录列表")
+            ledger, _ = update_ledger(args.ledger, ledger, lambda current: merge_branch_results(current, branches))
         judgment = StructuredJudgment.from_dict(raw)
     except OSError as exc:
         print("error: %s" % exc, file=sys.stderr)
@@ -366,6 +374,12 @@ def _return_judgment(args, ledger, violations):
         bumped.retry_count, attempts - bumped.retry_count)]
     for v in violations:
         lines.append("- [%s] %s: %s" % (v.rule, v.field, v.message))
+    lines.append("按退回项直接修改判断并再次 render；去掉缺乏现场依据的断言。可核对下列台账原文：")
+    for item in bumped.items:
+        if item.kind == "measured" and item.confirmed:
+            lines.append(f"[{item.id}] {item.summary[:210]}")
+        if sum(len(line) for line in lines) >= 1350:
+            break
     print("\n".join(lines), file=sys.stderr)
     return 2
 
@@ -508,20 +522,21 @@ def _cmd_emergency(args: argparse.Namespace) -> int:
     inc_path = _persist_incident(inst_key, incident_payload)
     elapsed = time.monotonic() - t0
 
-    lock_sum = tpack.analyze_lock_chain(results["lockwait"].rows)
+    lock_sum = tpack.analyze_lock_chain(results["lockwait"].rows, snap.rows)
     skipped = format_unavailable(list(results.values()))
     lines = [
         "## 应急止血快报（耗时 %.1fs）" % elapsed,
-        "- **留证文件**：`%s`（保全活跃/等锁会话 %d 条）" % (inc_path, len(snap.rows)),
+        "- **留证文件**：`%s`（%s）" % (inc_path, ("保全活跃/等锁会话 %d 条" % len(snap.rows)) if snap.ok else "会话采样未取到"),
     ]
     if lock_sum.root_sessions:
         root = lock_sum.root_sessions[0]
-        lines.append(
-            "- **阻塞源头**：根会话 pid=%s（下游受阻 %d 个，死锁环=%s）— 需人工评估终止会话前先核对回滚代价"
-            % (root.get("pid"), lock_sum.total_waiters, "是" if lock_sum.has_cycle else "否")
-        )
+        source = "，".join(str(x) for x in (root.get("app_name"), root.get("state")) if x)
+        lines.append("- **阻塞源头**：根会话 pid=%s%s（下游受阻 %d 个）— 需人工评估回滚代价" %
+                     (root["pid"], "，" + source if source else "", root["waiters"]))
+    elif results["lockwait"].ok:
+        lines.append("- **阻塞源头**：" + ("查到环形等待" if lock_sum.has_cycle else "当前未检测到阻塞链"))
     else:
-        lines.append("- **阻塞源头**：当前未检测到阻塞链")
+        lines.append("- **阻塞源头**：本次未取得阻塞链")
     if results["topsql"].rows:
         top0 = results["topsql"].rows[0]
         total_val = top0.get("total_sec") if top0.get("total_sec") not in (None, "") else top0.get("total_elapse_time", "-")
@@ -579,6 +594,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cf.add_argument("--timeout", type=float, default=None)
 
     p_rd = sub.add_parser("render", help="过五道硬校验证据门并输出自然语言写作素材")
+    cli.add_session_arg(p_rd)
     p_rd.add_argument("--ledger", required=True)
     p_rd.add_argument("--instance-key", default=None)
     p_rd.add_argument("--judgment", default="-", help="StructuredJudgment JSON 文件路径或 '-'")

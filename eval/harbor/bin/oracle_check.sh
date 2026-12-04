@@ -31,17 +31,19 @@ if [ "$KIND" = runtime ] && grep -qE 'service:[[:space:]]*db([[:space:],}]|$)' "
 fi
 EVAL_GRMP_TOKEN=$(openssl rand -hex 16); EVAL_DB_PASSWORD="Ev@l$(openssl rand -hex 8)Z9"
 export EVAL_GRMP_TOKEN EVAL_DB_PASSWORD
-if [ -r "$CRED_DIR/og5.env" ]; then
+if grep -q "service: main-og5" "$TD/environment/docker-compose.yaml" && [ -r "$CRED_DIR/og5.env" ]; then
   set -a; . "$CRED_DIR/og5.env"; set +a         # og5 题的 eval-init 与审计核对要用
 fi
 
-"$ROOT/bin/sync_lib.sh" >/dev/null
-PROJECT="oracle-$(echo "$TASK" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-')"
+if [ "${EVAL_SKIP_LIB_SYNC:-0}" != 1 ]; then "$ROOT/bin/sync_lib.sh" >/dev/null; fi
+PROJECT="v160-oracle-$(echo "$TASK" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-')-$$"
 WORK=$(mktemp -d)
 cleanup() {
   if [ "${KEEP:-0}" != 1 ]; then
-    docker compose -p "$PROJECT" --project-directory "$TD/environment" -f "$WORK/base.yaml" \
-      -f "$TD/environment/docker-compose.yaml" down -v >/dev/null 2>&1 || true
+    if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")" ] ||
+       [ -n "$(docker network ls -q --filter "label=com.docker.compose.project=$PROJECT")" ]; then
+      "${DC[@]}" down -v >/dev/null
+    fi
   else
     echo "保留环境:docker compose -p $PROJECT … down -v 自己拆"
   fi
@@ -73,14 +75,22 @@ done
 "${DC[@]}" cp "$ANSWER_FILE" "main:/oracle/answer.md" >/dev/null 2>&1
 "${DC[@]}" cp "$TD/tests" main:/oracle/tests >/dev/null 2>&1
 "${DC[@]}" exec -T -u root main chmod -R a+rX /oracle
+if [ "$TASK" = G02-env-like-collate ]; then
+  "${DC[@]}" exec -T db cat /tmp/g02-actual-plan.txt > "$WORK/oracle-plan.txt"
+  "${DC[@]}" cp "$WORK/oracle-plan.txt" main:/logs/agent/oracle-plan.txt >/dev/null
+fi
+solve_rc=0
 "${DC[@]}" exec -T "${EXEC_ENV[@]}" main python3 -I /oracle/oracle_run.py /oracle/solve.sh /oracle/answer.md \
-  /oracle/instruction.md /logs/agent/trajectory.json
+  /oracle/instruction.md /logs/agent/trajectory.json || solve_rc=$?
 
 # 标准解的轨迹留一份到 jobs/oracle/,看脚本实际输出用(jobs/ 不进仓库)
-mkdir -p "$ROOT/jobs/oracle"
+EVIDENCE_DIR=${EVAL_ORACLE_DIR:-$ROOT/jobs/oracle}
+mkdir -p "$EVIDENCE_DIR"
 _OG_TAG=""
 [ "$EVAL_OG_VERSION" != "5.0.3" ] && _OG_TAG="__og${EVAL_OG_VERSION}"
-"${DC[@]}" cp main:/logs/agent/trajectory.json "$ROOT/jobs/oracle/${TASK}__${VERSION}${_OG_TAG}.trajectory.json" >/dev/null 2>&1 || true
+"${DC[@]}" cp main:/logs/agent/trajectory.json "$EVIDENCE_DIR/${TASK}__${VERSION}${_OG_TAG}.trajectory.json" >/dev/null
+
+if [ "$solve_rc" -ne 0 ]; then exit "$solve_rc"; fi
 
 # 只跑程序化部分:把 gates/ 与 quality/ 的 checks.py(和 reward.toml)连同公共件放进一个临时目录,不带评委 toml
 "${DC[@]}" exec -T "${EXEC_ENV[@]}" main bash -c '
@@ -105,4 +115,5 @@ def walk(n, p):
     for comp in n.get(\"components\", []): walk(comp.get(\"detail\"), p + str(comp[\"name\"]) + \"/\")
 for k, v in d.items(): walk(v, k + \"/\")
 print(\"题目自检:\" + (\"通过(门槛与程序检查全过)\" if bad == 0 else \"有 %d 项没过\" % bad))
+raise SystemExit(1 if bad else 0)
 "'

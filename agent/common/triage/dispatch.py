@@ -10,10 +10,13 @@
 from __future__ import annotations
 
 import os
+import re
+import shlex
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from ..grmp.statement import is_read_only, split_statements
 from .budget import BRANCH_BUDGET_S, HARD_LIMIT_S, RENDER_DEADLINE_S, STOP_DB_NORMAL, STOP_EXPLAINED, StopDecision
 
 ENV_FANOUT_MAX = "GSDB_FANOUT_MAX"
@@ -36,6 +39,7 @@ class DispatchBranch:
     question: str
     est_seconds: float
     priority: int = 10
+    stdin: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -47,6 +51,7 @@ class DispatchBranch:
             "question": self.question,
             "est_seconds": round(self.est_seconds, 1),
             "priority": self.priority,
+            "stdin": self.stdin,
         }
 
 
@@ -81,6 +86,22 @@ class DispatchPlan:
         }
 
 
+def branch_command(branch: DispatchBranch, plan: DispatchPlan, ledger_path: str = "") -> str:
+    """命令与输入分别构造。分支只能运行当前计划指定的技能。"""
+    prefix = branch.command if branch.command.startswith("python3 ") else "python3 " + branch.command
+    args = list(branch.args)
+    if branch.skill == "gaussdb-sqltune" and ledger_path:
+        args.extend(("--ledger", ledger_path))
+    until = min(plan.started_at + plan.render_deadline_s, time.time() + plan.branch_timeout_s)
+    cmd = prefix + " " + shlex.join(args + ["--branch-deadline", str(int(until))])
+    if branch.stdin:
+        marker = "SQL"
+        while marker in branch.stdin.splitlines():
+            marker += "_"
+        cmd += " <<'%s'\n%s\n%s" % (marker, branch.stdin, marker)
+    return cmd
+
+
 def fanout_max(env: Optional[Mapping[str, str]] = None) -> int:
     """读取并发分支上限 GSDB_FANOUT_MAX(默认 3; 0=关闭; 超过 6 封顶 6)。"""
     raw = str((os.environ if env is None else env).get(ENV_FANOUT_MAX, "")).strip()
@@ -95,9 +116,22 @@ def fanout_max(env: Optional[Mapping[str, str]] = None) -> int:
     return min(val, MAX_FANOUT_CAP)
 
 
+def explicit_select(question: str) -> str:
+    """识别题述中引号内的原句，或位于末尾并以 SELECT 起始的单条语句。"""
+    quoted = re.search(r"`(SELECT\s+[^`]+)`", question, re.I)
+    bare = re.search(r"(?:^|[：:；;，,。\n])\s*(SELECT\s+[^；。\n]+?)\s*[。；]?\s*$", question, re.I)
+    match = quoted or bare
+    if not match:
+        return ""
+    sql = match[1].strip()
+    return sql if len(split_statements(sql)) == 1 and is_read_only(sql) else ""
+
+
 def infer_candidate_branches(
     *,
     session_handle: str = "",
+    query_text: str = "",
+    lock_already_observed: bool = False,
     dominant_wait_class: str = "",
     has_blocking_chain: bool = False,
     top_sql_ids: Sequence[str] = (),
@@ -146,6 +180,13 @@ def infer_candidate_branches(
             question="本地知识库是否有同版本/同系统先例或反向处置禁令？", est_seconds=12.0, priority=3,
         ))
         return tuple(branches)
+
+    # 若等待链已经解释更新卡顿，直接验证用户明确给出的独立查询。保留完整原句交给只读计划守卫。
+    explicit = explicit_select(query_text)
+    if explicit and lock_already_observed and not has_recent_changes:
+        return (DispatchBranch(id="B_SQL", hypothesis="核对用户指定查询的过滤与排序路径", skill="gaussdb-sqltune",
+                command="$GSDB_SKILLS_DIR/gaussdb-sqltune/scripts/sqltune.py", args=sess_arg + ("--sql-stdin",),
+                stdin=explicit, question="当前查询实际使用哪种扫描路径？", est_seconds=22.0),)
 
     if has_blocking_chain or dominant_wait_class == "LOCK_EVENT":
         branches.append(DispatchBranch(
@@ -236,7 +277,7 @@ def build_dispatch_plan(
 
     if stop is not None and stop.should_stop:
         if stop.code == STOP_EXPLAINED:
-            return _single("首诊包已证实单一主因(STOP_EXPLAINED)，直接收敛渲染")
+            return _single("首诊已解释所报告的现象，提交已确证的核心根因")
         if stop.code == STOP_DB_NORMAL:
             return _single("首诊包已确认数据库侧正常(STOP_DB_NORMAL)，无需并发扩展")
         return _single("已命中停止规则(%s)，不开启并发分支" % stop.code)

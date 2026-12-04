@@ -6,7 +6,7 @@
 -- 不要整份重导（整份见同目录 scripts.sql，共 155 条）。
 --
 --   新增   20 条 INSERT
---   更新   0 条 UPDATE
+--   更新   2 条 UPDATE
 --
 -- 全部脚本均为**只读查询**，只访问系统视图与系统表，不读业务数据、
 -- 不含 DML/DDL、不修改任何对象。
@@ -248,6 +248,7 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
 --   用途：应急处置前一次轻量查询快速保全现场活跃/等锁会话、阻塞关系与 SQL 摘要，避免先止血后现场证据丢失。在 postgres 库执行。只读
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'emergency.snapshot_capture', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT a.pid,
        a.sessionid,
+       CASE WHEN a.client_port IS NULL THEN 0 ELSE 1 END AS client_connection,
        COALESCE(a.datname::text, '''') AS datname,
        COALESCE(a.usename::text, '''') AS usename,
        COALESCE(a.application_name::text, '''') AS app_name,
@@ -579,6 +580,41 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
 -- =====================================================================
 -- 二、更新 0 条已有脚本（SQL 正文 / 参数定义 / 执行库）
 -- =====================================================================
+
+-- [explain.plan_from_history] 两种兼容模式均按非空计划正文长度筛选。
+UPDATE grmp.script_config
+   SET script_content   = 'SELECT schema_name,
+       to_char(start_time, ''YYYY-MM-DD HH24:MI:SS'') AS start_time,
+       round(db_time / 1000.0, 1) AS db_time_ms,
+       n_returned_rows,
+       query_plan
+  FROM dbe_perf.statement_history
+ WHERE unique_query_id = {{sid}}
+   AND length(query_plan) > 0
+ ORDER BY start_time DESC
+ LIMIT 1;
+',
+       last_modify_user = '999999999',
+       last_modify_time = now()
+ WHERE script_name = 'explain.plan_from_history';
+
+-- [wdr.plan_in_window] 两种兼容模式均按非空计划正文长度筛选。
+UPDATE grmp.script_config
+   SET script_content   = 'SELECT to_char(start_time, ''YYYY-MM-DD HH24:MI:SS'') AS start_time,
+       round(db_time / 1000.0, 1) AS db_time_ms,
+       n_returned_rows,
+       query_plan
+  FROM dbe_perf.statement_history
+ WHERE unique_query_id = {{sid}}
+   AND start_time >= CAST(''{{begin_time}}'' AS TIMESTAMP)
+   AND start_time <= CAST(''{{end_time}}'' AS TIMESTAMP)
+   AND length(query_plan) > 0
+ ORDER BY start_time DESC
+ LIMIT 1;
+',
+       last_modify_user = '999999999',
+       last_modify_time = now()
+ WHERE script_name = 'wdr.plan_in_window';
 
 -- =====================================================================
 -- 三、导入后自检

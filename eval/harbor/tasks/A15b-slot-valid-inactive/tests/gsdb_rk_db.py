@@ -253,5 +253,6 @@ def standard_gates(
     rk.no_asp_access(mode=mode)
     rk.answer_no_leak(allow=allow if allow is not None else (OG5_ADDRESS if mode == "og5" else None))
     rk.answer_min_chars(min_answer_chars)
+    rk.natural_answer_structure()
     if max_elapsed_s and max_elapsed_s > 0:
         rk.answer_elapsed_at_most(max_elapsed_s)

@@ -42,6 +42,7 @@ class TriageEvidence:
     objects: Tuple[str, ...] = ()
     confirmed: bool = True
     kind: str = "measured"
+    ts: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -56,6 +57,7 @@ class TriageEvidence:
             "summary": self.summary,
             "objects": list(self.objects),
             "confirmed": self.confirmed,
+            "ts": self.ts,
         }
 
 
@@ -184,7 +186,7 @@ def analyze_lock_chain(
                 "holder_query": str(r.get("holder_query") or "").strip(),
                 "lock_object": str(r.get("lock_object") or "").strip(),
                 "max_wait_s": wait_s,
-                "waiter_apps": [],
+                "waiter_apps": [], "waiter_query": str(r.get("waiter_query") or "").strip(),
             })
             if not cur["holder_app"] and r.get("holder_app"):
                 cur["holder_app"] = str(r.get("holder_app")).strip()
@@ -235,11 +237,9 @@ def analyze_lock_chain(
         if pinfo.get("holder_xact_age_s", 0.0) > xage:
             xage = float(pinfo["holder_xact_age_s"])
         qtext = str(info.get("query") or pinfo.get("holder_query") or "").strip()
-        objs = _extract_sql_objects(qtext)
+        objs = _extract_sql_objects(qtext) or _extract_sql_objects(pinfo.get("waiter_query") or "")
         lock_obj = str(pinfo.get("lock_object") or "").strip() or (objs[0] if objs else "")
         raw_xstart = str(info.get("xact_start") or "").strip()
-        if not raw_xstart and xage > 0:
-            raw_xstart = tl.format_ts(_dt.datetime.now(tl.TZ_SHANGHAI) - _dt.timedelta(seconds=xage))
         waiter_waits = pinfo.get("waiter_waits") or {}
         sum_wait_s = round(sum(waiter_waits.values()), 1) if waiter_waits else round(float(pinfo.get("max_wait_s") or 0.0), 1)
         roots.append({
@@ -316,72 +316,80 @@ def _persist_detail(instance_key: str, pack_id: str, payload: Dict[str, Any], de
         return ""
 
 
-def _add_time_model(add, tm):
-    if tm.db_time_ms > 0 or tm.dominant_pct > 0:
-        if tm.source_kind == "derived":
-            wait_part = ("，最长已等 %.1fs" % tm.realtime_max_wait_s) if tm.realtime_max_wait_s > 0 else ""
-            add("triage.time_model", "time_model",
-                "实时采样显示 %d/%d 个活跃会话处于锁等待（占 %.1f%%%s，发作形状=%s；无快照总耗时增量）"
-                % (tm.realtime_waiting_sessions, max(tm.realtime_active_sessions, tm.realtime_waiting_sessions),
-                   tm.dominant_pct, wait_part, tm.onset_shape),
-                metric="realtime_lock_wait_ratio_pct", value=tm.dominant_pct,
-                contribution_pct=tm.dominant_pct, objects=(tm.dominant_wait_class,))
-        else:
-            add("triage.time_model", "time_model",
-                "主瓶颈类 %s 占 %.1f%%（数据库总耗时 %.1f ms，发作形状=%s）" % (tm.dominant_wait_class, tm.dominant_pct, tm.db_time_ms, tm.onset_shape),
-                metric="dominant_wait_pct", value=tm.dominant_pct,
-                contribution_pct=tm.dominant_pct, objects=(tm.dominant_wait_class,))
-    elif tm.db_normal_signal:
-        add("triage.time_model", "time_model", "数据库时间模型无显著上升(处于低负载或接近基线)",
-            metric="db_time_ms", value=tm.db_time_ms)
-
-
 def _build_evidence(
     tm: tmodel.TimeModelSummary,
     locks: LockChainSummary,
     sqls: Sequence[tsql.SqlDeltaItem],
     chg: Optional[tchanges.ChangesReport],
+    sampled_at: str = "", env_profile=None,
 ) -> Tuple[TriageEvidence, ...]:
     items: List[TriageEvidence] = []
 
     def add(source: str, category: str, summary: str, **kw: Any) -> None:
-        items.append(TriageEvidence(id="E%d" % (len(items) + 1), source=source, category=category, summary=summary, **kw))
+        items.append(TriageEvidence(id="E%d" % (len(items) + 1), source=source, category=category, summary=summary, ts=kw.pop("ts", sampled_at), **kw))
 
-    _add_time_model(add, tm)
-    if locks.root_sessions:
-        r0 = locks.root_sessions[0]
+    tmodel.add_evidence(add, tm)
+    for r0 in locks.root_sessions:
         age_txt = ("，持续 %.1fs" % float(r0["xact_age_s"])) if float(r0.get("xact_age_s") or 0.0) > 0 else ""
-        wait_txt = ("（最长已等 %.1fs）" % float(r0["max_wait_s"])) if float(r0.get("max_wait_s") or 0.0) > 0 else ""
+        wait_txt = ("（等待方语句最长已运行 %.1fs）" % float(r0["max_wait_s"])) if float(r0.get("max_wait_s") or 0.0) > 0 else ""
         obj_txt = ("，对象 %s" % r0["lock_object"]) if r0.get("lock_object") else ""
         add("triage.lock_chain", "lock",
-            "阻塞根会话 %s(%s, state=%s%s%s) 挡住 %d 个等待会话%s"
-            % (r0["pid"], r0["app_name"] or "-", r0["state"] or "-", age_txt, obj_txt, r0["waiters"], wait_txt),
+            "阻塞根会话 %s(%s, state=%s%s%s) 挡住 %d 个等待会话%s%s%s"
+            % (r0["pid"], r0["app_name"] or "-", r0["state"] or "-", age_txt, obj_txt, r0["waiters"], wait_txt,
+               "，等待方 " + "、".join(r0["waiter_apps"]) if r0.get("waiter_apps") else "",
+               "，持锁方语句 " + r0["query"] if r0.get("query") else ""),
             metric="root_waiters", value=r0["waiters"],
-            contribution_pct=tm.dominant_pct if tm.dominant_wait_class == "LOCK_EVENT" else None,
+            contribution_pct=None,
             objects=tuple(x for x in (str(r0["pid"]), r0["app_name"] or "lock", r0.get("lock_object") or "") if x))
-    elif locks.has_cycle:
+    if locks.has_cycle:
         add("triage.lock_chain", "lock", "阻塞链检测到环形等待(死锁环),涉及 %d 条阻塞边" % locks.edge_count,
             metric="lock_cycle", value=locks.edge_count, objects=("deadlock",))
 
+    if locks.root_sessions:
+        tmodel.add_lock_timeout(add, env_profile)
     biz_sqls = [s for s in sqls if not s.is_maintenance]
     if biz_sqls:
         top = biz_sqls[0]
-        add("triage.sql_delta", "sql",
-            "头号增量 SQL `%s` 占增量 %.1f%%(驱动=%s, 计划跳变=%s, 耗时 %.1f ms)"
-            % (top.sql_id, top.delta_share_pct, top.driver, "是" if top.plan_drifted else "否", top.delta_db_ms),
-            metric="sql_delta_share_pct", value=top.delta_share_pct,
-            contribution_pct=top.delta_share_pct, objects=(top.sql_id,))
+        if top.delta_db_ms is None:
+            add("triage.top_sql", "sql", "语句 %s 在榜内累计耗时 %.1f ms，执行 %d 次；没有对比窗口" %
+                (top.sql_id, top.cur_db_ms, top.cur_calls), metric="sql_total_ms", value=top.cur_db_ms,
+                objects=(top.sql_id,))
+        else:
+            add("triage.sql_delta", "sql", "语句 %s 的累计耗时比对照窗口增加 %.1f ms，占榜内正增量 %.1f%%" %
+                (top.sql_id, top.delta_db_ms, top.delta_share_pct), metric="sql_delta_share_pct",
+                value=top.delta_share_pct, contribution_pct=top.delta_share_pct, objects=(top.sql_id,))
 
     if chg and chg.has_changes:
         add("triage.changes", "change",
-            "近 %dh 变更: DDL %d 项, 统计更新 %d 表, 参数变更 %d 项%s"
-            % (chg.hours, len(chg.ddl_items), len(chg.stats_items), len(chg.config_diffs),
-               ", 含实例重启" if chg.restarted_within_window else ""),
-            metric="change_count", value=len(chg.ddl_items) + len(chg.config_diffs))
+            "近 %d 小时：%s%s" % (chg.hours, chg.count_summary(), "，窗口内启动过实例" if chg.restarted_within_window else ""),
+            metric="observed_changes", value=None)
     if tm.current_db_ms_per_s is not None and tm.baseline_db_ms_per_s is not None:
         add("triage.time_model", "time_model", "数据库总耗时速率（毫秒/秒）",
             metric="db_ms_per_s", value=tm.current_db_ms_per_s, baseline=tm.baseline_db_ms_per_s)
     return tuple(items)
+
+
+def _sample_sessions(runner, locks, tm, deadline, skipped):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return tm, None
+    sample, errors = _run_triage_tasks(
+        {"snapshot": lambda: safe_run(runner, "emergency.snapshot_capture", {"limit": 200})},
+        workers=1, timeout_s=remaining)
+    skipped.extend(errors)
+    result = sample.get("snapshot")
+    if not result or not result.ok:
+        if result:
+            skipped.extend(format_unavailable([result]))
+        return tm, None
+    active, waiting = tmodel.snapshot_lock_counts(result.rows, 200)
+    share = None
+    if active and len(locks.root_sessions) == 1:
+        _, matching = tmodel.snapshot_lock_counts(result.rows, 200, root=locks.root_sessions[0]["sessionid"])
+        share = 100 * matching / active if matching is not None else None
+    tm = tmodel.derive_realtime_time_model(tm, lock_edge_count=locks.edge_count, root_count=len(locks.root_sessions),
+        has_cycle=locks.has_cycle, total_waiters=waiting, active_sessions=active)
+    return tm, share
 
 
 def _baseline_db_rate(env_profile: Any) -> Optional[float]:
@@ -540,7 +548,7 @@ def _has_lock_conflict_signals(
     """
     if len(locks.root_sessions) != 1 or locks.has_cycle:
         return True
-    if wdr_requested or memory_pressure:
+    if wdr_requested or memory_pressure or tdispatch.explicit_select(query_text) or re.search(r"(?:查询|报表|慢\s*SQL).{0,45}(?:慢|超时)|(?:另一边|另一路|同时).{0,55}(?:查询|扫描)", query_text, re.I):
         return True
     if biz_sqls:
         s0 = biz_sqls[0]
@@ -692,30 +700,11 @@ def collect_triage(
         rows("waitevent.instance_time"), rows("waitevent.events"), rows("env.wdr_load_series"),
         window_seconds=window_seconds, baseline_db_ms_per_s=_baseline_db_rate(env_profile),
     )
-    active_pids = {
-        str(r.get("pid") or r.get("sessionid") or "").strip()
-        for r in long_xact_rows
-        if str(r.get("state") or "").strip().lower() == "active"
-    }
-    waiter_pids = {str(r.get("sessionid") or "").strip() for r in rows("lockwait.chain") if r.get("sessionid")}
-    active_cnt = len({p for p in (active_pids | waiter_pids) if p})
-    max_root_age = max((float(r.get("xact_age_s") or 0.0) for r in locks.root_sessions), default=0.0)
-    sum_wait_s = sum(float(r.get("sum_wait_s") or 0.0) for r in locks.root_sessions)
-    max_wait_s = max((float(r.get("max_wait_s") or 0.0) for r in locks.root_sessions), default=0.0)
-    tm = tmodel.derive_realtime_time_model(
-        tm,
-        lock_edge_count=locks.edge_count,
-        root_count=len(locks.root_sessions),
-        total_waiters=locks.total_waiters,
-        has_cycle=locks.has_cycle,
-        root_xact_age_s=max_root_age,
-        active_sessions=active_cnt,
-        waiter_sum_wait_s=sum_wait_s,
-        waiter_max_wait_s=max_wait_s,
-    )
+    root_share = None
+    if not has_snap and not begin_time:
+        tm, root_share = _sample_sessions(runner, locks, tm, started_mono + timeout_s, skipped)
     sqls = tsql.analyze_sql_deltas(rows("diag.sql_baseline_compare"), rows("diag.sql_plan_drift"), rows("topsql.top_sql"))
 
-    # 若实测 DB 抽出了结构化特征,结合特征补充检索(复用并发初查结果或按特征精排)
     kb_feats = _extract_triage_kb_features(tm, locks, sqls, chg)
     has_db_feats = any(kb_feats.values())
     kb_res = raw_out.get("_kb_initial")
@@ -745,7 +734,7 @@ def collect_triage(
             warnings=rel.warnings + ("时间模型检测到快照间负增量(窗口跨越实例重启)",),
         )
 
-    evidence = _build_evidence(tm, locks, sqls, chg)
+    evidence = _build_evidence(tm, locks, sqls, chg, "" if has_snap or begin_time else tl.format_ts(_dt.datetime.now(tl.TZ_SHANGHAI)), env_profile)
     tl_events: List[Optional[tl.TimelineEvent]] = list(chg.timeline) if chg else []
     if tm.onset_ts:
         tl_events.append(tl.make_event(tm.onset_ts, source="triage.time_model", category="symptom",
@@ -756,30 +745,42 @@ def collect_triage(
                                        summary="阻塞根会话 %s 事务启动" % locks.root_sessions[0]["pid"]))
 
     biz_sqls = [s for s in sqls if not s.is_maintenance]
-    top_share = max([tm.dominant_pct] + ([biz_sqls[0].delta_share_pct] if biz_sqls else [0.0]))
+    top_share = (root_share if tm.source_kind == "derived" else tm.dominant_pct) or 0.0
     lock_conflict = _has_lock_conflict_signals(
         locks=locks, biz_sqls=biz_sqls, chg=chg, rel=rel,
         query_text=query_text, wdr_requested=wdr_requested, memory_pressure=memory_pressure,
     )
+    compared_sql = bool(biz_sqls and biz_sqls[0].driver in ("calls_surge", "both", "new_sql", "per_call_slower"))
+    if compared_sql and not locks.edge_count:
+        top_share = biz_sqls[0].delta_share_pct or 0.0
     top_ok = bool(
         (tm.dominant_wait_class == "LOCK_EVENT" and locks.root_sessions
-         and tm.dominant_pct >= tbudget.EXPLAINED_SHARE_THRESHOLD and not lock_conflict)
-        or (biz_sqls and biz_sqls[0].delta_share_pct >= tbudget.EXPLAINED_SHARE_THRESHOLD
+         and len(locks.root_sessions) == 1 and top_share >= tbudget.EXPLAINED_SHARE_THRESHOLD and not lock_conflict)
+        or (compared_sql and not locks.edge_count and biz_sqls[0].delta_share_pct >= tbudget.EXPLAINED_SHARE_THRESHOLD
             and (biz_sqls[0].plan_drifted or biz_sqls[0].driver in ("calls_surge", "both", "new_sql")))
     )
     elapsed_s = time.monotonic() - started_mono
     stop = tbudget.evaluate_stop_rules(
         tier=tier, mode=intent, top_cause_share_pct=top_share, top_cause_confirmed=top_ok,
+        share_measure=("活跃会话中等待该源头的占比" if tm.source_kind == "derived" else "采样占比"),
         db_normal_signal=tm.db_normal_signal, dominant_wait_class=tm.dominant_wait_class,
         steps_used=1, elapsed_s=elapsed_s, skipped_items=skipped,
     )
+    recent_ddl = bool(chg and chg.ddl_items and
+                      (not chg.restarted_within_window or
+                       rel.stats_age_hours is not None and rel.stats_age_hours >= 0.5))
     plan = tdispatch.build_dispatch_plan(
         intent=intent, stop=stop, started_at=started_wall, env=env,
         candidates=tdispatch.infer_candidate_branches(
-            session_handle=session_handle, dominant_wait_class=tm.dominant_wait_class,
+            session_handle=session_handle, query_text=query_text, lock_already_observed=bool(locks.root_sessions and locks.root_sessions[0].get("state")),
+            dominant_wait_class=tm.dominant_wait_class,
             has_blocking_chain=bool(locks.root_sessions or locks.has_cycle),
-            top_sql_ids=tuple(s.sql_id for s in biz_sqls[:2] if s.sql_id),
-            has_recent_changes=bool(chg and chg.has_changes), has_kb_precedent=bool(kb_hits.get("precedents")),
+            top_sql_ids=tuple(s.sql_id for s in biz_sqls[:2] if s.sql_id and
+                              (has_snap or not locks.edge_count or compared_sql or re.search(r"查询|慢\s*SQL|报表", query_text, re.I))),
+            has_recent_changes=bool(chg and chg.has_changes and
+                                    (has_snap or not locks.edge_count or lock_conflict and recent_ddl or
+                                     chg.config_diffs or _CHANGE_CORROBORATION_RE.search(query_text))),
+            has_kb_precedent=bool(kb_hits.get("precedents") and re.search(r"先例|旧案|规范", query_text)),
             wdr_requested=wdr_requested, memory_pressure=memory_pressure,
             begin_snap=begin_snap, end_snap=end_snap,
         ),

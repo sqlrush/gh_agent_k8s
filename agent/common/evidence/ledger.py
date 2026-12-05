@@ -159,10 +159,14 @@ def _branch_items(raw_evs, branch_id, truncated):
         ev_sum = str(x.get("summary") or "").strip()
         if truncated:
             ev_sum = _trim_utf8(ev_sum, 120)
+        source = str(x.get("source") or f"branch:{branch_id}").strip()
+        kind = str(x.get("kind") or "measured").strip()
+        # 风险采样只能由实际读取会话的技能登记；分支对它的复述不产生新的实测凭据。
+        risk_claim = source == "confirm.xact_rollback_risk" or x.get("metric") == "rollback_observation"
         items.append(EvidenceItem(
             id=str(x.get("id") or "").strip(),
-            source=str(x.get("source") or f"branch:{branch_id}").strip(),
-            kind=str(x.get("kind") or "measured").strip() if str(x.get("kind") or "measured") in VALID_KINDS else "inferred",
+            source=f"branch:{branch_id}" if risk_claim else source,
+            kind=kind if kind in VALID_KINDS and not risk_claim else "inferred",
             category=str(x.get("category") or "").strip(),
             metric=str(x.get("metric") or "").strip(),
             value=x.get("value"),
@@ -170,7 +174,7 @@ def _branch_items(raw_evs, branch_id, truncated):
             contribution_pct=_opt_float(x.get("contribution_pct")),
             summary=ev_sum,
             objects=_str_tuple(x.get("objects"))[:4],
-            confirmed=x.get("confirmed", True) is True,
+            confirmed=x.get("confirmed", True) is True and not risk_claim,
             ts=str(x.get("ts") or "").strip(),
         ))
     return items

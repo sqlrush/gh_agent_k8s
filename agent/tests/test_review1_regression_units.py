@@ -7,6 +7,7 @@ import datetime as _dt
 import importlib.util
 import pathlib
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -220,18 +221,28 @@ def test_r1_02_dispatch_branch_args_accepted_by_every_skill_parser(monkeypatch):
     scenarios = [
         dict(session_handle="s1", wdr_requested=True, begin_snap=10, end_snap=15, top_sql_ids=("9988",), dominant_wait_class="CPU"),
         dict(session_handle="s1", wdr_requested=True, top_sql_ids=()),
+        dict(session_handle="s1", wdr_requested=True, begin_snap=10, end_snap=15, top_sql_ids=("9988",), has_kb_precedent=True),
+        dict(session_handle="s1", query_text="报表变慢：SELECT amount FROM app.invoice"),
         dict(session_handle="s1", has_blocking_chain=True, dominant_wait_class="LOCK_EVENT", top_sql_ids=("4242",), has_recent_changes=True, has_kb_precedent=True, memory_pressure=True),
         dict(session_handle="s1", health_issue_count=3),
     ]
-    checked = 0
+    checked = []
     for kw in scenarios:
-        for br in tdispatch.infer_candidate_branches(**kw):
+        branches = tdispatch.infer_candidate_branches(**kw)
+        plan = tdispatch.build_dispatch_plan(candidates=branches)
+        for br in branches:
             rel = br.command.replace("$GSDB_SKILLS_DIR/", "")
             script_path = _ROOT / "skills" / rel
             assert script_path.is_file(), f"目标脚本不存在: {script_path}"
-            _assert_skill_parses_args(script_path, list(br.args), monkeypatch)
-            checked += 1
-    assert checked >= 12
+            command = tdispatch.branch_command(br, plan, "/tmp/ledger.json").split(" <<'", 1)[0]
+            argv = shlex.split(command)[2:]
+            assert "--branch-deadline" in argv
+            _assert_skill_parses_args(script_path, argv, monkeypatch)
+            checked.append(br.id)
+    assert len(checked) == 14 and set(checked) == {
+        "B_WDR_LOAD", "B_WDR_SQL", "B_KB_NORM", "B_LOCK", "B_SQL", "B_MEM", "B_CHANGE", "B_KB",
+        "B_HEALTH_WAIT", "B_HEALTH_VAC",
+    }
 
 
 # ================================================================ #3 子进程超慢查询退出耗时端到端测试

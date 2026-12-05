@@ -4,6 +4,7 @@ from .budget import (
     BudgetSpec,
     STOP_BUDGET,
     STOP_DB_NORMAL,
+    STOP_EVIDENCE_INSUFFICIENT,
     STOP_EXPLAINED,
     STOP_HEALTH_NO_DRILLDOWN,
     STOP_NONE,
@@ -42,7 +43,7 @@ from .time_model import TimeModelSummary, analyze_time_model, derive_realtime_ti
 
 __all__ = [
     "BUDGETS", "BudgetSpec", "StopDecision", "STOP_NONE", "STOP_EXPLAINED", "STOP_DB_NORMAL",
-    "STOP_BUDGET", "STOP_TIME_BUDGET", "STOP_HEALTH_NO_DRILLDOWN",
+    "STOP_BUDGET", "STOP_TIME_BUDGET", "STOP_HEALTH_NO_DRILLDOWN", "STOP_EVIDENCE_INSUFFICIENT",
     "TIER_FAST", "TIER_STANDARD", "TIER_DEEP", "evaluate_stop_rules", "spec_for_tier",
     "ChangesReport", "collect_changes", "render_changes_markdown",
     "DEFAULT_FANOUT_MAX", "ENV_FANOUT_MAX", "FANOUT_SERIAL_THRESHOLD_S",

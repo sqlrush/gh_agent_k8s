@@ -267,3 +267,17 @@ def test_query_limit_supports_requested_cap_only(claim, expected):
     evidence = EvidenceItem(id="E1", source="sqltune.plan", summary=(
         "本次语句 SELECT * FROM app.orders ORDER BY amount LIMIT 17。估算执行计划：Limit"))
     assert ungrounded_number(claim, [evidence]) == expected
+
+
+@pytest.mark.parametrize(('change_time', 'coincident'), [('2026-12-05 09:07:18', True), ('2026-12-05 09:07:19', False)])
+def test_change_timestamps_separate_coincidence_from_the_operation(change_time, coincident):
+    started = '2026-12-05 09:07:18'
+    rows = ({'schema_name': 'app', 'object_name': 'orders', 'mtime': change_time, 'creator': 'example_owner'},)
+    stats = ({'schema_name': 'app', 'table_name': 'orders', 'last_analyze': change_time},)
+    events = changes._build_change_timeline(started, started, rows, stats, ())
+    report = changes.ChangesReport(hours=24, start_time=started, stats_reset=started, ddl_items=rows, stats_items=stats, timeline=events)
+    for detail in (False, True):
+        output = changes.render_changes_markdown(report, detail=detail)
+        assert ('记录落在同一秒' in output) is coincident
+        assert ('操作原因须以审计或变更记录核实' in output) is coincident
+        assert ('启动后首次统计' in output) is False

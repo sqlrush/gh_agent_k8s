@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+import json
 import time
 from typing import Dict, List, Optional, Sequence
 
@@ -18,8 +19,10 @@ from ..reports import metric_text
 from ..kb import catalog as kbcatalog
 from ..kb import citestyle
 from . import kb_policy
+from .corrections import change_coverage
+from .submission import prepare_submission
 from .gate import GateViolation
-from .grounding import duration_basis, entries, mentions, root_ids
+from .grounding import _kb_context, _wait_times, duration_basis, entries, mentions, root_ids
 from .ledger import EvidenceItem, EvidenceLedger
 from .schema import ActionItem, RootCause, StructuredJudgment
 
@@ -156,6 +159,9 @@ def _format_kb_brief(judgment: StructuredJudgment, ledger: EvidenceLedger, *, ca
         if kb_ad.precedent_note:
             lines.append("- 先例核对：%s" % kb_ad.precedent_note)
         lines.append("- 命中同类先例（请保留上色出处）：%s" % cite)
+        case_text = _kb_context(set(kb_ad.matched_ids()), ledger, catalog)
+        if re.search(r"外部(?:接口|调用)", case_text) and "超时" in case_text:
+            lines.append("- 历史案例中的外部接口超时属于该次事故。本次若要确认同一原因，需要核对当前事务的应用日志。")
     elif kb_ad.precedent_note:
         lines.append("- 先例核对：%s" % kb_ad.precedent_note)
     if kb_ad.adopted_rule_ids:
@@ -181,6 +187,10 @@ def _partition_timeline(ledger, cited):
         summary = str(event.get("summary") or event.get("event") or "")
         linked = eid in cited if eid else (objs.intersection(event.get("objects") or ())
                                             or any(mentions(summary, obj) for obj in objs))
+        if not eid and str(event.get("source") or "").startswith("change."):
+            # 同一张表的 DDL 时间点不能证明它造成了本轮阻塞。
+            linked = any(it.id in cited and it.category == "change" and
+                         (it.source == event.get("source") or summary in it.summary) for it in ledger.items)
         description = " ".join(str(v) for v in (event.get("ts"), summary) if v)
         if description:
             (related if linked else other).append(description)
@@ -199,8 +209,11 @@ def _excluded_brief(ledger, judgment, cited, unrelated_events):
 def _root_brief(rc, ev_map):
     obj_tag = ("｜对象=%s" % rc.primary_object) if rc.primary_object else ""
     imp_tag = ("｜影响=%s" % rc.impact) if rc.impact else ""
-    lines = ["- %s%s%s" % (rc.title, obj_tag, imp_tag),
-             "  应用视角：%s" % rc.app_view, "  数据库机制：%s" % rc.db_mechanism]
+    lines = ["- %s%s%s" % (rc.title, obj_tag, imp_tag)]
+    if rc.app_view and rc.app_view != rc.title:
+        lines.append("  应用视角：%s" % rc.app_view)
+    if rc.db_mechanism and rc.db_mechanism not in (rc.title, rc.app_view):
+        lines.append("  数据库机制：%s" % rc.db_mechanism)
     if rc.mechanism:
         lines.append("  机制与版本/参数展开：%s" % rc.mechanism)
     if rc.evidence_points:
@@ -209,6 +222,28 @@ def _root_brief(rc, ev_map):
     if evidence:
         lines.extend(["  实测数据（请写入正文并讲清与基线/预期的对比及因果关系）：", *evidence])
     return lines
+
+
+_LOCK_AGE = re.compile(r"(?:事务已持续|等待方语句(?:最长)?已运行)\s*\d+(?:\.\d+)?\s*(?:毫秒|分钟|小时|秒|ms|s)(?![a-z])", re.I)
+
+
+def _sample_wording(ledger, judgment):
+    """从每条锁链本轮原文取值，把主体、计时起点和单位一起交给写作者。"""
+    lines = []
+    for root in judgment.confirmed_root_causes():
+        rows = entries(root.evidence_ids + root.confirm_check.all_ids(), ledger)
+        timed_locks = []
+        for item in rows:
+            if item.source != "triage.lock_chain":
+                continue
+            ages = _LOCK_AGE.findall(item.summary)
+            if ages:
+                target = item.objects[0] if item.objects else root.primary_object
+                timed_locks.append("会话 %s 的这次采样可写「%s」。" % (target, "，".join(ages)))
+        lines.extend(timed_locks)
+        if timed_locks and not _wait_times(rows):
+            lines.append("这组记录没有测得实际等锁时长。事务和语句均从各自开始时计时。")
+    return list(dict.fromkeys(lines))
 
 
 def _render_confirmed_brief(
@@ -247,6 +282,11 @@ def _render_confirmed_brief(
     additional = [it.id for it in ledger.items if it.id in cited - root_evidence]
     if additional:
         lines.extend(["", "### 建议的补充实测依据", *_format_evidence_detail(additional, ev_map)])
+    coverage, missing = change_coverage(ledger)
+    if coverage and (re.search(r"变更|发布|上线|DDL|配置改动", ledger.query_text, re.I)
+                     or any(b.branch_id.upper() in ("B_CHANGE", "CHANGES") for b in ledger.branches)
+                     or any("CHANGE" in b.upper() for b in judgment.investigation_trace.branches_run)):
+        lines.extend(["", "### 变更核查范围", "- %s。%s仍待核对。" % (coverage.summary.rstrip("。"), "、".join(missing))])
     related, other = _partition_timeline(ledger, cited)
     if related:
         lines.extend(["", "### 与根因相关的时间线", *("- " + v for v in related)])
@@ -358,8 +398,14 @@ def render_writing_brief(
     judgment: StructuredJudgment,
     *,
     catalog: Optional[kbcatalog.Catalog] = None,
+    corrections=None,
 ) -> str:
     """证据门校验通过后，生成供模型用自然语言撰写最终回答的写作素材（writing brief）。"""
+    if corrections is None:
+        submitted = prepare_submission(ledger, judgment, catalog=catalog)
+        if not submitted.result.ok:
+            return render_degraded_inconclusive(ledger, submitted.result.violations)
+        judgment, corrections = submitted.judgment, submitted.corrections
     if judgment.status == "confirmed":
         brief = _render_confirmed_brief(ledger, judgment, catalog=catalog)
     elif judgment.status == "db_normal":
@@ -368,9 +414,22 @@ def render_writing_brief(
         brief = _render_inconclusive_brief(ledger, judgment)
     else:
         brief = _render_health_brief(ledger, judgment, catalog=catalog)
+    material, _, instructions = brief.partition("### 写作要求")
     if judgment.status != "confirmed":
-        brief = brief.rstrip() + "\n\n" + "\n".join(_format_kb_brief(judgment, ledger, catalog=catalog)) + "\n"
-    return metric_text(brief)
+        material += "\n".join(_format_kb_brief(judgment, ledger, catalog=catalog)) + "\n"
+    if "### 正文禁提" not in material:
+        material += "\n### 正文禁提的无关、未采用或已排除项\n"
+    omitted = [c for c in corrections if c.original and c.original not in ("null", "[]", "{}")]
+    if omitted:
+        material += "\n以下提交原文未作为写作依据。只引用上方实测、知识原文和修正后的处置。\n"
+        for c in omitted:
+            material += "- " + json.dumps(c.original, ensure_ascii=False) + "（" + c.reason + "）\n"
+    instructions += ("\n直接回答用户。正文中的对象、锁模式、参数状态和每个数字，只取本次通过回包"
+                     "在「正文禁提」之前列出的事实与处置。草稿、退回项及其他单独采样的数值均不补回。\n")
+    wording = _sample_wording(ledger, judgment)
+    if wording:
+        instructions += "\n".join(wording) + "\n"
+    return metric_text(material.rstrip() + "\n\n### 写作要求" + instructions)
 
 
 # 向后兼容函数名：证据门改定位后 render_judgment 直接返回写作素材

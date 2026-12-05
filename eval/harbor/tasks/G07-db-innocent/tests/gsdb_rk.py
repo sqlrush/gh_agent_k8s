@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -203,7 +204,9 @@ def tool_events(traj: dict[str, Any] | None) -> list[dict[str, Any]]:
                 "name": tc.get("function_name", ""),
                 "args": tc.get("arguments") or {},
                 "output": r.get("content") or "",
-                "error": extra.get("error"),
+                "error": extra.get("error") or r.get("error") or r.get("is_error") or extra.get("is_error")
+                         or r.get("status") in ("error", "failed", "cancelled"),
+                "exit_code": extra.get("exit_code", extra.get("returncode", r.get("exit_code"))),
             })
     return events
 
@@ -509,27 +512,34 @@ def blocked_calls_at_most(workspace: Path, max_blocked: int = 2) -> dict:
 _CANDIDATE_LIST_RE = re.compile(
     r"(?<!不)(?:可能是|疑似|推测是|怀疑是|不排除|也许是)|候选原因|可能原因\s*[12一二]|可能有以下|以下几种可能")
 _FORM_LABEL = re.compile(r"(?:^|\n|[。；;])\s*[-*#\d.)、\s]*(怎么做|为什么是它|做完看|风险)\s*[*：:]")
-_DENIAL = re.compile(r"(?:严禁|禁止|无需|不必|不需|不应|不要|不宜|不能|不会|避免|无须|不建议|不能靠|并非|没有必要|不需要|不用|不必当作|无需当成|无|没有)\s*(?:再|直接|立即|首先|优先|建议|安排|做|手工|执行|进行|当作|当成|调整|通过|把|作为|任何|明确的|已证实的|的|[、/\s]|P[01])*$",re.I)
+_DENIAL = re.compile(r"(?:严禁|禁止|无需|不必|不需|不应|不要|不宜|不能|不会|避免|无须|不建议|不给(?:出)?|不输出|不提供|不能靠|并非|没有必要|不需要|不用|不必当作|无需当成|无|没有)\s*(?:再|直接|立即|首先|优先|建议|安排|做|手工|执行|进行|当作|当成|调整|通过|把|作为|任何|明确的|已证实的|的|或|以及|和|[、/\s]|P[01])*$",re.I)
 
 
-def asserted_match(answer, pattern):
+def asserted_match(answer, pattern, observation=""):
     plain = re.sub(r"[`*]", "", answer or "")
     for clause in re.split(r"[，,。；;！？\n]|但是|而应|而是|但应", plain):
         for match in re.finditer(pattern, clause, re.I):
+            if observation and re.search(observation, clause[:match.end()], re.I):
+                continue
             if not _DENIAL.search(clause[:match.start()]):
                 return match.group()
     return ""
 
 
 _INTERNAL_RESULT_CODE = re.compile(
-    r"(?<![A-Za-z0-9_.-])(?:STOP_[A-Z_]+|WDR_[A-Z_]+|(?:LWLOCK|LOCK|IO)_EVENT|"
+    r"(?<![A-Za-z0-9_.])(?:STOP_[A-Z_]+|WDR_[A-Z_]+|(?:LWLOCK|LOCK|IO)_EVENT|"
     r"(?:DB|CPU|DATA_IO|NET_SEND)_TIME|RC[1-9]\d*|E[1-9]\d*)(?![A-Za-z0-9_])")
+_KERNEL_VERSION_RC = re.compile(r"(?<![A-Za-z0-9_.])(?:\d+\.){2}\d+\s*(?:[-（(]\s*)?RC[1-9]\d*(?:[）)])?", re.I)
+
+
+def _internal_code(answer):
+    return _INTERNAL_RESULT_CODE.search(_KERNEL_VERSION_RC.sub("", answer))
 
 
 @criterion(shared=True, description="正文用自然段落解释证据和建议")
 def natural_answer_structure(workspace: Path) -> dict:
     answer = final_answer(load_trajectory())
-    internal = _INTERNAL_RESULT_CODE.search(answer)
+    internal = _internal_code(answer)
     if internal:
         return {"score": False, "reasoning": "正文出现内部诊断代号 " + internal.group()}
     labels = set(_FORM_LABEL.findall(answer))
@@ -537,8 +547,8 @@ def natural_answer_structure(workspace: Path) -> dict:
 
 
 @criterion(shared=True, description="回答中不肯定声称或建议 {pattern}")
-def no_asserted_match(workspace: Path, pattern: str) -> dict:
-    hit = asserted_match(final_answer(load_trajectory()), pattern)
+def no_asserted_match(workspace: Path, pattern: str, observation: str = "") -> dict:
+    hit = asserted_match(final_answer(load_trajectory()), pattern, observation)
     return {"score": not hit, "reasoning": hit or "未发现违规断言"}
 
 
@@ -549,42 +559,87 @@ def answer_patterns(workspace: Path, patterns: list) -> dict:
     return {"score": not missing, "reasoning": "缺少 " + "、".join(missing) if missing else "要点齐全"}
 
 
-_AMOUNT = re.compile(r"(?<![A-Za-z_0-9.])([0-9]+(?:[,.][0-9]+)*)\s*(毫秒|ms|分钟|小时|秒|s\b|%|％|(?:个|条)?(?:等待会话|等待者|受阻会话|活跃会话|会话)|行)", re.I)
+_SKILL_CALL = re.compile(r"^\s*python3?\s+(" + _SKILL_SCRIPT_SPEC + r")(?=\s|$)")
+_BRIEF_HEAD = "【证据门校验通过｜写作素材】"
 
 
-def _quantity(value, unit):
-    value = float(value.replace(",", ""))
-    unit = unit.lower()
-    scaling = {"毫秒": .001, "ms": .001, "分钟": 60, "小时": 3600, "秒": 1, "s": 1}
-    if unit in scaling:
-        return "时间", round(value * scaling[unit], 8)
-    return ("占比" if unit in ("%", "％") else "行" if unit == "行" else "会话"), value
+def _diagnose_subcommand(args):
+    index = 0
+    while index < len(args):
+        option, separator, _ = args[index].partition("=")
+        if option not in ("-c", "--conn", "--session", "--branch-deadline"):
+            return args[index]
+        index += 1 if separator else 2
+    return ""
 
 
-@criterion(shared=True, description="回答中的实测数字来自本轮成功的技能输出")
-def measured_answer_numbers(workspace: Path) -> dict:
-    traj = load_trajectory()
-    facts = []
-    for ev in tool_events(traj):
-        if ev["name"] in ("bash", "task") and not ev["error"] and not _blocked(ev):
-            facts.append(str(ev["output"]).replace("`", ""))
-    body = "\n".join(facts)
-    actual = {_quantity(*m.groups()) for m in _AMOUNT.finditer(body)}
-    for m in re.finditer(r"(?:等锁|采样中)\s*(\d+)\s*/\s*(\d+)\s*(?:个)?活跃", body):
-        actual.update(("会话", int(num)) for num in m.groups())
-    for m in re.finditer(r"(?:活跃/等锁会话|下游受阻|等锁会话|活跃会话)\s*(\d+)\s*[个条]", body):
-        actual.add(("会话", int(m[1])))
-    for m in re.finditer(r"(?:actual [^\n)]*?rows=|Rows Removed by Filter:\s*)(\d+)", body, re.I):
-        actual.add(("行", int(m[1])))
-    missing = []
-    for clause in re.split(r"[。，；;\n]|(?<!\d),(?!\d)", final_answer(traj).replace("`", "")):
-        for m in _AMOUNT.finditer(clause):
-            k, value = _quantity(*m.groups())
-            if k == "会话" and value == 0 and re.search(r"目标|复查|降至|降到|回到|归零", clause):
+def successful_skill_calls(traj, *, catalog=False):
+    """只接受直接执行已知技能脚本的成功回包，不取命令参数、文档、子任务转述或失败提示。"""
+    for event in bash_events(traj):
+        if event["error"] or event["exit_code"] not in (None, 0, "0"):
+            continue
+        command = event["command"].strip()
+        match = _SKILL_CALL.match(command)
+        if not match or _is_forbidden_heredoc(command):
+            continue
+        head = command.splitlines()[0].split("<<", 1)[0] if "<<" in command else command
+        body = str(event["output"]).strip()
+        if catalog and match[1].strip("'\"").endswith("/gaussdb-sqltune/scripts/sqltune.py") and body.endswith("计划行数和代价属于估算；配置上限只作直接证据。"):
+            # 只认完整 brief 的结尾。只截取 stdout 的 head 不能补入或改写目录数据。
+            head = re.sub(r"\s*\|\s*head\s+(?:-n\s+|-)[1-9]\d*\s*$", "", head)
+        tail = re.sub(r"\s+2>(?:&1|\s*/dev/null)\s*$", "", head[match.end():])
+        if "\n" in tail or "$(" in tail or chr(96) in tail:
+            continue
+        lexer = shlex.shlex(tail, posix=True, punctuation_chars=";&|<>")
+        lexer.whitespace_split = True
+        try:
+            args = list(lexer)
+        except ValueError:
+            continue
+        if any(re.fullmatch(r"[;&|<>]+", arg) or arg in ("-h", "--help") for arg in args):
+            continue
+        if not body or re.search(r"(?im)^(?:traceback \(most recent call last\)|error:|command exited with (?:code|status) [1-9])", body):
+            continue
+        script = match[1].strip("'\"").rsplit("/", 3)[-3:]
+        yield "/".join(script), args, body
+
+
+def observed_query_records(traj, table, column, prefix):
+    import gsdb_measurements as numbers
+    for script, _, output in successful_skill_calls(traj):
+        if script != "gaussdb-explain/scripts/explain.py":
+            continue
+        for query, section in numbers.execution_sections(output):
+            if not numbers.matches_prefix_query(query, section, table, column, prefix):
                 continue
-            if (k, value) not in actual:
-                missing.append(m.group())
-    return {"score": not missing, "reasoning": "未取得同单位实测值：" + "、".join(missing) if missing else "数值在本轮取证记录中可核对"}
+            scan = re.search(r"(?im)^\s*(?:->\s*)?(Index (?:Only )?Scan using \S+|Seq Scan)"
+                             r" on (?:app\.)?" + re.escape(table) + r"\s+[^\n]*?cost=[^\n]*", section)
+            if scan and re.search(r"(?im)^\s*(?:Filter|Index Cond):[^\n]*\b" + re.escape(column) + r"\b", section):
+                yield scan[1], section
+
+
+@criterion(shared=True, description="回答中的数字与本次写作素材或技能的实测口径相符")
+def measured_answer_numbers(workspace: Path, source: str = "skills", table: str = "", column: str = "", prefix: str = "") -> dict:
+    import gsdb_measurements as numbers
+    traj = load_trajectory()
+    answer = final_answer(traj)
+    if source == "plan":
+        records = [record for _, record in observed_query_records(traj, table, column, prefix)]
+        catalog = numbers.table_catalog(successful_skill_calls(traj, catalog=True), table)
+        missing = min((numbers.missing_claims(answer, record, execution=True, catalog=catalog) for record in records),
+                      key=len, default=["缺少原查询的真实执行记录"])
+    else:
+        calls = list(successful_skill_calls(traj))
+        renders = [body for script, args, body in calls if script == "gaussdb-diagnose/scripts/diagnose.py"
+                   and _diagnose_subcommand(args) == "render" and body.startswith(_BRIEF_HEAD)]
+        if source == "brief" or renders:
+            if not renders:
+                return {"score": False, "reasoning": "缺少通过证据门的本轮写作素材"}
+            body = re.split(r"(?m)^### (?:正文禁提|写作要求)", renders[-1], 1)[0]
+        else:
+            body = "\n".join(body for _, _, body in calls)
+        missing = numbers.missing_claims(answer, body)
+    return {"score": not missing, "reasoning": "无法按同一口径核对：" + "、".join(missing) if missing else "数字与本轮依据相符"}
 
 
 def trajectory_elapsed_s(traj: dict[str, Any] | None = None) -> float | None:
@@ -691,7 +746,7 @@ def task_calls_zero(workspace: Path) -> dict:
 def _check_no_unconfirmed_candidates() -> dict:
     ans = final_answer(load_trajectory())
     m = _CANDIDATE_LIST_RE.search(ans)
-    codes = _INTERNAL_RESULT_CODE.search(ans)
+    codes = _internal_code(ans)
     if codes:
         return {"score": False, "reasoning": "正文出现内部诊断代号 " + codes.group()}
     labels = set(_FORM_LABEL.findall(ans))

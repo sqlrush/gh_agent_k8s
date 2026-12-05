@@ -43,6 +43,7 @@ from common.evidence import (  # noqa: E402
     load_ledger,
     merge_branch_results,
     needs_peer_review,
+    prepare_submission,
     render_degraded_inconclusive,
     render_judgment,
     render_trace,
@@ -52,6 +53,7 @@ from common.evidence import (  # noqa: E402
     update_ledger, with_retry_count,
 )
 from common.grmp.safe_call import SafeResult, format_unavailable, safe_run  # noqa: E402
+from common.evidence.corrections import Correction  # noqa: E402
 from common.kb import catalog as kbcatalog  # noqa: E402
 from common.kb import config as kbconfig  # noqa: E402
 from common.memory import store as mem_store  # noqa: E402
@@ -65,6 +67,16 @@ def _read_json_input(path_or_dash: str) -> Any:
         raw = sys.stdin.read()
     else:
         raw = pathlib.Path(path_or_dash).read_text(encoding="utf-8")
+    return json.loads(raw)
+
+
+def _read_judgment_input(path_or_dash, changes):
+    text = sys.stdin.read() if path_or_dash == "-" else pathlib.Path(path_or_dash).read_text(encoding="utf-8")
+    raw = text.lstrip("\ufeff").strip()
+    fenced = re.fullmatch(r"`{3}(?:json)?\s*\n(.*)\n`{3}", raw, flags=re.I | re.S)
+    if fenced:
+        changes.append(Correction("judgment", "", "", "已移除 JSON 外层代码围栏"))
+        raw = fenced[1]
     return json.loads(raw)
 
 
@@ -130,6 +142,7 @@ def _cmd_triage(args: argparse.Namespace) -> int:
         intent=args.intent,
         tier=tier,
         env_profile=profile,
+        instance_key=inst_key,
         session_handle=gsession.current_handle() or "",
         kb_dir=kb_dir if kb_dir.is_dir() else None,
         begin_snap=args.begin_snap,
@@ -160,9 +173,9 @@ def _cmd_triage(args: argparse.Namespace) -> int:
 
 def _cmd_merge_branches(args: argparse.Namespace) -> int:
     try:
-        ledger = load_ledger(args.ledger, instance_key=args.instance_key)
+        ledger = _session_ledger(args)
         payload = _read_json_input(args.input)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, ConfigError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
     branches = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
@@ -308,36 +321,41 @@ def _cmd_confirm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _session_ledger(args):
+    ledger = load_ledger(args.ledger, instance_key=args.instance_key)
+    if getattr(args, "session", "") and ep_store.instance_key_for(gconfig.resolve("")) != ledger.instance_key:
+        raise ConfigError("所选会话与诊断台账属于不同实例")
+    return ledger
+
+
 def _cmd_render(args: argparse.Namespace) -> int:
     try:
-        ledger = load_ledger(args.ledger, instance_key=args.instance_key)
-    except (OSError, ValueError, TypeError) as exc:
+        ledger = _session_ledger(args)
+    except (OSError, ValueError, TypeError, ConfigError) as exc:
         print("error: %s" % exc, file=sys.stderr)
-        return 2
-    if getattr(args, "session", "") and ep_store.instance_key_for(gconfig.resolve("")) != ledger.instance_key:
-        print("所选会话与诊断台账属于不同实例", file=sys.stderr)
         return 2
     if ledger.retry_count > MAX_RETRIES:
         return _degrade(ledger, (), "已用完修正机会")
+    corrections = []
     try:
-        raw = _read_json_input(args.judgment)
-        if not isinstance(raw, Mapping):
-            raise ValueError("判断必须是 JSON 对象")
-        branches = raw.get("branch_results")
+        raw = _read_judgment_input(args.judgment, corrections)
+        branches = raw.get("branch_results") if isinstance(raw, Mapping) else None
         if branches is not None:
             if not isinstance(branches, list) or any(not isinstance(b, dict) for b in branches):
-                raise ValueError("并行查证结果须为分支记录列表")
-            ledger, _ = update_ledger(args.ledger, ledger, lambda current: merge_branch_results(current, branches))
-        judgment = StructuredJudgment.from_dict(raw)
+                corrections.append(Correction("branch_results", json.dumps(branches, ensure_ascii=False), "",
+                                              "未采用格式不完整的分支记录"))
+            else:
+                ledger, _ = update_ledger(args.ledger, ledger, lambda current: merge_branch_results(current, branches))
     except OSError as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
-    except (ValueError, TypeError, AttributeError):
-        violation = GateViolation("judgment", "gate1.format", "判断格式无效，请检查字段类型")
-        return _return_judgment(args, ledger, (violation,))
+    except json.JSONDecodeError:
+        raw = {"status": "inconclusive"}
+        corrections.append(Correction("judgment", "", "inconclusive", "未解析到有效判断，采用缺证说明"))
     profile = ep_store.load_profile(ledger.instance_key)
     cat = _load_kb_catalog(args.kb)
-    res = validate(ledger, judgment, env_profile=profile, catalog=cat)
+    submission = prepare_submission(ledger, raw, env_profile=profile, catalog=cat, initial_corrections=corrections)
+    judgment, res = submission.judgment, submission.result
 
     if res.ok:
         past_deadline = is_past_render_deadline(ledger, deadline_s=float(args.deadline))
@@ -345,8 +363,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
             checklist = build_critic_checklist(ledger, judgment, force=args.peer_review)
             print(checklist.render_markdown(), file=sys.stderr, end="")
             return 3
-        md = render_judgment(ledger, judgment, catalog=cat)
-        pack = build_pack(ledger, md, judgment=judgment, degraded=False)
+        md = render_judgment(ledger, judgment, catalog=cat, corrections=submission.corrections)
+        pack = build_pack(ledger, md, judgment=judgment, degraded=False, corrections=submission.corrections)
         save_pack(pack)
         mem_store.record_conclusion(ledger.instance_key, pack)
         print(md, end="")
@@ -561,7 +579,10 @@ def _add_conn_args(p: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="GaussDB 主诊统一入口(只读)")
-    _add_conn_args(ap)
+    # 子命令的空默认值不应覆盖写在子命令前的显式会话。
+    ap.add_argument("-c", "--conn", default=None, help="连接名(登录之后可省略)")
+    ap.add_argument("--session", dest="global_session", default="", metavar="句柄", help=cli.HELP)
+    cli.add_branch_deadline(ap)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_tri = sub.add_parser("triage", help="执行首诊包并发采集并初始化证据台账")
@@ -585,6 +606,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tri.add_argument("--format", choices=("md", "json"), default="md")
 
     p_mb = sub.add_parser("merge-branches", help="合并子代理分支查证结果(每支 ≤1 KB)")
+    cli.add_session_arg(p_mb)
     p_mb.add_argument("--ledger", required=True, help="台账路径或 ledger_id")
     p_mb.add_argument("--instance-key", default=None)
     p_mb.add_argument("--input", default="-", help="分支结果 JSON 文件路径或 '-' 读标准输入")
@@ -637,6 +659,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    args.session = args.session or args.global_session
     cli.apply_session_arg(args)
     dispatch = {
         "triage": _cmd_triage,

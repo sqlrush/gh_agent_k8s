@@ -330,9 +330,9 @@ def _direct_cell(target: str, pg: str, rc: RouteCheck) -> str:
 
 def _unlisted_cell(conn: Connection, chk: DbCheck) -> str:
     others = "、".join(chk.databases) if chk.databases else "（没取到）"
-    return ("**实例库清单里没有「%s」**（实例上的库：%s），仍按「%s」登记；中间件按实例 IP 固定连库「%s」，"
-            "取数都在「%s」上执行。请用户确认库名有没有写错 —— 写错的话报告抬头会跟着错，用正确的名字重新登录即可"
-            % (conn.database, others, conn.database, chk.actual, chk.actual))
+    return (f"**实例库清单里没有「{conn.database}」**（实例上的库：{others}），本次按「{conn.database}」登记，"
+            f"实际取数库为「{chk.actual}」。若把业务显示名填进了 --database，请按用户明确给出的物理库名重新登录，"
+            "再核对该库中的查询对象。若这就是用户指定的目标库，或用户尚未给出物理库名，请用户确认库名。")
 
 
 def _routed_cell(chk: DbCheck) -> str:

@@ -243,3 +243,48 @@ def test_appendix_model_plan_with_actual_rows_is_still_not_the_window_execution(
 def test_appendix_history_plan_keeps_its_own_label():
     head = _plan_head("ignored", hist={"plan": "Hash Join", "start_time": "00:52", "db_time_ms": "5", "rows": "1"})
     assert head.startswith("- 执行计划（SQL 历史里记下的真实执行计划：00:52 那次执行")
+
+
+def test_focused_window_report_uses_collected_rows_and_keeps_full_archive(monkeypatch, tmp_path, capsys):
+    ev = a12_evidence()
+    monkeypatch.setattr(wdr.access, "for_conn", lambda *args, **kwargs: object())
+    monkeypatch.setattr(wdr.common.config, "resolved_name", lambda name: ev.conn)
+    monkeypatch.setattr(wdr, "collect_evidence", lambda _runner, _options: ev)
+    monkeypatch.setenv("GSDB_REPORTS_DIR", str(tmp_path / "reports"))
+    assert wdr.main(["collect", "-c", "demo", "--begin", "3", "--end", "4", "--focus", "top-sql"]) == 0
+    capture = capsys.readouterr()
+    assert "WDR 窗口 SQL 排名" in capture.out and "snap 3" in capture.out and "snap 4" in capture.out
+    assert Q_EVENTS in capture.out and Q_SELF_JOIN in capture.out
+    assert "5.30" in capture.out and "20.35" in capture.out
+    assert "mode=fanout" not in capture.err
+    assert list((tmp_path / "reports" / "wdr").glob("*/*.json"))
+
+
+def test_focused_window_report_keeps_missing_ranking_unknown():
+    ev = a12_evidence()
+    ev.dims = []
+    report_text = report.render_sql_ranking(ev)
+    assert "未返回窗口 SQL 排名" in report_text and "0 秒" not in report_text
+
+
+def test_standard_ranking_run_uses_the_window_returned_to_the_agent(tmp_path, monkeypatch):
+    import importlib.util
+    import json
+
+    harbor = pathlib.Path(__file__).resolve().parents[2] / 'eval/harbor'
+    spec = importlib.util.spec_from_file_location('standard_wdr_runner', harbor / 'bin/oracle_run.py')
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    question = tmp_path / 'question.md'
+    question.write_text('查看最近两个快照的 SQL 排名。')
+    answer = tmp_path / 'answer.md'
+    answer.write_text('窗口来自刚才的快照清单。')
+    out = tmp_path / 'result.json'
+    solve = harbor / 'tasks/A12-wdr-parallel/oracle/solve.sh'
+    responses = iter(('会话句柄：`testabcd12`', '建议窗口：`--begin 28 --end 34`（最近两个快照）。', '窗口 SQL 榜单'))
+    monkeypatch.setattr(runner, 'run', lambda command: (0, next(responses)))
+    assert runner.main(['oracle', solve, answer, question, out]) == 0
+    commands = [s['tool_calls'][0]['arguments']['command'] for s in json.loads(out.read_text())['steps'] if 'tool_calls' in s]
+    assert sum(cmd.count('wdr.py snaps') for cmd in commands) == 1
+    assert commands[-1].endswith('--begin 28 --end 34')
+    assert not runner.bindings('快照不连续，未获得建议窗口')

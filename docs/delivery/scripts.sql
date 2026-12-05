@@ -503,16 +503,17 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
  GROUP BY type, event
 HAVING sum(wait) > 0;
 ', '[]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
-INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'explain.plan_from_history', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT schema_name,
-       to_char(start_time, ''YYYY-MM-DD HH24:MI:SS'') AS start_time,
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'explain.plan_from_history', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT db_name::text, schema_name, query,
+       to_char(start_time, ''YYYY-MM-DD HH24:MI:SS.US'') AS start_time,
        round(db_time / 1000.0, 1) AS db_time_ms,
-       n_returned_rows,
+       round(extract(epoch FROM (finish_time - start_time))::numeric * 1000, 3) AS elapsed_ms,
+       n_returned_rows, n_tuples_returned, n_tuples_fetched,
        query_plan
   FROM dbe_perf.statement_history
  WHERE unique_query_id = {{sid}}
    AND length(query_plan) > 0
  ORDER BY start_time DESC
- LIMIT 1;
+ LIMIT 8;
 ', '[{"key":"sid","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'wdr.plan_in_window', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT to_char(start_time, ''YYYY-MM-DD HH24:MI:SS'') AS start_time,
        round(db_time / 1000.0, 1) AS db_time_ms,
@@ -1473,11 +1474,21 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
  WHERE a.pid = {{pid}} OR a.sessionid = {{pid}}
  LIMIT 5;
 ', '[{"key":"pid","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
-INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'diag.sql_plan_drift', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT unique_query_id,
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'diag.sql_plan_drift', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'WITH samples AS (
+  SELECT unique_query_id, db_time, cpu_time, lock_wait_time, start_time, query,
+         md5(regexp_replace(
+               regexp_replace(
+                 regexp_replace(nullif(trim(query_plan), ''''), ''''''(''''''''|[^''''])*'''''', ''?'', ''g''),
+                 ''\((cost|actual)[^)]*\)'', '''', ''g''),
+               ''\m[0-9]+(\.[0-9]+)?\M'', ''#'', ''g'')) AS plan_sig
+    FROM dbe_perf.statement_history
+   WHERE start_time >= ''{{begin_time}}''::timestamptz
+     AND start_time <= ''{{end_time}}''::timestamptz
+     AND unique_query_id <> 0
+)
+SELECT unique_query_id,
        count(*)::bigint AS exec_cnt,
-       count(DISTINCT CASE WHEN NULLIF(trim(COALESCE(query_plan, '''')), '''') IS NOT NULL
-                           THEN md5(regexp_replace(regexp_replace(query_plan, ''\((cost|actual)[^)]*\)'', '''', ''g''), ''[0-9]+(\.[0-9]+)?'', ''#'', ''g''))
-                      END)::bigint AS distinct_plans,
+       count(DISTINCT plan_sig)::bigint AS distinct_plans,
        round(min(db_time) / 1000.0, 2) AS min_ms,
        round(avg(db_time) / 1000.0, 2) AS avg_ms,
        round(max(db_time) / 1000.0, 2) AS max_ms,
@@ -1487,14 +1498,9 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
        to_char(min(start_time), ''YYYY-MM-DD HH24:MI:SS'') AS first_seen,
        to_char(max(start_time), ''YYYY-MM-DD HH24:MI:SS'') AS last_seen,
        substr(min(query), 1, 120) AS query_sample
-  FROM dbe_perf.statement_history
- WHERE start_time >= ''{{begin_time}}''::timestamptz
-   AND start_time <= ''{{end_time}}''::timestamptz
-   AND unique_query_id <> 0
+  FROM samples
  GROUP BY unique_query_id
-HAVING count(DISTINCT CASE WHEN NULLIF(trim(COALESCE(query_plan, '''')), '''') IS NOT NULL
-                           THEN md5(regexp_replace(regexp_replace(query_plan, ''\((cost|actual)[^)]*\)'', '''', ''g''), ''[0-9]+(\.[0-9]+)?'', ''#'', ''g''))
-                      END) > 1
+HAVING count(DISTINCT plan_sig) > 1
     OR (max(db_time) > 500000 AND max(db_time) > GREATEST(min(db_time), 1000) * 5)
  ORDER BY total_ms DESC
  LIMIT {{limit}};

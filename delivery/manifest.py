@@ -96,10 +96,10 @@ COMMON = {
         "schema_infer.py", "search_path.py", "sqlpair.py",
         "spillnote.py", "sqlnotfound.py", "sqlqualify.py", "sqlrefs.py", "sysdict.py", "sysobjects.py",
         "syssql.py", "timeline.py", "timewin.py", "windata.py",
-        "triage/__init__.py", "triage/budget.py", "triage/changes.py", "triage/compare.py", "triage/dispatch.py",
+        "triage/__init__.py", "triage/budget.py", "triage/candidates.py", "triage/changes.py", "triage/compare.py", "triage/dispatch.py",
         "triage/pack.py", "triage/sql_delta.py", "triage/summary.py", "triage/time_model.py",
         "evidence/__init__.py", "evidence/gate.py", "evidence/grounding.py", "evidence/kb_policy.py", "evidence/ledger.py", "evidence/pack.py",
-        "evidence/peer_review.py", "evidence/renderer.py", "evidence/schema.py",
+        "evidence/peer_review.py", "evidence/renderer.py", "evidence/schema.py", "evidence/corrections.py", "evidence/submission.py",
         "memory/__init__.py", "memory/exemptions.py", "memory/store.py",
         # 交互耗时报告(v1.4.14):运维在终端里运行,不是技能(模型看不到)
         "timing/__init__.py", "timing/analysis.py", "timing/cli.py", "timing/grmplog.py", "timing/mask.py",

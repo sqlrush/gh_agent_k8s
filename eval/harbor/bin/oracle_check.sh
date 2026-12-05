@@ -82,10 +82,6 @@ done
 "${DC[@]}" cp "$ANSWER_FILE" "main:/oracle/answer.md" >/dev/null 2>&1
 "${DC[@]}" cp "$TD/tests" main:/oracle/tests >/dev/null 2>&1
 "${DC[@]}" exec -T -u root main chmod -R a+rX /oracle
-if [ "$TASK" = G02-env-like-collate ]; then
-  "${DC[@]}" exec -T db cat /tmp/g02-actual-plan.txt > "$WORK/oracle-plan.txt"
-  "${DC[@]}" cp "$WORK/oracle-plan.txt" main:/logs/agent/oracle-plan.txt >/dev/null
-fi
 solve_rc=0
 "${DC[@]}" exec -T "${EXEC_ENV[@]}" main python3 -I /oracle/oracle_run.py /oracle/solve.sh /oracle/answer.md \
   /oracle/instruction.md /logs/agent/trajectory.json || solve_rc=$?

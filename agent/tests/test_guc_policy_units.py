@@ -31,7 +31,12 @@ def test_categories_do_not_overlap_and_names_are_known():
 @pytest.mark.parametrize("text,expect", [
     ("处置:调大 random_page_cost 到 1.1", [("random_page_cost", "不在")]),
     ("不要调大 query_dop", []),                                   # 禁止句不是建议
-    ("SET statement_timeout = 5000", []),                        # 工具自己会话里的语句
+    ("生产实例 shared_buffers 等全局参数不因单次指标调整。", []),
+    ("不能因为一次采样就调高 shared_buffers", []),
+    ("仅凭单次采样调整 shared_buffers", [("shared_buffers", "不在")]),
+    ("不因单次指标调整 shared_buffers，但可以调高 wal_buffers", [("wal_buffers", "不在")]),
+    ("不因单次告警而停库即可调大 shared_buffers", [("shared_buffers", "不在")]),
+    ("SET statement_timeout = 5000", [("statement_timeout", "D 类")]),  # 回答里的命令也是建议
     ("需运维评估后调大 autovacuum_max_workers", []),
     ("调大 autovacuum_max_workers", [("autovacuum_max_workers", "A 类")]),
     ("只对这条 SQL 在会话级 SET work_mem='64MB'", []),
@@ -66,12 +71,26 @@ def _texts(path: pathlib.Path):
     if path.suffix == ".md":
         return list(enumerate(raw.splitlines(), 1))
     tree = ast.parse(raw)
-    docs = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)}
+    internal = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)}
+    for n in ast.walk(tree):
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.args
+                and (n.func.attr == "execute" or (path.name == "store_graph.py" and n.func.attr == "run"))):
+            internal.update(id(part) for part in ast.walk(n.args[0]))  # 驱动接收的 SQL、图查询
+        if path.name == "gsql_backend.py" and isinstance(n, ast.FunctionDef) and n.name == "_prefix":
+            internal.update(id(part) for part in ast.walk(n))  # 交给 gsql 的会话初始化语句
     out = []
     for node in ast.walk(tree):            # 文档字符串是写给开发者的,不进输出,不扫
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in internal:
             out.append((node.lineno, node.value))
     return out
+
+
+def test_internal_sql_and_visible_sql_are_distinguished_by_their_caller(tmp_path):
+    path = tmp_path / "report.py"
+    sql = "SET statement_timeout = 5000"
+    path.write_text(f'db.execute("{sql}")\nprint("{sql}")\n', encoding="utf-8")
+    assert _texts(path) == [(2, sql)]
+    assert gp.violations(_texts(path)[0][1])
 
 
 def _sources():

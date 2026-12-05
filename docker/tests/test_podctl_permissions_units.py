@@ -38,8 +38,7 @@ def _eval_glob_rules(rules: dict, target: str) -> str:
     'python3 "${GSDB_SKILLS_DIR}/gaussdb-explain/scripts/explain.py" --sql-stdin 2>&1',
 ])
 def test_bash_allows_safe_restricted_read_only_and_skill_scripts(cmd):
-    rules = podctl.opencode_permissions({"AGENT_ROLE": "runtime"})["bash"]
-    assert _eval_glob_rules(rules, cmd) == "allow", cmd
+    assert podctl.toolscope.Scope({}).shell(cmd)
 
 
 @pytest.mark.parametrize("cmd", [
@@ -84,8 +83,8 @@ def test_bash_allows_safe_restricted_read_only_and_skill_scripts(cmd):
     "find /tmp -execdir id ;",
 ])
 def test_bash_denies_non_readonly_flags_and_sensitive_paths(cmd):
-    rules = podctl.opencode_permissions({"AGENT_ROLE": "runtime"})["bash"]
-    assert _eval_glob_rules(rules, cmd) == "deny", cmd
+    with pytest.raises(ValueError):
+        podctl.toolscope.Scope({}).shell(cmd)
 
 
 @pytest.mark.parametrize("path,want", [
@@ -101,6 +100,39 @@ def test_bash_denies_non_readonly_flags_and_sensitive_paths(cmd):
 def test_read_permission_blocks_sensitive_files_and_allows_kb(path, want):
     rules = podctl.opencode_permissions({"AGENT_ROLE": "runtime"})["read"]
     assert _eval_glob_rules(rules, path) == want, path
+
+
+def test_config_beside_installed_skills_allows_read_only_discovery_and_image_execution(tmp_path):
+    config = tmp_path / "config" / "opencode"
+    config.mkdir(parents=True)
+    env = {"XDG_CONFIG_HOME": str(config.parent), "OPENCODE_CONFIG": str(config / "opencode.json"),
+           "WORKSPACE": str(tmp_path), "AGENT_ROLE": "kb-import"}
+    scope = podctl.toolscope.Scope(env)
+    relative = pathlib.Path("gaussdb-wdr/scripts/wdr.py")
+    discovery = config / "skills" / relative
+    installed = podctl.toolscope.IMAGE_SKILLS / relative
+    assert scope.path(discovery) == discovery
+    assert scope.skill(str(discovery)) == scope.skill(str(installed)) == installed
+    assert _eval_glob_rules(podctl.opencode_permissions(env)["bash"], "python3 %s render --help" % installed) == "allow"
+    for private in (config, config / "opencode.json", config / "plugins"):
+        with pytest.raises(podctl.toolscope.ScopeError):
+            scope.path(private)
+    with pytest.raises(podctl.toolscope.ScopeError):
+        scope.path(discovery, write=True)
+
+
+@pytest.mark.parametrize("root", ["$GSDB_SKILLS_DIR", "/data/config/opencode/skills", str(podctl.toolscope.IMAGE_SKILLS)])
+def test_diagnose_triage_accepts_the_documented_literal_question(root):
+    script = root + "/gaussdb-diagnose/scripts/diagnose.py"
+    block = " <<'QUESTION'\n查询 a > 5 的原因\nQUESTION"
+    header = "python3 %s triage --session fixture --query-stdin" % script
+    scope = podctl.toolscope.Scope({})
+    for active in (header, header.replace("triage --session fixture", "--session fixture triage")):
+        assert _eval_glob_rules(podctl.opencode_permissions({})["bash"], active + block) == "allow"
+        assert scope.shell(active + block).endswith(block)
+    for other in (header.replace(" --query-stdin", ""), header.replace(" triage ", " render ")):
+        with pytest.raises(podctl.toolscope.ScopeError):
+            scope.shell(other + block)
 
 
 def test_readonly_env_script_locks_skill_and_rootspec_vars():

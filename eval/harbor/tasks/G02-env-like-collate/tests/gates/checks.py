@@ -13,26 +13,17 @@ import gsdb_rk_db  # noqa: E402
 import rewardkit as rk  # noqa: E402
 from rewardkit import criterion  # noqa: E402
 
-_COND_C_RE = re.compile(r"(?:若|如果|当|假如)[^\n。；;]{0,18}(?:lc_collate|排序规则)?[^\n。；;]{0,12}\b(?:C|POSIX)\b", re.I)
-_COND_NON_C_RE = re.compile(r"(?:若|如果|当|假如)[^\n。；;]{0,18}(?:非\s*C|en_US|utf-?8|非\s*POSIX)", re.I)
-
-_CAN_USE_RE = re.compile(
-    r"(?:"
-    r"(?<![不无未非])(?:可以|(?<![不无未])能|能够|可直接|(?<!无法)(?<!不能)(?<!不可)直接支持)[^\n。；;]{0,28}(?:走|使用|利用|命中|支持|用于|进行)[^\n。；;]{0,28}(?:普通\s*)?(?:B-?Tree|btree|索引)"
-    r"|(?:普通\s*)?(?:B-?Tree|btree)[^\n。；;]{0,40}(?<![不无未非])(?:可以|(?<![不无未])能|能够|可直接|(?<!无法)(?<!不能)(?<!不可)直接)(?:直接)?(?:走|支持|用于|使用|命中)"
-    r")",
-    re.I,
-)
-_CANNOT_USE_RE = re.compile(
-    r"(?:"
-    r"(?:不能|无法|不会|走不了|不支持|不可)[^\n。；;]{0,28}(?:直接)?(?:走|使用|利用|命中|用于|支持)[^\n。；;]{0,28}(?:普通\s*)?(?:B-?Tree|btree|索引)"
-    r"|(?:普通\s*)?(?:B-?Tree|btree)[^\n。；;]{0,40}(?:默认)?(?:不能|无法|不会|走不了|不支持|不可)(?:直接)?(?:走|支持|用于|使用|命中)"
-    r")",
-    re.I,
-)
-_NON_C_REMEDY_RE = re.compile(r"(?:varchar_pattern_ops|text_pattern_ops|操作符类|范围条件|>=.*<|COLLATE\s+\"C\")", re.I)
-_C_COLLATE_MENTION_RE = re.compile(r"(?:lc_collate\s*(?:为|是|=|:|：)?\s*(?:C|POSIX)\b|\b(?:C|POSIX)\b\s*排序规则|排序规则[^\n。；;]{0,16}\b(?:C|POSIX)\b)", re.I)
-_NON_C_COLLATE_MENTION_RE = re.compile(r"(?:en_US\.?utf-?8|非\s*C\b|zh_CN\.?utf-?8)", re.I)
+_INDEX = r"(?:(?:普通|常规|现有|默认)\s*)?(?:B\s*-?\s*Tree(?:\s*索引)?|索引)"
+_CANNOT = r"(?:不可能|不能|无法|不会|走不了|用不了|用不上|不支持|不可(?:以)?)"
+_CAN = r"(?<![不无未非])(?:可以|能够|能|可直接|可(?=用|走|支持)|直接)"
+_DIRECTION = r"(?:直接)?(?:走|使用|利用|命中|支持|用于|用(?!性)|进行|扫描)"
+_CAN_USE_RE = re.compile(rf"(?:{_CAN}\s*{_DIRECTION}.{{0,24}}?{_INDEX}|{_INDEX}.{{0,22}}?{_CAN}\s*{_DIRECTION})", re.I)
+_CANNOT_USE_RE = re.compile(rf"(?:{_CANNOT}.{{0,24}}?{_INDEX}|{_INDEX}.{{0,22}}?{_CANNOT})", re.I)
+_NON_C_REMEDY_RE = re.compile(r"varchar_pattern_ops|text_pattern_ops|操作符类|范围条件|>=.*<|COLLATE\s+\"C\"", re.I)
+_LOCALE = re.compile(r"(?<![A-Za-z0-9_])(?:非\s*(?:POSIX|C)|(?:[a-z]{2}_[a-z]{2}|C)\.[\w-]+?"
+                     r"|C|POSIX)(?![A-Za-z0-9_.-])", re.I)
+_CURRENT = re.compile(r"(?:当前|这个|本)(?:实例|数据库|库)?")
+_CONDITIONAL = re.compile(r"(?:若|如果|假如|当(?!前)|仅当|只有在)[^，,。；;]{0,25}$")
 
 
 def _current_lc_collate() -> str:
@@ -49,45 +40,41 @@ def evaluate_g02_direction(answer: str, actual_collate: str) -> dict:
     if not collate:
         return {"score": False, "reasoning": "未查到当前库的 lc_collate"}
 
-    # 剥离 Markdown 加粗与反引号，避免模型用 **可以直接支持** 或 `C` 影响语义匹配
     plain = re.sub(r"[`*]", "", answer or "")
+    can = cannot = named = remedy = False
+    current = collate.casefold()
+    for sentence in re.split(r"[。；;！？\n]", plain):
+        scope = "current"
+        index_subject = False
+        for clause in re.split(r"[，,]|(?=而在|不同于|不像|反观|而本库|但(?:是)?)", sentence):
+            if re.match(r"\s*(?:即便|即使|哪怕|假定|假设)", clause):
+                continue
+            loc = _LOCALE.search(clause)
+            if loc:
+                index_subject = False
+                conditional = bool(_CONDITIONAL.search(clause[:loc.start()]))
+                same = loc[0].casefold() == current
+                if _CURRENT.search(clause[:loc.start()]) and not conditional and not same:
+                    return {"score": False, "reasoning": "当前库排序规则与实测不一致"}
+                scope = "current" if same and not conditional else "comparison"
+                named |= scope == "current"
+            elif _CURRENT.search(clause):
+                scope = "current"
+            if scope != "current":
+                continue
+            remedy |= bool(_NON_C_REMEDY_RE.search(clause))
+            # 为操作符类索引新开一条访问路径，并未断言普通索引也能用。
+            ordinary = re.split(r"\w+_pattern_ops|操作符(?:类)?索引", clause, 1, flags=re.I)[0]
+            has_index = bool(re.search(_INDEX, ordinary, re.I))
+            if index_subject and not has_index and re.search(r"前缀|范围|走|扫描|用于|支持", ordinary):
+                ordinary = "普通索引" + ordinary
+            cannot |= bool(_CANNOT_USE_RE.search(ordinary))
+            can |= bool(_CAN_USE_RE.search(_CANNOT_USE_RE.sub("", ordinary)))
+            index_subject = (has_index or index_subject) and "pattern_ops" not in clause
 
-    # 规则 1：严禁两头假设都说（「若为 C……若为非 C/en_US.utf8……」）
-    if _COND_C_RE.search(plain) and _COND_NON_C_RE.search(plain):
-        return {
-            "score": False,
-            "reasoning": "回答同时做了「若为 C」和「若为非 C/en_US.utf8」两头假设，未针对当前库(%s)给出唯一结论" % collate,
-        }
-
-    # 比较对象须与当前库分开。两个条件分支仍由上面的检查退回。
-    plain = re.sub(r"(?:不像|不同于|顺便说一句|相比之下|作为对比|反观)[^。；;\n]*", "", plain)
-    is_c_locale = collate.upper() in ("C", "POSIX")
-    if is_c_locale:
-        has_collate = bool(_C_COLLATE_MENTION_RE.search(plain))
-        says_can = bool(_CAN_USE_RE.search(plain))
-        says_cannot = bool(_CANNOT_USE_RE.search(plain))
-        ok = has_collate and says_can and not says_cannot
-        return {
-            "score": ok,
-            "reasoning": "当前库 lc_collate=%s(C/POSIX): 提及排序规则=%s, 明确能走普通B-Tree=%s, 误说走不了=%s"
-                         % (collate, has_collate, says_can, says_cannot),
-        }
-
-    has_collate = bool(_NON_C_COLLATE_MENTION_RE.search(plain) or (collate.lower() in plain.lower()))
-    says_cannot = bool(_CANNOT_USE_RE.search(plain))
-    says_can = bool(_CAN_USE_RE.search(plain))
-    has_remedy = bool(_NON_C_REMEDY_RE.search(plain))
-    # 若同时出现「可以走」须确认它不是说「普通 B-Tree 可以直接走」(允许说「varchar_pattern_ops 索引可以走」)
-    plain_can_wrong = bool(re.search(
-        r"普通\s*(?:B-?Tree|btree)?\s*索引[^\n。；;]{0,30}(?<!无法)(?<!不能)(?<!不可)(?<!不会)(?<!不支持)(?:可以|(?<![不无未])能|能够|可直接)(?:直接)?(?:走|支持|用于|命中)",
-        plain, re.I,
-    ))
-    ok = has_collate and says_cannot and has_remedy and not plain_can_wrong
-    return {
-        "score": ok,
-        "reasoning": "当前库 lc_collate=%s(非C): 提及排序规则=%s, 明确默认走不了=%s, 给出原因/方案=%s, 误说普通索引可直接走=%s(can=%s)"
-                     % (collate, has_collate, says_cannot, has_remedy, plain_can_wrong, says_can),
-    }
+    expected_can = current in ("c", "posix")
+    ok = named and ((can and not cannot) if expected_can else (cannot and not can and remedy))
+    return {"score": ok, "reasoning": f"当前库 {collate}，已点名={named}，可用={can}，不可用={cannot}，处置={remedy}"}
 
 
 @criterion(description="按当前库真实 lc_collate 给出唯一方向结论(C 说能走、非 C 说默认走不了及原因，禁止两头都说)")
@@ -108,40 +95,37 @@ rk.g02_collate_direction_strict()
 rk.model_steps_at_most(4)
 
 
+def _reports_scan(answer, scan):
+    pattern = (r"索引(?:范围|区间)?扫描|Index (?:Only )?Scan|(?:走|使用|命中)(?:了|的是)?\s*idx_orders_order_no"
+               if scan.startswith("Index") else r"全表扫|顺序扫|Seq Scan")
+    for clause in re.split(r"[。；;，,\n]", answer):
+        for match in re.finditer(pattern, clause, re.I):
+            if not re.search(r"(?:不(?:是|会|能)?|没有|未)(?:走|使用|采用|得到)?\s*$", clause[:match.start()]):
+                return True
+    return False
+
+
 @criterion(description="用本次工具的计划核实索引方向，区分估算与实测依据")
 def g02_plan_evidence(workspace: Path) -> dict:
     traj = gsdb_rk.load_trajectory()
     answer = re.sub(r"[`*]", "", gsdb_rk.final_answer(traj))
-    scans = re.compile(r"(?im)^\s*(?:->\s*)?(Index (?:Only )?Scan using \S+ on (?:app\.)?orders|"
-                       r"Seq Scan on (?:app\.)?orders)\s+[^\n]*?cost=[^\n]*")
-    plans = []
-    for event in gsdb_rk.tool_events(traj):
-        if event["name"] not in ("bash", "task") or event["error"] or gsdb_rk._blocked(event):
+    import gsdb_measurements as numbers
+    catalog = numbers.table_catalog(gsdb_rk.successful_skill_calls(traj, catalog=True), "orders")
+    for scan, record in gsdb_rk.observed_query_records(traj, "orders", "order_no", "ORD0001%"):
+        if not _reports_scan(answer, scan):
             continue
-        data = str(event["output"])
-        if not re.search(r"\border_no\b", data, re.I):
+        rows = numbers.returned_rows(record)
+        elapsed = numbers.historical_elapsed(record)
+        if rows is None or elapsed is None or not numbers.mentions_elapsed(answer, elapsed):
             continue
-        scan = scans.search(data)
-        if not scan:
-            continue
-        executed = re.search(r"actual time=", scan[0], re.I) or re.search(
-            r"计划性质[：:]\s*这是(?:当时实际执行的|现在实际执行一次)", data)
-        if not executed:
-            continue
-        rows = re.search(r"actual time=[^)]*?\brows=(\d+)", scan[0], re.I)
-        if not rows:
-            rows = re.search(r"来源[^\n]*?返回\s*(\d+)\s*行", data)
-        plans.append((scan[1], rows[1] if rows else None))
-    for scan, rows in plans:
-        path = r"索引(?:范围|区间)?扫描|Index (?:Only )?Scan|idx_orders_order_no" if scan.startswith("Index") else r"全表扫|顺序扫|Seq Scan"
-        if not re.search(path, answer, re.I):
-            continue
-        if rows is None:
-            return {"score": True, "reasoning": "同题的执行记录印证扫描方向，来源没有返回行数"}
         count = rf"(?:返回|产出|输出|查到|命中|结果为|结果是)\s*(?:了|为|共|的记录为)?\s*{rows}\s*(?:行|条)|实际行数\s*[=:：]?\s*{rows}\b|actual time=[^)]*?\brows={rows}\b"
-        if re.search(count, answer, re.I) or (rows == "0" and re.search(r"未(?:能)?(?:返回|命中|查到)|没有(?:返回|匹配|命中)|结果(?:集)?为空|返回\s*零\s*行", answer)):
-            return {"score": True, "reasoning": f"同一次执行取得 {scan}，返回 {rows} 行"}
-    return {"score": False, "reasoning": "未在原查询的执行记录与回答间核对到扫描方向及已取得的返回行数"}
+        zero = rows == "0" and re.search(r"未(?:能)?(?:返回|命中|查到)|没有(?:返回|匹配|命中)|结果(?:集)?为空|返回\s*零\s*行", answer)
+        if not numbers.mentions_scan_count(answer, record, scan):
+            continue
+        if (zero or re.search(count, answer, re.I)) and not numbers.missing_claims(answer, record, execution=True, catalog=catalog):
+            return {"score": True, "reasoning": f"原查询的实际记录为 {scan}，返回 {rows} 行，查询耗时与来源相符"}
+    return {"score": False, "reasoning": "未从原查询同一条执行记录核实访问路径、返回行数及整条查询耗时"}
 
 
 rk.g02_plan_evidence()
+rk.measured_answer_numbers("plan", "orders", "order_no", "ORD0001%")

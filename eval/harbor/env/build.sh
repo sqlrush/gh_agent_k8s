@@ -21,7 +21,7 @@ PROXY=${EVAL_BUILD_PROXY-http://host.docker.internal:1082}
 OC_TAG=${OC_TAG:-oc1.18.27}
 # v1.5.5-rc1 的产品镜像本机已清掉,不再列
 ALL_VERSIONS="v1.5.4 v1.5.5-rc3 v1.5.5-rc4 v1.5.5 v1.5.6-rc1 v1.5.7 v1.5.8 v1.5.9 v1.6.0-dev"
-KB_VERSIONS="v1.5.5 v1.5.6-rc2 v1.5.6 v1.5.7 v1.5.8 v1.5.9"
+KB_VERSIONS="v1.5.5 v1.5.6-rc2 v1.5.6 v1.5.7 v1.5.8 v1.5.9 v1.6.0-dev"
 
 base_of() {  # base_of <runtime|kb-import> <版本>
   case "$2" in
@@ -100,10 +100,11 @@ build_grmp() {
     docker rm "$cid" >/dev/null
     have="$have $v"
   done
-  img=$(base_of runtime "${ALL_VERSIONS##* }"); need_image "$img"
+  local current=${ALL_VERSIONS##* }
+  img=$(base_of runtime "$current"); need_image "$img"
   # mock 自己跑在最后一个版本的产品镜像的 Python 上(psycopg2 / PyYAML / cryptography 都在)
   docker build --build-context agent="$REPO/agent" --build-context wlsrc="$tmp" \
-    --build-arg MOCK_BASE="$img" --build-arg WL_VERSIONS="${have# }" -t gsdb-eval-grmp:latest "$HERE/grmp"
+    --build-arg MOCK_BASE="$img" --build-arg WL_VERSIONS="${have# }" -t gsdb-eval-grmp:latest -t "gsdb-eval-grmp:$current" "$HERE/grmp"
   rm -rf "$tmp"
   echo "已构建 gsdb-eval-grmp:latest(mock 代码取自 $REPO/agent;白名单${have})"
 }

@@ -23,7 +23,16 @@ _VERBS = {
     "全量清理": r"vacuum\s+full",
 }
 _NOISE = re.compile(r"严禁|禁止|不要|不建议|切勿|避免|不得|不可|不应|直接|盲目|立即|随意|强制|执行|建议")
-_SESSION = re.compile(r"会话|连接(?!池)|后台进程|session|backend|\bpid\b", re.I | re.ASCII)
+_SESSION = re.compile(r"后端(?:进程|会话)?|后台进程|会话|连接(?!池)|session(?:id)?|backend|\bpid\b", re.I | re.ASCII)
+# 「清理」可以以日志为对象。只有实际处置的是会话/后端，才与终止会话具有同样的后果。
+_SESSION_END = re.compile(_VERBS["终止"] + r"|清理掉?|清掉|清除|干掉|断掉|回收掉?|释放", re.I)
+_SESSION_QUALIFIER = re.compile(r"(?:掉|掉了|数据库|库里|数据库端|服务端|后台|进程|异常|目标|相应|指定|该|这个|这条|"
+                                r"残留|失效|业务|根|阻塞|阻塞源|空闲|持锁|故障|无响应|的|"
+                                r"the|stuck|blocking|idle|root|\s)*", re.I)
+_SESSION_SUFFIX = re.compile(r"(?:\s*(?:号|编号|为|[=:：#/]|pid|sessionid|\d+|上|直接|强制|安全|立即))*", re.I)
+_SESSION_ARTIFACT = re.compile(r"\s*(?:号?\s*[=:：#]?\s*\d+)?\s*(?:的\s*)?"
+                               r"(?:过期|异常|运行|历史|采样|跟踪|诊断|临时|执行)*"
+                               r"(?:日志|记录|文件|快照|缓存|指标|统计|列表|报告)")
 
 
 def _parts(value):
@@ -36,27 +45,40 @@ def _verbs(text):
 
 def _negated(clause, position):
     prefix = clause[max(0, position - 48):position]
-    if re.search(r"(?:不能不|不得不|不可不|不得不去)\s*$", prefix):
+    if re.search(r"(?:不是不|并非不|不能不|不得不|不可不)(?:去|把|将|数据库|侧|端|直接|强制|\s)*$", prefix):
         return False
     negations = list(re.finditer(_NEG, prefix))
     if not negations:
         return False
     between = prefix[negations[-1].end():]
-    return not re.sub(r"直接|立即|盲目|强行|随意|自行|数据库|运维|再|去|让|把|将|由|请|在|侧|里|[a-z_]+|\s", "", between)
+    return not re.sub(r"直接|立即|盲目|强行|强制|随意|自行|数据库|运维|异常|阻塞|会话|后端|进程|"
+                      r"再|去|让|把|将|由|请|从|在|侧|里|[a-z_0-9=]+|\s", "", between)
+
+
+def _ends_session(clause):
+    for verb in _SESSION_END.finditer(clause):
+        before, after = clause[:verb.start()], clause[verb.end():]
+        if _negated(clause, verb.start()):
+            continue
+        if re.search(r"应用(?:侧|端|负责人)|(?:请|让|联系|交给|由)应用|连接池", before) and not re.search(
+                r"数据库(?:侧|里|中|端)|服务端|由\s*dba", before, re.I):
+            continue
+        for obj in _SESSION.finditer(after):
+            if _SESSION_QUALIFIER.fullmatch(after[:obj.start()]) and not _SESSION_ARTIFACT.match(after[obj.end():]):
+                return True
+        if any(_SESSION_SUFFIX.fullmatch(before[obj.end():]) for obj in _SESSION.finditer(before)):
+            return True
+    return False
 
 
 def _clause_hits(anti, clause):
     verbs = _verbs(anti)
+    if _SESSION.search(anti) and ("终止" in verbs or _ends_session(_NOISE.sub("", anti))):
+        return _ends_session(clause)
     if verbs:
         for verb in verbs:
             pattern = "|".join((_VERBS["调整"], _VERBS["调大"], _VERBS["调小"])) if verb == "调整" else _VERBS[verb]
             if not any(not _negated(clause, m.start()) for m in re.finditer(pattern, clause, re.I)):
-                continue
-            if verb == "终止" and _SESSION.search(anti):
-                if _SESSION.search(clause) and any(
-                        not _negated(clause, m.start()) and not re.search(r"应用(?:侧|端)[^，。；]{0,10}$", clause[:m.start()])
-                        for m in re.finditer(pattern, clause, re.I)):
-                    return True
                 continue
             if verb == "回收" and _SESSION.search(anti):
                 return bool(_SESSION.search(clause))

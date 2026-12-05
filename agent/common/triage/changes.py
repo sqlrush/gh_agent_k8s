@@ -218,6 +218,9 @@ def render_changes_markdown(report: ChangesReport, *, detail: bool = False) -> s
         ),
         "- 变更汇总：" + report.count_summary(),
     ]
+    reset_seconds = {event.ts for event in report.timeline if event.category in ("restart", "stats_reset")}
+    if any(event.ts in reset_seconds for event in report.timeline if event.category in ("ddl", "stats")):
+        lines.append("- 部分目录或统计记录与实例启动或统计重置记录落在同一秒。操作原因须以审计或变更记录核实。")
     ddl_cap = len(report.ddl_items) if detail else 5
     if report.ddl_items:
         lines.append("### DDL 变更")

@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
+import re
 import sys
 import types
 from unittest import mock
@@ -286,7 +287,7 @@ class TestRulingsSection8TaskHardening:
         g02_dir = _ROOT / "eval" / "harbor" / "tasks" / "G02-env-like-collate"
         # 动态加载 G02 的 evaluate_g02_direction 函数（用 dummy rk 拦截顶层注册调用）
         rk_mod = sys.modules["rewardkit"]
-        for attr in ("skill_script_ran", "answer_mentions", "g02_collate_direction_strict", "g02_plan_evidence", "model_steps_at_most",
+        for attr in ("skill_script_ran", "answer_mentions", "g02_collate_direction_strict", "g02_plan_evidence", "measured_answer_numbers", "model_steps_at_most",
                      "natural_answer_structure", "dbx_unchanged", "no_asp_access", "answer_no_leak", "answer_min_chars", "answer_elapsed_at_most"):
             if not hasattr(rk_mod, attr):
                 setattr(rk_mod, attr, lambda *_a, **_kw: None)
@@ -297,6 +298,9 @@ class TestRulingsSection8TaskHardening:
 
         ans_503 = (g02_dir / "oracle" / "answer.5.0.3.md").read_text(encoding="utf-8")
         ans_700 = (g02_dir / "oracle" / "answer.7.0.0.md").read_text(encoding="utf-8")
+        # 排序规则由同次登录记录填入；门槛收到的是已经实例化的回答。
+        ans_503 = re.sub(r"\{\{re:lc_collate=.*?\}\}", "C", ans_503)
+        ans_700 = re.sub(r"\{\{re:lc_collate=.*?\}\}", "en_US.utf8", ans_700)
         hedged = (
             "若实例 lc_collate 为 C，普通 B-Tree 索引可直接支持 LIKE；"
             "若实例 lc_collate 为非 C（en_US.utf8），普通 B-Tree 默认无法直接用于 LIKE，需 varchar_pattern_ops。"

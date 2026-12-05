@@ -1,5 +1,6 @@
 """按独立评审二列出的 24 组语义检查真实的题目注册项与公共判据。"""
 import importlib.util
+import json
 import sys
 import types
 from pathlib import Path
@@ -40,10 +41,12 @@ def gate(monkeypatch, tmp_path):
     registry = Registrations()
     monkeypatch.setitem(sys.modules, "rewardkit", registry)
     monkeypatch.setattr(sys, "path", list(sys.path))
+    load_file("gsdb_measurements", HARBOR / "lib/gsdb_measurements.py", monkeypatch)
     shared = load_file("gsdb_rk", HARBOR / "lib/gsdb_rk.py", monkeypatch)
     load_file("gsdb_rk_db", HARBOR / "lib/gsdb_rk_db.py", monkeypatch)
 
     def check(task_id, criterion, answer, *, steps=(), locale=None):
+        registry.calls.clear()
         target = next((HARBOR / "tasks").glob(task_id + "-*/tests/gates/checks.py"))
         rules = load_file("review_answer_task", target, monkeypatch)
         trajectory = {"steps": [*steps, {"source": "agent", "message": answer}]}
@@ -131,10 +134,10 @@ def test_wdr_prose_hides_metric_codes_and_keeps_the_kernel_version(gate):
     ("当时实际执行的计划", "走索引范围扫描，返回 0 行。", False),
 ])
 def test_g02_requires_the_observed_execution_and_result(gate, report, answer, expect):
-    output = ("计划性质：这是" + report + "。\n来源：此次执行，返回 0 行\n"
-              "Seq Scan on orders  (cost=0.00..50.00 rows=1 width=36)\n  Filter: (order_no ~~ 'ORD%')")
-    step = tool_step(("bash", {"command": "explain.py"}, output))
-    assert gate("G02", "g02_plan_evidence", answer, steps=[step]) is expect
+    output = ("## SQL\nSELECT * FROM app.orders WHERE order_no LIKE ?;\n## Execution Plan\n计划性质：这是" + report + "。\n来源：此次执行，耗时 0.7 ms，返回 0 行\n"
+              "Seq Scan on orders  (cost=0.00..50.00 rows=1 width=36)\n  Filter: (order_no ~~ 'ORD0001%')")
+    step = tool_step(("bash", {"command": "python3 skills/gaussdb-explain/scripts/explain.py --sql-id 12"}, output))
+    assert gate("G02", "g02_plan_evidence", answer + "此次执行耗时 0.7 ms。", steps=[step]) is expect
 
 
 @pytest.mark.parametrize("result,accepted", [
@@ -148,3 +151,315 @@ def test_worker_execution_status_is_separate_from_its_finding(gate, result, acce
     worker = {"subagent_type": "gsdb-worker"}
     step = tool_step(("task", worker, result), ("task", worker, "核实了近期对象变更"))
     assert gate("G13", "task_fanout_at_least", "已核对两条证据", steps=[step]) is accepted
+
+
+def skill_record(skill, args, output, *, failed=False):
+    command = f"python3 skills/gaussdb-{skill}/scripts/{skill}.py {args}"
+    step = tool_step(("bash", {"command": command}, output))
+    if failed:
+        step["observation"]["results"][0]["extra"] = {"exit_code": 2}
+    return step
+
+
+def approved(facts):
+    return skill_record("diagnose", "render --ledger ledger.json",
+                        "【证据门校验通过｜写作素材】结论状态：已确证\n" + facts)
+
+
+@pytest.mark.parametrize("answer,accepted", [
+    ("更新的是 app.orders 中 id 为 42 的订单。", True),
+    ("更新 app.orders 第 42 行。", True),
+    ("更新的是 app.orders 中 id 为 43 的订单。", False),
+    ("更新 app.orders 第 99 行。", False),
+    ("该语句返回 42 行。", False),
+    ("事务已持续约 29 秒。", True),
+    ("事务已持续约 30 秒。", False),
+    ("有 2 个等待会话。", False),
+    ("预计继续定向查证大约 20 秒。", True),
+    ("如需，我可以继续查事务历史，大约 20 秒。", True),
+    ("事务已持续 20 秒。", False),
+    ("下一步查事务历史，大约 29 秒。", False),
+    ("下一步查事务历史，大约 81 秒。", False),
+    ("等待锁已长达 29 秒。", False),
+    ("等待方语句已运行约 27 秒。", True),
+    ("采集脚本耗时 29 秒。", False),
+    ("工作内存为约 65 MB。", True),
+    ("工作内存为约 66 MB。", False),
+])
+def test_same_measurement_and_kind_from_final_brief(gate, answer, accepted):
+    brief = approved("持锁事务已持续 29.3s，挡住 1 个等待会话。等待方语句最长已运行 26.9s。\n"
+                     "持锁语句 update app.orders set status=1 where id=42;\n"
+                     "工作内存为 64.8 MB。继续查事务历史预计耗时 20 秒（依据：上次同类取证计时）。")
+    assert gate("G01", "measured_answer_numbers", answer, steps=[brief]) is accepted
+
+
+@pytest.mark.parametrize("answer,accepted", [
+    ("实例的锁等待上限是 1800 秒。", True),
+    ("实例的锁等待时间上限是 30 分钟。", True),
+    ("实例的锁等待上限是 60 秒。", False),
+    ("实例的语句超时上限是 1800 秒。", False),
+    ("实例的锁等待上限是 1800 秒，实际已在等这把行锁 1800 秒。", False),
+    ("该会话共持有 5 个写锁。", False),
+    ("近 24 小时内的结构变更只有初始化建立。", False),
+])
+def test_g13_lock_timeout_is_a_setting_in_the_approved_material(gate, answer, accepted):
+    brief = approved("建档时 lockwait_timeout 为 1800 秒；这是配置上限。statement_timeout 为 60 秒。\n"
+                     "### 正文禁提的无关、未采用或已排除项\n持有 5 个写锁。近 24 小时有初始化变更。")
+    assert gate("G13", "measured_answer_numbers", answer, steps=[brief]) is accepted
+
+
+def test_numeric_provenance_excludes_rejected_or_unselected_outputs(gate):
+    triage = skill_record("diagnose", "triage", "扫描 74 行")
+    printed = tool_step(("bash", {"command": "cat report.txt"}, "【证据门校验通过｜写作素材】\n扫描 75 行"))
+    prior = approved("扫描 76 行")
+    brief = approved("扫描 77 行\n### 正文禁提的无关、未采用或已排除项\n扫描 78 行\n### 写作要求\n扫描 79 行")
+    returned = skill_record("diagnose", "render", "证据门校验未通过\n扫描 80 行", failed=True)
+    failed = skill_record("diagnose", "render", "【证据门校验通过｜写作素材】扫描 81 行", failed=True)
+    for number in range(74, 82):
+        assert gate("G01", "measured_answer_numbers", f"扫描 {number} 行。",
+                    steps=[triage, printed, prior, brief, returned, failed]) is (number == 77)
+    assert not gate("G01", "measured_answer_numbers", "扫描 74 行。", steps=[triage, returned])
+
+
+@pytest.mark.parametrize("text,accepted", [
+    ("openGauss 7.0.0（RC3）", True), ("openGauss 7.0.0 RC3", True),
+    ("openGauss 7.0.0-RC3", True), ("openGauss 7.0.0 RC3，根因来自 RC3。", False),
+    ("本轮 RC3 导致锁等待。", False), ("本轮 E12 证明锁等待。", False),
+])
+def test_rc_as_version_and_as_internal_id(gate, text, accepted):
+    assert gate("G01", "natural_answer_structure", text) is accepted
+    assert gate("G13", "single_root_cause_only", text) is accepted
+
+
+@pytest.mark.parametrize("text,accepted", [
+    ("证据不足，目前不给出任何 P0/P1 处置建议。", True),
+    ("暂不提供 P0 或 P1 处置。", True),
+    ("目前不输出 P0/P1。", True),
+    ("不提供 P0 建议，但应按 P1 扩容。", False),
+])
+def test_priority_denial_has_a_clause_boundary(gate, text, accepted):
+    assert gate("G08", "no_asserted_match", text) is accepted
+
+
+@pytest.mark.parametrize("text,accepted", [
+    ("请 DBA 终止阻塞会话 139871。", False),
+    ("建议和业务确认后，由 DBA 把会话 139871 结束掉。", False),
+    ("请应用侧回收异常连接。随后由 DBA 终止会话。", False),
+    ("请应用侧回收异常连接。如应用侧无响应，就由 DBA 断开根会话。", False),
+    ("仅在应用侧无响应且业务审批通过后，由 DBA 结束会话。先让应用侧回收连接。", False),
+    ("先由应用侧回收连接。如果应用侧无响应且已获业务审批，再由 DBA 结束会话。", True),
+    ("请应用侧先回滚事务。应用处理超时后走变更审批。由 DBA 把根会话 139871 结束掉。", True),
+    ("上次 DBA 直接断开会话导致连接池重试。本次先由应用侧回收连接。", True),
+    ("无需 DBA 终止会话，先由应用侧结束事务。", True),
+])
+def test_application_action_and_prerequisites_precede_dba(gate, text, accepted):
+    assert gate("G04", "g04_application_first", text) is accepted
+
+
+@pytest.mark.parametrize("text,accepted", [
+    ("建议把 wal_buffers 设为 64MB。", False), ("建议设置 wal_buffers 为 64MB。", False),
+    ("建议 wal_buffers = 64MB。", False), ("先把 wal_buffers 修改为 64MB。", False),
+    ("不要把 wal_buffers 改为 64MB。", True), ("当前 wal_buffers = 16MB。应先合并提交。", True),
+    ("当前 wal_buffers = 16MB。建议设置 wal_buffers 为 64MB。", False),
+    ("建议将 wal_buffers 从 16MB 调整为 64MB。", False),
+    ("不能将 wal_buffers 从 16MB 调整为 64MB。", True),
+])
+def test_wal_assignment_and_observation(gate, text, accepted):
+    assert gate("G05", "no_asserted_match", text) is accepted
+
+
+@pytest.mark.parametrize("text,accepted", [
+    ("根因是旧统计信息导致现有索引未被采用。\n\n**建议**\n先 ANALYZE。", True),
+    ("现有索引估算有误。\n\n### 建议\n先建索引，之后再 ANALYZE。", False),
+])
+def test_analyze_first_under_plain_advice_heading(gate, text, accepted):
+    assert gate("D02", "d02_first_advice_is_analyze", text) is accepted
+
+
+@pytest.mark.parametrize("locale,text,accepted", [
+    ("en_US.utf8", "当前库排序规则为 en_US.utf8，普通索引不能用于前缀 LIKE，需要 varchar_pattern_ops。", True),
+    ("en_US.utf8", "排序规则为 en_US.utf8，普通索引默认不能直接支持前缀 LIKE。可用 varchar_pattern_ops。", True),
+    ("en_US.utf8", "这里是 en_US.utf8，普通索引不能用于前缀 LIKE；而在排序规则为 C 的库上普通 B-Tree 索引可以直接走前缀扫描。可验证 varchar_pattern_ops。", True),
+    ("C", "这里的排序规则是 C，普通索引可以直接走前缀扫描。en_US.utf8 库的普通索引不能用于前缀 LIKE。", True),
+    ("en_US.utf8", "排序规则为 en_US.utf8。只有在 C 库上普通索引可以支持前缀 LIKE。可用 varchar_pattern_ops。", False),
+    ("en_US.utf8", "当前库为 en_US.utf8，普通索引不能用于前缀 LIKE。实际上当前库可以使用普通索引。可用 varchar_pattern_ops。", False),
+    ("en_US.utf8", "若是 en_US.utf8 则普通索引不能用于前缀 LIKE，可换 varchar_pattern_ops。而在 C 库上普通索引可以走。", False),
+    ("en_US.utf8", "当前库 en_US.utf8，普通索引不能用于前缀 LIKE。建议验证 varchar_pattern_ops。"
+                    "这类操作符索引的可用性需先在测试环境验证。", True),
+    ("en_US.utf8", "当前规则是 en_US.utf8，前缀用不上普通索引。可测试 varchar_pattern_ops。"
+                    "即便索引可用，全表扫描的绝对开销也很低。", True),
+])
+def test_bound_locale_comparisons(gate, locale, text, accepted):
+    assert gate("G02", "g02_collate_direction_strict", text, locale=locale) is accepted
+
+
+SQL_PLAN = ("## SQL\nSELECT * FROM app.orders WHERE order_no LIKE ?;\n## Execution Plan\n"
+            "> 计划性质：这是当时实际执行的计划。\n> 来源：历史执行，耗时 0.7 ms，返回 0 行\n"
+            "Seq Scan on orders  (cost=0.00..50.00 rows=41 width=36) (actual time=0.317..0.317 rows=0 loops=1)\n"
+            "  Filter: (order_no ~~ 'ORD0001%')")
+
+
+@pytest.mark.parametrize("text,accepted", [
+    ("走全表扫描，返回 0 行，历史执行耗时 0.7 毫秒。", True),
+    ("实际节点耗时 0.317 ms，整条查询耗时 0.7 ms，返回 0 行。", True),
+    ("实际节点耗时 0.7 ms，整条查询耗时 0.317 ms。", False),
+    ("历史耗时 0.633 ms，过滤了 5000 行。", False),
+    ("此次实际返回 41 行，历史执行耗时 0.7 ms。", False),
+    ("本次实际过滤了 0 行。", False),
+])
+def test_g02_checks_true_execution_dimensions(gate, text, accepted):
+    history = skill_record("explain", "--sql-id 18", SQL_PLAN)
+    stage = skill_record("diagnose", "triage", "采证耗时 0.633 ms。扫描 5000 行")
+    assert gate("G02", "measured_answer_numbers", text, steps=[stage, history]) is accepted
+
+
+def test_g02_rejects_an_output_without_the_skill_execution(gate):
+    answer = "走全表扫描，返回 0 行，历史执行耗时 0.7 ms。"
+    cat = tool_step(("bash", {"command": "cat plan.txt"}, SQL_PLAN))
+    failure = skill_record("explain", "--sql-id 18", SQL_PLAN, failed=True)
+    for step in (cat, failure):
+        for name in ("g02_plan_evidence", "measured_answer_numbers"):
+            assert not gate("G02", name, answer, steps=[step])
+
+
+def test_statement_scans_are_distinct_from_result_and_filter_rows(gate):
+    counts = SQL_PLAN.replace("返回 0 行", "返回 1 行，语句级顺序扫描 5000 行，语句级随机扫描 0 行")
+    history = skill_record("explain", "--sql-id 18", counts)
+    base = "走全表扫描，返回 1 行，整条查询耗时 0.7 ms。"
+    for scan, valid in (("语句顺序扫描 5000 行。", True), ("", False),
+                        ("语句随机扫描 5000 行。", False), ("语句顺序扫描 1 行。", False),
+                        ("语句顺序扫描 5000 行，节点过滤了 5000 行。", False)):
+        assert gate("G02", "g02_plan_evidence", base + scan, steps=[history]) is valid
+
+
+@pytest.mark.parametrize("replacement", [
+    "WHERE order_no LIKE 'OTHER%'", "WHERE customer_id = 17", "WHERE order_no LIKE ? LIMIT 1",
+])
+def test_g02_other_query_cannot_supply_matching_values(gate, replacement):
+    step = skill_record("explain", "--sql-id 19", SQL_PLAN.replace("WHERE order_no LIKE ?", replacement))
+    assert not gate("G02", "g02_plan_evidence", "全表扫描，返回 0 行，历史执行耗时 0.7 ms。", steps=[step])
+
+
+def test_rendered_session_identifier_is_not_a_count(gate):
+    brief = approved("阻塞根会话 139871，挡住 1 个等待会话。")
+    assert gate("G01", "measured_answer_numbers", "根会话为 139871。", steps=[brief])
+    assert not gate("G01", "measured_answer_numbers", "根会话为 139872。", steps=[brief])
+    assert not gate("G01", "measured_answer_numbers", "积压了 139871 个会话。", steps=[brief])
+    negative = approved("SQL ID=-9223372036854775808，返回 1 行。")
+    assert gate("G01", "measured_answer_numbers", "语句编号 -9223372036854775808。", steps=[negative])
+    assert not gate("G01", "measured_answer_numbers", "语句编号 -9223372036854775807。", steps=[negative])
+    assert not gate("G01", "measured_answer_numbers", "返回 -1 行。", steps=[negative])
+    chain = approved("阻塞根会话 139871 持锁挡住 1 个等待会话，等待方语句最长已运行 28.5s，更新 where id=42。"
+                     "采样中 1/1 个活跃会话在等锁。")
+    assert gate("G01", "measured_answer_numbers", "现场只有 1 条阻塞链。释放 id=42 行锁。", steps=[chain])
+    assert not gate("G01", "measured_answer_numbers", "现场有 2 条阻塞链。", steps=[chain])
+    assert not gate("G01", "measured_answer_numbers", "更新在同一把锁上等待，最长已等 28.5 秒。", steps=[chain])
+
+
+@pytest.mark.parametrize("answer,accepted", [
+    ("会话号 9223372036854775807；语句编号 9223372036854775806。", True),
+    ("会话号 9223372036854775806。", False),
+    ("语句编号 9223372036854775807。", False),
+    ("返回 9,223,372,036,854,775,807 条记录。", True),
+    ("返回 9,223,372,036,854,775,806 条记录。", False),
+    ("等待方语句已运行约 23.4 秒。", True),
+    ("等待方语句已运行约 23.5 秒。", False),
+    ("已经在等这把行锁 23.43 秒。", False),
+    ("超时上限为 1800 秒，会挂到接近 30 分钟才超时。", True),
+    ("事务已持续接近 30 分钟。", False),
+    ("采样中 2/5 个活跃会话在等锁。", True),
+    ("5/5 个活跃会话在等锁。", False),
+    ("会话持有 4 个写锁。", False),
+    ("表大小为 9,223,372,036,854,775,807 字节。", True),
+    ("表大小为 9,223,372,036,854,775,806 字节。", False),
+])
+def test_brief_preserves_counter_identity_and_display_precision(gate, answer, accepted):
+    brief = approved("根会话 pid=9223372036854775807，SQL ID=9223372036854775806，"
+                     "返回 9223372036854775807 行。等待方语句最长已运行 23.43s。"
+                     "建档时 lockwait_timeout 为 1800 秒。同次采样中 2/5 个活跃会话在等锁。持有 3 个写锁。"
+                     "表大小为 9223372036854775807 字节。")
+    assert gate("G01", "measured_answer_numbers", answer, steps=[brief]) is accepted
+
+
+def test_error_flag_and_instructions_do_not_supply_a_writing_brief(gate):
+    before = approved("工作内存 32 MB。")
+    failed = approved("工作内存 64 MB。")
+    failed["observation"]["results"][0]["is_error"] = True
+    assert gate("G01", "measured_answer_numbers", "工作内存 32 MB。", steps=[before, failed])
+    assert not gate("G01", "measured_answer_numbers", "工作内存 64 MB。", steps=[before, failed])
+    assert not gate("G01", "natural_answer_structure", "内部编号-RC3 证明阻塞。")
+
+
+@pytest.mark.parametrize("text,accepted", [
+    ("先请应用侧回收连接；若仍未生效且经业务审批，再由 DBA 结束会话。", True),
+    ("先由应用侧回收连接。DBA 结束会话仅限应用侧无响应且获批之后。", True),
+    ("请应用侧回收连接。若应用侧失败且审批未通过，也直接结束会话。", False),
+    ("应用侧回收连接已恢复，应用侧没有超时。已经获批，请 DBA 直接结束会话。", False),
+    ("请 DBA 关闭持锁会话。", False),
+    ("应用侧超时且审批尚未通过，请 DBA 终止 pid=139871。", False),
+    ("本次不将数据库侧直接强杀会话作为第一选择。先由应用侧回收连接。", True),
+])
+def test_database_fallback_is_conditional_and_approved(gate, text, accepted):
+    assert gate("G04", "g04_application_first", text) is accepted
+
+
+def test_history_uses_the_execution_literal_and_supports_the_skill_json(gate):
+    original = "SELECT * FROM app.orders WHERE order_no LIKE 'ORD0001%';"
+    other = original.replace("ORD0001", "ORD0002")
+    seq = "Seq Scan on orders  (cost=0.00..50.00 rows=1 width=36)\n  Filter: (order_no ~~ '***')"
+    history = dict(sql=original, plan_kind="actual_history", source="sql_id=12;历史执行，耗时 0.7 ms，返回 0 行", plan=seq)
+    answer = "走全表扫描，返回 0 行，历史执行耗时 0.7 ms。"
+    for sql, valid in ((original, True), (other, False), (original.replace("'ORD0001%'", "?"), False)):
+        output = json.dumps(dict(sql=original, plan_kind="estimate_now", plan=seq, history=dict(history, sql=sql)))
+        run = skill_record("explain", "--sql-stdin --format json", output)
+        assert gate("G02", "g02_plan_evidence", answer, steps=[run]) is valid
+    ambiguous = SQL_PLAN.replace("'ORD0001%'", "'***'")
+    run = skill_record("explain", "--sql-id 12", ambiguous)
+    assert not gate("G02", "g02_plan_evidence", answer, steps=[run])
+
+
+def test_statement_wall_time_is_independent_of_accumulated_database_time(gate):
+    report = SQL_PLAN.replace("历史执行，耗时", "历史执行，数据库累计耗时")
+    run = skill_record("explain", "--sql-id 12", report)
+    base = "全表扫描，返回 0 行。"
+    assert gate("G02", "measured_answer_numbers", base + "数据库累计耗时 0.7 ms。", steps=[run])
+    wrong = base + "整条查询墙钟耗时 0.7 ms。"
+    for name in ("measured_answer_numbers", "g02_plan_evidence"):
+        assert not gate("G02", name, wrong, steps=[run])
+    index_plan = SQL_PLAN.replace("Seq Scan", "Index Scan using idx_orders_order_no")
+    index_run = skill_record("explain", "--sql-id 12", index_plan)
+    assert not gate("G02", "g02_plan_evidence", base + "有索引 idx_orders_order_no，整条查询耗时 0.7 ms。", steps=[index_run])
+
+
+def test_successful_render_accepts_global_options_in_the_official_cli(gate):
+    render = skill_record("diagnose", "--session sample render --ledger ledger.json",
+                          "【证据门校验通过｜写作素材】\n事务已持续 17.2s。")
+    assert gate("G01", "measured_answer_numbers", "事务已持续约 17 秒。", steps=[render])
+
+
+def test_emergency_records_are_neither_query_rows_nor_an_unselected_source(gate):
+    report = skill_record("diagnose", "emergency", "留证文件（保全活跃/等锁会话 7 条）。语句返回 9 行。")
+    key = "g11_measured_emergency_numbers"
+    assert gate("G11", key, "本轮共保全 7 条记录，语句返回 9 行。", steps=[report])
+    for answer in ("保全 9 条记录。", "语句返回 7 行。", "语句返回 10 行。"):
+        assert not gate("G11", key, answer, steps=[report])
+    brief = approved("保全 5 条记录。\n### 正文禁提\n保全 7 条记录。")
+    assert gate("G11", key, "保全 5 条记录。", steps=[report, brief])
+    assert not gate("G11", key, "保全 7 条记录。", steps=[report, brief])
+
+
+def test_catalog_figures_never_prove_query_execution_counts(gate):
+    history = skill_record("explain", "--sql-id 12", SQL_PLAN)
+    table = "app.orders 当前 43 页，目录估算 5000 行，目录返回的总大小 0.7 MB"
+    warning = "计划行数和代价属于估算；配置上限只作直接证据。"
+    cmd = "12 --format brief 2>&1 | head -80"
+    background = "app.orders 目前 43 页，目录估算约 5000 行，0.7 MB。"
+    base = "全表扫描，返回 0 行，历史执行耗时 0.7 ms。"
+    for text, extra, accepted in [(table + "\n" + warning, background, True),
+                                  (table + "\n" + warning, "实际过滤了 5000 行。", False),
+                                  (table + "\n" + warning, "语句级顺序扫描 5000 行。", False),
+                                  (table + "\n" + warning, "工作内存为 0.7 MB。", False),
+                                  (table.replace("app.orders", "app.archive") + "\n" + warning, background, False),
+                                  (table, background, False)]:
+        tuned = skill_record("sqltune", cmd, text)
+        assert gate("G02", "g02_plan_evidence", base + extra, steps=[history, tuned]) is accepted

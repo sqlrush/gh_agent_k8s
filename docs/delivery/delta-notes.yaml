@@ -164,6 +164,9 @@ added:
     - 两个 WDR 快照之差：redo 物理写次数与写入块数，对应官方 WDR 报告的 Redo size。只读
 
 changed:
+  wdr.plan_in_window: 两种兼容模式均按非空计划正文长度筛选。
+  explain.plan_from_history: >-
+    按编号返回最近八次有计划的执行，以原文、目标库和搜索路径核对绑定值；同条记录带墙钟耗时、顺序及随机扫描行数和返回行数。
   memanalyze.activity: >-
     **多取一列 unique_sql_id**(会话正在执行的语句的归一化 ID):内存分析把内存最高的会话对上它正在执行的 SQL,
     交给 SQL 调优时用这个 ID。筛选、其余列不变。只读。

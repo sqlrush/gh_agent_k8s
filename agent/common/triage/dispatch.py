@@ -116,6 +116,32 @@ def fanout_max(env: Optional[Mapping[str, str]] = None) -> int:
     return min(val, MAX_FANOUT_CAP)
 
 
+_SQL_TABLE_RE = re.compile(
+    r"\b(?:update|from|into|join|table)\s+([a-zA-Z_][\w$]*(?:\.[a-zA-Z_][\w$]*)?)",
+    re.I,
+)
+_CHANGE_CORROBORATION_RE = re.compile(
+    r"(?:上线|发布|变更|改动|\bddl\b|加索引|删索引|改参数|参数变化)",
+    re.I,
+)
+_SYS_OBJ_PREFIXES = ("pg_", "gs_", "dbe_", "snapshot.", "information_schema.")
+
+
+def _extract_sql_objects(sql_text: str) -> Tuple[str, ...]:
+    objs: List[str] = []
+    for m in _SQL_TABLE_RE.finditer(sql_text or ""):
+        name = m.group(1).strip().strip('"').lower()
+        if not name or name.startswith(_SYS_OBJ_PREFIXES):
+            continue
+        if name not in objs:
+            objs.append(name)
+        if "." in name:
+            bare = name.split(".", 1)[1]
+            if bare and bare not in objs:
+                objs.append(bare)
+    return tuple(objs)
+
+
 def explicit_select(question: str) -> str:
     """识别题述中引号内的原句，或位于末尾并以 SELECT 起始的单条语句。"""
     quoted = re.search(r"`(SELECT\s+[^`]+)`", question, re.I)
@@ -125,6 +151,49 @@ def explicit_select(question: str) -> str:
         return ""
     sql = match[1].strip()
     return sql if len(split_statements(sql)) == 1 and is_read_only(sql) else ""
+
+
+def sql_needs_check(item, *, sampled_load=False):
+    """调度线索：窗口有明显增量，或慢调用、重负载与累计排行同时出现。此处不做根因判断。"""
+    if item.is_maintenance or not item.sql_id:
+        return False
+    if item.delta_db_ms is not None:
+        return item.delta_db_ms >= 1000 and (item.driver != "stable" or item.plan_drifted)
+    return item.cur_avg_ms >= 1000 or (sampled_load and item.cur_db_ms >= 1000 and item.delta_share_pct >= 30)
+
+
+def related_change(*, locks, biz_sqls, chg, rel, query_text):
+    if not chg or not chg.has_changes:
+        return False
+    if _CHANGE_CORROBORATION_RE.search(query_text):
+        return bool(chg.ddl_items or chg.config_diffs or chg.stats_items)
+    if not locks.edge_count and not any(sql_needs_check(item) for item in biz_sqls):
+        return False
+    if chg.restarted_within_window and (rel.stats_age_hours is None or rel.stats_age_hours < 0.5):
+        return False
+    objects = {str(root.get("lock_object") or "").lower() for root in locks.root_sessions}
+    for query in [*(r.get("query") or "" for r in locks.root_sessions), *(s.query_sample for s in biz_sqls[:2])]:
+        objects.update(_extract_sql_objects(query))
+    objects.discard("")
+    for ddl in chg.ddl_items:
+        name = str(ddl.get("object_name") or "").lower()
+        schema = str(ddl.get("schema_name") or "").lower()
+        qualified = [o for o in objects if "." in o]
+        possible = {o.split(".", 1)[1] for o in qualified if o.startswith(schema + ".")} if qualified and schema else objects
+        if name and (name in possible or any(ddl.get("object_type") == "i" and "_%s_" % o in "_" + name + "_"
+                                             for o in possible if len(o) >= 4)):
+            return True
+    return False
+
+
+def _has_lock_conflict_signals(*, locks, biz_sqls, chg, rel, query_text, wdr_requested, memory_pressure):
+    if len(locks.root_sessions) != 1 or locks.has_cycle or wdr_requested or memory_pressure:
+        return True
+    if explicit_select(query_text) or re.search(r"(?:查询|报表|慢\s*SQL).{0,45}(?:慢|超时)|(?:另一边|另一路|同时).{0,55}(?:查询|扫描)", query_text, re.I):
+        return True
+    if any(sql_needs_check(s) and (s.plan_drifted or s.delta_db_ms is not None) for s in biz_sqls):
+        return True
+    return related_change(locks=locks, biz_sqls=biz_sqls, chg=chg, rel=rel, query_text=query_text)
 
 
 def infer_candidate_branches(
@@ -142,6 +211,8 @@ def infer_candidate_branches(
     health_issue_count: int = 0,
     begin_snap: Optional[int] = None,
     end_snap: Optional[int] = None,
+    begin_time: str = "",
+    end_time: str = "",
 ) -> Tuple[DispatchBranch, ...]:
     """根据首诊信号自动推断互相独立的候选验证分支(按优先级降序,参数与各技能 CLI 严格对齐)。"""
     sess_arg = ("--session", session_handle) if session_handle else ()
@@ -164,30 +235,25 @@ def infer_candidate_branches(
                 id="B_WDR_SQL", hypothesis="定位 WDR 窗口内元凶 SQL 与计划变化",
                 skill="gaussdb-sqltune", command="$GSDB_SKILLS_DIR/gaussdb-sqltune/scripts/sqltune.py",
                 args=sess_arg + (str(top_sql_ids[0]),),
-                question="头号耗资源 SQL 变慢的原因和唯一主优化方案是什么？", est_seconds=22.0, priority=2,
+                question="窗口内这条业务语句的计划与实测变化能支持哪些原因和处置？", est_seconds=22.0, priority=2,
             ))
-        else:
+        if has_kb_precedent:
             branches.append(DispatchBranch(
-                id="B_WDR_SQL", hypothesis="拉取窗口内头号耗资源 SQL 排行",
-                skill="gaussdb-topsql", command="$GSDB_SKILLS_DIR/gaussdb-topsql/scripts/topsql.py",
-                args=sess_arg,
-                question="当前或窗口内耗时最高的业务 SQL 是哪几条？", est_seconds=20.0, priority=2,
+                id="B_KB_NORM", hypothesis="核对本地知识库先例、已知缺陷与规范禁忌",
+                skill="gaussdb-kb", command="$GSDB_SKILLS_DIR/gaussdb-kb/scripts/kb.py",
+                args=("query", "--q", dominant_wait_class or "WDR 性能异常"),
+                question="命中先例的区分证据与处置条件是否适用？", est_seconds=12.0, priority=3,
             ))
-        branches.append(DispatchBranch(
-            id="B_KB_NORM", hypothesis="核对本地知识库先例、已知缺陷与规范禁忌",
-            skill="gaussdb-kb", command="$GSDB_SKILLS_DIR/gaussdb-kb/scripts/kb.py",
-            args=("query", "--q", dominant_wait_class or "WDR 性能异常"),
-            question="本地知识库是否有同版本/同系统先例或反向处置禁令？", est_seconds=12.0, priority=3,
-        ))
         return tuple(branches)
 
     # 若等待链已经解释更新卡顿，直接验证用户明确给出的独立查询。保留完整原句交给只读计划守卫。
     explicit = explicit_select(query_text)
     if (has_blocking_chain or dominant_wait_class == "LOCK_EVENT") and not (explicit and lock_already_observed):
         branches.append(DispatchBranch(
-            id="B_LOCK", hypothesis="确证阻塞链唯一根会话与根事务来源",
+            id="B_LOCK", hypothesis="按实测阻塞关系定位源头与根事务",
             skill="gaussdb-lockwait", command="$GSDB_SKILLS_DIR/gaussdb-lockwait/scripts/lockwait.py",
-            args=sess_arg, question="阻塞链的唯一根会话、持锁对象与等待者数量是多少？",
+            args=sess_arg + (("--from", begin_time, "--to", end_time) if begin_time and end_time else ()),
+            question="阻塞链指向哪些根会话，各挡住哪些对象、多少等待者？",
             est_seconds=22.0, priority=1,
         ))
 

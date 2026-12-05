@@ -1,0 +1,257 @@
+"""Harbor 回答中的数字按出处、口径、单位及实际显示精度核对。"""
+from __future__ import annotations
+
+import json
+import re
+from fractions import Fraction
+from typing import NamedTuple
+
+
+_NUMBER = r"[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?"
+_AMOUNT = re.compile(
+    rf"(?<![A-Za-z0-9_.+-])([+-]?{_NUMBER})\s*(微秒|毫秒|分钟|小时|秒|[μu]s(?![a-z])|ms(?![a-z])|s(?![a-z])|"
+    r"(?:[kmgt]i?b|bytes?)(?![a-z])|字节|%|％|(?:个|条)?(?:等待会话|等待者|受阻会话|活跃会话|会话)|"
+    r"(?:个|把)?(?:写锁|读锁|行锁|锁)|行|条(?:阻塞链|记录|数据|SQL(?:语句)?|语句)?|页|次)", re.I)
+_TIME_UNITS = {"微秒": ".000001", "us": ".000001", "μs": ".000001", "ms": ".001", "毫秒": ".001", "s": "1", "秒": "1", "分钟": "60", "小时": "3600"}
+_MEMORY_UNITS = {"字节": 1, "byte": 1, "bytes": 1}
+for _power, _prefix in enumerate("kmgt", 1):
+    _MEMORY_UNITS.update({_prefix + suffix: 1024 ** _power for suffix in ("b", "ib")})
+_STORAGE_CONTEXT = [("工作内存", r"work_mem|工作内存"), ("日志缓冲区", r"wal_buffers|日志缓冲区"),
+                    ("共享缓冲区", r"shared_buffers|共享缓冲区"), ("会话内存", r"会话内存"),
+                    ("表大小", r"目录返回的总大小|表(?:总)?大小|当前表|目录估算|\d+\s*页")]
+_STORAGE_KINDS = {name for name, _ in _STORAGE_CONTEXT} | {"容量"}
+
+# 一个句子可提到多个量，取当前值之前最近的口径。括号、逗号后的短语可继承同句的主语。
+_TIME_CONTEXT = [
+    ("预计", r"预计|预估|估计要|约需|大约需要|后续(?:查|深挖)|下一步(?:查|复查|抓|核对)|我可以|如需(?:继续)?"),
+    ("阶段", r"阶段|本轮(?:采集|回答|诊断)|(?:采集|采证|脚本|工具|分支)(?:本身)?(?:耗时|用时)|采集脚本"),
+    ("数据库累计", r"数据库(?:侧)?(?:累计|总)耗时"),
+    ("算子", r"节点|算子"),
+    ("锁等待", r"等锁时[长间]|等锁(?:了|已)|锁等待(?:已|时长|时间)|(?:已|在|实际)?等(?:待)?(?:这把|该|这道)?(?:行|写)?锁|"
+             r"(?:最长已等|已等待)(?:了|约|大约)?\s*$"),
+    ("事务", r"事务(?:已|共|时长|年龄|持续|历时)|idle in transaction|持锁(?:已|时长)|state=active|^(?:已)?持续"),
+    ("语句", r"等待方语句|语句(?:最长)?(?:已)?运行|语句运行时[长间]"),
+    ("锁等待上限", r"lockwait_timeout|(?:(?<=锁等待)|(?<=等锁))(?:时[长间])?的?(?:超时|上限|阈值)"),
+    ("语句超时上限", r"statement_timeout|(?<=语句)超时"),
+    ("配置", r"超时(?:上限|参数|配置|阈值)"),
+    ("时段", r"(?<!接)(?<!靠)(?<!将)(?<!逼)近\s*$|最近\s*$|统计累计时长|故障窗口|评估时段"),
+]
+_QUERY_CONTEXT = ("查询", r"整条(?:查询|SQL|语句)|墙钟|此次执行|那次执行|历史(?:执行|耗时)|真实执行|SQL\s*耗时")
+_ROWS_CONTEXT = [
+    ("顺序扫描行", r"顺序扫描|顺扫"),
+    ("随机扫描行", r"随机扫描|随机读"),
+    ("节点产出行", r"(?:算子|节点)(?:实际)?(?:返回|产出|输出)"),
+    ("过滤行", r"过滤(?:掉|了)?|移除|剔除"),
+    ("返回行", r"(?<!节点)(?<!实际)(?:返回|产出|输出)|命中|查到|结果为|结果是"),
+    ("目录估算行", r"(?<=目录)估算|当前表(?:中|有|仅|约|共)*|表规模"),
+    ("估算行", r"估算|估计|预计|规划器预计"),
+    ("扫描行", r"(?<!顺序)(?<!随机)扫描(?:了)?|扫了|读了"),
+]
+_ID = re.compile(r"(?<![A-Za-z0-9_])(?:id|主键(?:值)?)\s*(?:[=：:]|(?:等)?[为是])\s*(\d+)(?![\d.])", re.I)
+_PID = re.compile(r"(?<![A-Za-z0-9_])(?:pid(?:\s*/\s*sessionid)?|sessionid|会话(?:号|编号)|(?:阻塞根|持锁|根)会话|会话(?=\s*\d{4,}))"
+                  r"\s*(?:为|是|[=：:])?\s*(\d+)(?![\d.]|\s*[个条])", re.I)
+_SQL_ID = re.compile(r"(?<![A-Za-z0-9_])(?:(?:unique_)?sql_id|(?:SQL|语句)\s*(?:编号|ID))\s*(?:为|是|[=：:])?\s*([+-]?\d+)", re.I)
+_COST = re.compile(rf"(?:cost={_NUMBER}\.\.|(?:规划器)?代价上界\s*(?:为|是|[=：:])?\s*)({_NUMBER})", re.I)
+_PLAN_TIME = re.compile(rf"\bactual time=({_NUMBER})\.\.({_NUMBER})", re.I)
+_PLAN_ROWS = re.compile(r"\bactual time=[^\n)]*?\brows=(\d+)", re.I)
+_FILTERED = re.compile(r"Rows Removed by Filter:\s*(\d+)", re.I)
+
+
+class Amount(NamedTuple):
+    kind: str
+    value: Fraction
+    precision: Fraction
+    text: str
+
+
+def _amount(kind, number, scale=1, text="", approximate=False):
+    number = number.replace(",", "")
+    places = len(number.partition(".")[2])
+    unit = Fraction(scale)
+    precision = unit / 10 ** places if approximate or not places else 0
+    return Amount(kind, Fraction(number) * unit, precision, text or number)
+
+
+def _latest_kind(context, patterns, default):
+    last, kind = -1, default
+    for name, pattern in patterns:
+        for match in re.finditer(pattern, context, re.I):
+            if match.start() > last:
+                last, kind = match.start(), name
+    return kind
+
+
+def _natural_amount(match, before, *, execution):
+    number, unit = match[1], match[2].lower()
+    approximate = bool(re.search(r"(?:约为?|大概|近似|接近|左右)\s*$", before) or
+                       re.match(r"\s*左右", match.string[match.end():]))
+    if unit in _TIME_UNITS:
+        patterns = [_QUERY_CONTEXT, *_TIME_CONTEXT]
+        kind = _latest_kind(before, patterns, "查询" if execution else "实测时间")
+        return _amount(kind, number, _TIME_UNITS[unit], match[0], approximate)
+    if unit in _MEMORY_UNITS:
+        return _amount(_latest_kind(before, _STORAGE_CONTEXT, "容量"), number, _MEMORY_UNITS[unit], match[0], approximate)
+    if unit in ("行", "条", "条记录", "条数据"):
+        following = match.string[match.end():]
+        postfix = re.match(r"\s*(?:的)?(顺序扫描|随机扫描)", following)
+        if postfix:
+            kind = postfix[1] + "行"
+        elif re.search(r"第\s*$", before):
+            kind = "行标识"
+        else:
+            kind = _latest_kind(before, _ROWS_CONTEXT, "行")
+    elif unit in ("%", "％"):
+        kind = "占比"
+    elif unit in ("次", "页"):
+        kind = unit
+    elif unit.endswith("锁"):
+        kind = unit.lstrip("个把")
+    elif unit == "条阻塞链":
+        kind = "阻塞链数"
+    elif unit.startswith("条"):
+        kind = "语句数"
+    elif "活跃" in unit:
+        kind = "活跃会话"
+    elif "等待" in unit or "受阻" in unit:
+        kind = "等待会话"
+    else:
+        kind = "会话"
+    return _amount(kind, number, text=match[0], approximate=approximate)
+
+
+def _extract(text, *, execution=False, answer=False):
+    for line in re.split(r"[。；;\n]", text.replace("`", "").replace("**", "")):
+        object_fields = {m.span(1) for p in (_ID, _PID, _SQL_ID) for m in p.finditer(line)}
+        for match in _AMOUNT.finditer(line):
+            before = line[max(0, match.start() - 100):match.start()]
+            amount = _natural_amount(match, before, execution=execution)
+            if match.span(1) in object_fields or match[2] == "条" and amount.kind == "行":
+                continue
+            if answer and amount.kind in ("会话", "等待会话", "活跃会话") and amount.value == 0:
+                if re.search(r"(?:目标|复查|降至|降到|回到|归零)[^，,]{0,18}$", before):
+                    continue
+            if not (match[2] in ("次", "条") and re.search(r"第\s*$", before)):
+                yield amount
+        for pattern, kind in ((_ID, "行标识"), (_PID, "会话编号"), (_SQL_ID, "语句编号"), (_COST, "代价上界"),
+                              (_FILTERED, "过滤行"), (_PLAN_ROWS, "节点产出行")):
+            for match in pattern.finditer(line):
+                yield _amount(kind, match[1], text=match[0])
+        for match in _PLAN_TIME.finditer(line):
+            for value in match.groups():
+                yield _amount("算子", value, ".001", match[0])
+        for match in re.finditer(r"(\d+)\s*/\s*(\d+)\s*(?:个)?活跃", line):
+            yield _amount("等待会话", match[1], text=match[0])
+            yield _amount("活跃会话", match[2], text=match[0])
+        for match in re.finditer(r"(下游受阻|等锁会话|活跃会话)\s*(\d+)\s*[个条]", line):
+            kind = "活跃会话" if match[1] == "活跃会话" else "等待会话"
+            yield _amount(kind, match[2], text=match[0])
+
+
+_TIME_KINDS = frozenset(name for name, _ in [_QUERY_CONTEXT, *_TIME_CONTEXT]) | {"实测时间"}
+_TIME_SETTINGS = {"配置", "锁等待上限", "语句超时上限"}
+_MEASURED_TIMES = _TIME_KINDS - _TIME_SETTINGS - {"预计", "阶段", "时段", "数据库累计"}
+_ROW_KINDS = {name for name, _ in _ROWS_CONTEXT} | {"行"}
+
+
+def _supported(claim, observed):
+    kinds = {claim.kind}
+    if claim.kind == "实测时间":
+        kinds = _MEASURED_TIMES
+    if claim.kind == "配置":
+        kinds = _TIME_SETTINGS
+    if claim.kind == "行":
+        kinds = _ROW_KINDS
+    if claim.kind == "会话":
+        kinds = {"会话", "等待会话", "活跃会话"}
+    if claim.kind == "容量":
+        kinds = _STORAGE_KINDS
+    for fact in observed:
+        if fact.kind not in kinds:
+            continue
+        if claim.value == fact.value:
+            return True
+        if claim.precision and claim.value > 0 and claim.kind in _TIME_KINDS | _STORAGE_KINDS | {"占比"}:
+            # 十进制四舍五入到回答实际显示的位数；次数、行数、编号始终逐个精确比对。
+            deviation = 2 * (fact.value - claim.value)
+            if -claim.precision <= deviation < claim.precision:
+                return True
+    return False
+
+
+def missing_claims(answer, source, *, execution=False, catalog=()):
+    facts = set(_extract(source, execution=execution)).union(catalog)
+    # 唯一活跃会话正在等待同一个实测阻塞根，此时只能组成一条阻塞链。
+    roots = set(re.findall(r"阻塞根会话\s*(\d+)[^。\n]*?挡住\s*1\s*个等待会话", source))
+    if len(roots) == 1 and re.search(r"(?<!\d)1\s*/\s*1\s*个?活跃会话在等锁", source):
+        facts.add(_amount("阻塞链数", "1"))
+    return [c.text for c in _extract(answer, execution=execution, answer=True) if not _supported(c, facts)]
+
+
+def table_catalog(calls, table):
+    """同一张表的目录行数、页数、大小可以作背景，不能证明某条语句返回或扫描了多少行。"""
+    summary = re.compile(r"(?<![\w.])app\." + re.escape(table) + rf"\s+当前\s*{_NUMBER}\s*页，"
+                         rf"目录估算\s*{_NUMBER}\s*行，目录返回的总大小\s*{_NUMBER}\s*MB", re.I)
+    return {amount for script, _, output in calls if script == "gaussdb-sqltune/scripts/sqltune.py"
+            for hit in summary.finditer(output) for amount in _extract(hit[0])}
+
+
+def matches_prefix_query(query, record, table, column, prefix):
+    """占位文本需要实际谓词的绑定值作证，不能从相同的归一化编号借用另一次执行。"""
+    query = query.strip().rstrip(";").strip()
+    shape = (r'SELECT\s+\*\s+FROM\s+(?:"?app"?\.)?"?' + re.escape(table) + r'"?\s+WHERE\s+"?'
+             + re.escape(column) + r'"?\s+LIKE\s+(?P<value>\?|\$\d+|\'.*?\')')
+    matched = re.fullmatch(shape, query, re.I | re.S)
+    if not matched:
+        return False
+    pattern = r"(?im)^\s*Filter:[^\n]*?\b" + re.escape(column) + r"\b[^\n]*?(?:~~|\bLIKE)\s*'([^']*)'"
+    literals = {value for value in re.findall(pattern, record) if value != "***"}
+    if literals and literals != {prefix}:
+        return False
+    return matched["value"] == "'" + prefix + "'" if matched["value"].startswith("'") else literals == {prefix}
+
+
+def execution_sections(output):
+    """将 explain 的 Markdown 或 JSON 输出还原为（历史 SQL，同次执行的原文）。"""
+    if output.startswith("{"):
+        try:
+            payload = json.loads(output)
+        except ValueError:
+            return
+        if isinstance(payload, dict):
+            for part in (payload, payload.get("history")):
+                if isinstance(part, dict) and part.get("plan_kind") == "actual_history":
+                    fields = [part.get(k) for k in ("sql", "source", "plan")]
+                    if all(isinstance(field, str) and field for field in fields):
+                        yield fields[0], "来源：" + fields[1] + "\n" + fields[2]
+        return
+    sql = re.search(r"(?ms)^## SQL\s*\n(.+?)(?=^## |\Z)", output)
+    if not sql:
+        return
+    query = re.sub(r"(?im)^\s*```(?:sql)?\s*$", "", sql[1]).strip()
+    header = re.compile(r"(?m)^[> \t]*计划性质[：:]\s*这是当时实际执行的[^\n]*")
+    for match in header.finditer(output):
+        section = re.split(r"(?m)^#{1,3}\s|^[> \t]*计划性质[：:]", output[match.end():], 1)[0]
+        yield query, match[0] + section
+
+
+def returned_rows(record):
+    header = re.search(r"来源[^\n]*?返回\s*(\d+)\s*行", record)
+    match = header or _PLAN_ROWS.search(record)
+    return match[1] if match else None
+
+
+def historical_elapsed(record):
+    hit = re.search(rf"来源[：:][^\n]*?[,，]\s*耗时\s*({_NUMBER})\s*(ms|毫秒|秒|s)(?![A-Za-z])", record, re.I)
+    return _amount("查询", hit[1], _TIME_UNITS[hit[2].lower()], hit[0]) if hit else None
+
+
+def mentions_scan_count(answer, record, scan):
+    kind = "随机扫描行" if scan.startswith("Index") else "顺序扫描行"
+    counts = [m for m in _extract(record, execution=True) if m.kind == kind]
+    return not counts or any(c.kind == kind and _supported(c, counts)
+                             for c in _extract(answer, execution=True, answer=True))
+
+
+def mentions_elapsed(answer, fact):
+    return any(claim.kind == "查询" and _supported(claim, [fact])
+               for claim in _extract(answer, execution=True, answer=True))

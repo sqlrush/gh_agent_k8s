@@ -54,6 +54,16 @@ def _dim_text(d, sql_texts=None) -> str:
     return out
 
 
+def render_sql_ranking(ev: Evidence) -> str:
+    """给只问排名的读者展示同一窗口的榜单、SQL 全文和与该榜相关的取数限制。"""
+    header = f"# WDR 窗口 SQL 排名 — {ev.conn}\n\n" + _window(ev)
+    top = next((dim for dim in ev.dims if dim.dimension == DIM_TOPSQL), None)
+    if top is None:
+        return header + "本次采集未返回窗口 SQL 排名。\n"
+    limits = wdr_degrade.unavailable_md([top], window_error=ev.window_error)
+    return header + _dim_text(top, ev.sql_texts) + wdr_degrade.block(limits)
+
+
 def _findings(ev: Evidence) -> str:
     out = "## Deterministic Findings\n\n"
     if not ev.findings:

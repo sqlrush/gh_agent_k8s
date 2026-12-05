@@ -8,6 +8,7 @@ from typing import Mapping
 
 from ..kb.text import normalize
 from ..timeline import parse_ts
+from ..triage.candidates import historical_question, lock_question_text
 from .ledger import EvidenceItem, EvidenceLedger
 from .schema import ActionItem, RootCause
 
@@ -164,6 +165,45 @@ def _supports_object(root, rows):
     return False
 
 
+_TYPED_ID = re.compile(r"(?<![\w$])(?:根会话|会话号?|pid|sessionid|进程号|unique_sql_id|sql(?:_id|_)?)\s*[=:：]?\s*(\d+)(?![\d.])", re.I | re.ASCII)
+
+
+def _identities(row):
+    """关联独立采集的同一会话/语句。数量、时长和无类型的其他对象不能作连接键。"""
+    keys = set()
+    for value in row.objects:
+        match = _TYPED_ID.fullmatch(value.strip())
+        if match:
+            kind = "sql" if "sql" in value.lower() else "pid"
+            keys.add((kind, match[1]))
+        elif value.isdecimal():
+            if row.source in ("triage.lock_chain", "confirm.root_clues", "confirm.xact_rollback_risk"):
+                keys.add(("pid", value))
+            elif row.category in ("sql_delta", "topsql"):
+                keys.add(("sql", value))
+    return keys
+
+
+def _associated(root, row, witnesses):
+    # 同名表上可能同时有多个会话或语句；不能通过表名给另一操作借用处置依据。
+    root_keys = _identities_from_text(root.primary_object)
+    if not root_keys:
+        root_keys = {key for w in witnesses if w.id in root.confirm_check.chain_closed_ids for key in _identities(w)}
+    keys = _identities(row)
+    for kind in ("pid", "sql"):
+        expected = {value for typ, value in root_keys if typ == kind}
+        actual = {value for typ, value in keys if typ == kind}
+        if expected and actual and expected.isdisjoint(actual):
+            return False
+    if _supports_object(root, [row]):
+        return True
+    return any(keys.intersection(_identities(w)) for w in witnesses if _supports_object(root, [w]))
+
+
+def _identities_from_text(text):
+    return {("sql" if "sql" in m[0].lower() else "pid", m[1]) for m in _TYPED_ID.finditer(text)}
+
+
 def _named_facts(text, rows, environment=""):
     facts = " ".join(item_text(i) for i in rows)
     for obj in identifiers(text):
@@ -250,6 +290,9 @@ def _missing_mechanism(text, rows):
 def _question_matches(rows, question):
     if not question:
         return True
+    sources = {it.source for it in rows}
+    if "triage.lock_chain" in sources and not any("plan" in s for s in sources):
+        question = lock_question_text(question)
     question_objs = identifiers(question)
     facts = " ".join(item_text(it) for it in rows)
     if question_objs and not any(names_object(obj, facts) for obj in question_objs):
@@ -270,9 +313,17 @@ def proof_errors(root: RootCause, ledger: EvidenceLedger):
         yield "primary_object", "所指对象与存在性、因果或直接引用的实测对象不符"
     if not _question_matches(chain + direct, ledger.query_text):
         yield "confirm_check.chain_closed_ids", "实测因果链未关联提问涉及的对象或现象"
+    if chain and all(it.source in ("triage.lock_chain", "sqltune.plan") for it in chain):
+        window = ledger.eval_window
+        begin, end = str(window.get("begin") or ""), str(window.get("end") or "")
+        historical = historical_question(ledger.query_text)
+        if ((historical and not any(it.ts and all(parse_ts(t) for t in (it.ts, begin, end))
+                                    and _in_window(it.ts, window) for it in chain))
+                or (window.get("mode") == "window" and begin.isdigit() and end.isdigit())):
+            yield "confirm_check.chain_closed_ids", "当前锁链或当前计划不能证明过去故障时段的根因"
     if not any(_size_proof(it) for it in magnitude):
         yield "confirm_check.magnitude_ids", "所引实测记录不能证明该原因对问题有量级贡献"
-    if not _supports_object(root, chain) or not any(_positive_link(it.summary) for it in chain):
+    if not any(_associated(root, it, direct + exists) and _positive_link(it.summary) for it in chain):
         yield "confirm_check.chain_closed_ids", "需要将该对象和实际症状连起来的实测记录"
     timed = entries(cc.time_match_ids, ledger)
     if not any(_timely(it, ledger) for it in timed):
@@ -286,7 +337,7 @@ def proof_errors(root: RootCause, ledger: EvidenceLedger):
             if it in exists + magnitude + chain + timed:
                 yield "confirm_check", f"{it.id} 是配置上限；存在性、时段、量级和因果链请引用现象本身的实测记录"
             continue
-        if it.objects and not _supports_object(root, [it]) and it.category not in ("time_model", "wait_event"):
+        if it.objects and not _associated(root, it, direct + exists + chain) and it.category not in ("time_model", "wait_event"):
             yield "confirm_check", "条件引用了另一个对象的记录"
             break
 
@@ -294,7 +345,7 @@ def proof_errors(root: RootCause, ledger: EvidenceLedger):
 def action_scope_error(action: ActionItem, root: RootCause, ledger: EvidenceLedger):
     sources = entries(root_ids(root), ledger)
     extra = entries(action.evidence_ids, ledger)
-    if not extra or any(it.id not in root_ids(root) and not _supports_object(root, [it]) for it in extra):
+    if not extra or any(it.id not in root_ids(root) and not _associated(root, it, sources) for it in extra):
         return "建议未引用与所挂根因对应的实测记录"
     facts = " ".join(item_text(it) for it in sources + extra)
     details = " ".join((action.text, action.why, action.verify, action.rollback, action.risk_reason))
@@ -403,7 +454,8 @@ def _kb_context(ids, ledger, catalog):
 
 
 _WAIT_DURATION = re.compile(
-    r"(?:等锁|锁等待|等待锁|(?:已被|被)阻塞|已等待)(?:已持续|已达|长达|了|耗时|时间为|时长为|持续)?"
+    r"(?:等锁|锁等待|等(?:待)?(?:这把|该|同一把)?(?:行锁|表锁|锁)|(?:已被|被)阻塞|已等待)"
+    r"(?:已持续|已达|长达|了|耗时|时间为|时长为|持续)?"
     r"\s*(?:大约|约)?\s*(\d+(?:\.\d+)?)\s*(毫秒|分钟|小时|秒|ms|s)(?![A-Za-z])", re.I)
 
 

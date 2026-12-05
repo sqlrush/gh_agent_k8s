@@ -18,6 +18,8 @@ import sys
 import time
 from typing import Dict, List, Mapping, Optional
 
+import toolscope
+
 OWNER_NAME = ".owner"
 # 版本令牌:任何模式下取得独占标记都换一个新的随机值(固定池化靠它判断保留在槽位里的副本还能不能用)
 GEN_NAME = ".gen"
@@ -163,11 +165,12 @@ COMPACTION_PROMPT = _COMPACTION_PROMPT_BUILTIN + "\n" + _COMPACTION_PROMPT_ZH + 
 # 答完后的压缩不再自动续跑(v1.5.9):opencode 1.18.27 压缩完默认插一条「Continue if you have next steps…」再跑一轮,
 # 没有配置开关,只能用插件钩子 experimental.compaction.autocontinue 关。插件不依赖 npm,随镜像装在下面这个路径
 # (归 root、只读,模型改不了);不用配置目录里的 plugin/ 自动发现 —— 那个目录对槽位用户可写。逻辑与日志标记见插件文件。
-OPENCODE_PLUGINS = ("file:///opt/agent/opencode-plugins/no-autocontinue.js",)
+OPENCODE_PLUGINS = tuple("file:///opt/agent/opencode-plugins/" + name
+                         for name in ("no-autocontinue.js", "tool-scope.js"))
 
 # 主诊受控并行子代理(v1.6.0, WP3S 实测验证):
 # 主代理仅放行自定义 gsdb-* 子代理(禁用内置 general/explore),子代理使用极短提示词、禁止嵌套 task、
-# steps=3(作为软约束;真正 45s 截止由 diagnose.py 硬控制)。GSDB_FANOUT_MAX=0 时可一键降级关闭。
+# steps=3；分支截止由镜像插件对该子会话调用 abort。GSDB_FANOUT_MAX=0 时可一键降级关闭。
 SUBAGENT_WORKER_NAME = "gsdb-worker"
 SUBAGENT_WORKER_STEPS = 3
 SUBAGENT_WORKER_PROMPT = (
@@ -204,138 +207,27 @@ def opencode_agents(env: Mapping[str, str]) -> dict:
             "mode": "subagent",
             "steps": SUBAGENT_WORKER_STEPS,
             "prompt": SUBAGENT_WORKER_PROMPT,
-            "permission": {
-                "edit": "deny",
-                "webfetch": "deny",
-                "websearch": "deny",
-                "task": "deny",
-            },
+            "permission": dict(opencode_permissions(env), task="deny"),
         }
     return agents
 
 
-# 工具权限(2026-10-23 落到 opencode 配置里)。技能包的 AGENTS.md 开头也写了一组 permission,但它是作为全局规则
-# (提示词)装进去的,opencode 不执行那里的权限 —— 「不能改文件、不能联网、只能调预置技能」原来只靠提示词。
-# 写进 opencode.json 才是 opencode 真执行的(1.18.27 实测这些键都认)。bash 规则**最后一条匹配的生效**,
-# 复合命令(管道、&&、$())逐条核对,`*` 能匹配 `/` 与空格,所以:先全拒,再放行,最后把放行里的漏洞拒回去。
 ROLE_RUNTIME, ROLE_KB_IMPORT = "runtime", "kb-import"
-ROOTSPEC_SEARCH = "/workspace/search_docs.py"     # 镜像里的根规范检索脚本(本行知识库不可用或查不到时用)
-# 根提示词里写环境变量(由 shell 展开),opencode 按命令原文匹配规则,变量写法与固定路径均限定到技能脚本目录。
-# 运行时通过 BASH_ENV 锁定上述路径变量为只读。
-SKILLS_VAR, ROOTSPEC_VAR = "GSDB_SKILLS_DIR", "GSDB_ROOTSPEC_HOME"
-_PY = ("python3", "python")
-
-
-def skills_dir(env: Mapping[str, str]) -> str:
-    """技能目录:$XDG_CONFIG_HOME/opencode/skills。权限规则与 $GSDB_SKILLS_DIR 都按它,两边不会对不上。"""
-    return (env.get("XDG_CONFIG_HOME") or "/data/config").rstrip("/") + "/opencode/skills"
-
-
-def _var_forms(var: str) -> tuple:
-    return ("$%s" % var, "${%s}" % var, '"$%s' % var, '"${%s}' % var)
-
-
-# 纯只读命令(支持常规参数,受下方敏感路径与重定向规则约束)
-_READ_ONLY_COMMANDS = (
-    "cat", "grep", "head", "tail", "ls", "wc", "cut", "echo", "pwd",
-    "df", "du", "free", "find", "cd", "stat", "file", "realpath", "basename",
-    "dirname", "which", "diff", "true",
-)
-# 收紧只读命令的放行规则:对含输出文件或环境变更选项的命令仅放行安全的标准输入/只读形式
-_RESTRICTED_READ_ONLY = (
-    "sort", "sort -r", "sort -n", "sort -u", "sort -h",
-    "sort -rn", "sort -nr", "sort -ru", "sort -ur", "sort -nu", "sort -un",
-    "sort -rnu", "sort -nru", "sort -hr", "sort -rh",
-    "sort -k ?", "sort -k?", "sort -k ?,?",
-    "sort -rn -k ?", "sort -nr -k ?", "sort -n -k ?", "sort -r -k ?",
-    "sort -rn -k?", "sort -nr -k?", "sort -n -k?", "sort -r -k?",
-    "sort -k ? -n", "sort -k ? -rn", "sort -t ? -k ?", "sort -t ? -k ? -rn", "sort -t ? -k ? -nr",
-    "uniq", "uniq -c", "uniq -d", "uniq -u", "uniq -i",
-    "uniq -ci", "uniq -ic", "uniq -cd", "uniq -cu", "uniq -c -i", "uniq -i -c",
-    "date", "date -u", "date -I", "date -I*", "date +*", "date -u +*",
-)
-# 无害的重定向后缀:丢弃输出或把错误并进标准输出。只给放行过的命令补这几种结尾;一条命令里有两个以上 `>` 一律拒。
-_SAFE_REDIRECTS = ("2>/dev/null", "2> /dev/null", "2>&1", ">/dev/null", "> /dev/null")
-_SENSITIVE_PATH_DENY = (
-    "*/proc/*", "*environ*", "*opencode.json*", "*/data/oc/*", "*/gdaa/key*", "*/credentials/*",
-)
-_BASH_DENY_FINAL = (
-    "*>*>*",            # 多个重定向一律拒
-    "*/../../*",        # 限制多层目录穿越
-) + _SENSITIVE_PATH_DENY + (
-    # 收紧 find 与 date 的非只读参数
-    "find *-exec*", "find *-execdir*", "find *-ok*", "find *-delete*", "find *-fprint*", "find *-fls*",
-    "date *-s*", "date *--set*", "date *-f*", "date *--file*",
-    # 拒绝环境导出与查看命令
-    "env", "env *", "printenv", "printenv *", "set", "set *", "export", "export *", "declare *",
-)
-# heredoc 交给技能脚本(2026-12-01,v1.5.5)。只给 python3 技能脚本放行加引号的标记与安全结尾。
-_HEREDOC_MARKS = ("SQL", "JSON", "EOF")
-_HEREDOC_TAILS = ("", " 2>&1", " 2>/dev/null")
-# heredoc 命令行(标记之前)里出现重定向、多层目录穿越或敏感路径时一律拒
-_HEREDOC_HEADER_DENY = ("*>*", "*/../../*") + _SENSITIVE_PATH_DENY
-
-
-def _skill_script_patterns(skills: str) -> list:
-    """固定技能脚本目录放行路径(gaussdb-*/scripts/*.py),区分无引号与双引号变量写法。"""
-    unquoted = (skills,) + _var_forms(SKILLS_VAR)[:2]
-    quoted = _var_forms(SKILLS_VAR)[2:]
-    out = []
-    for py in _PY:
-        for d in unquoted:
-            base = "%s %s/gaussdb-*/scripts/*.py" % (py, d)
-            out.extend((base, base + " *"))
-        for d in quoted:
-            base = '%s %s/gaussdb-*/scripts/*.py"' % (py, d)
-            out.extend((base, base + " *"))
-    return out
-
-
-def _heredoc_rules(skill_cmds) -> list:
-    """技能脚本接加引号 heredoc 的放行,以及把命令行上的重定向、越界与敏感路径拒回去的规则;按顺序追加在全部规则最后。"""
-    rules = [("%s <<'%s'%s\n*\n%s" % (cmd, mark, tail, mark), "allow")
-             for cmd in skill_cmds if cmd.startswith("python3 ")
-             for mark in _HEREDOC_MARKS for tail in _HEREDOC_TAILS]
-    return rules + [(pat + "<<'*", "deny") for pat in _HEREDOC_HEADER_DENY]
+skills_dir = toolscope.skills_dir
+_SENSITIVE_PATH_DENY = toolscope._SENSITIVE_PATH_DENY
+_HEREDOC_HEADER_DENY = toolscope._HEREDOC_HEADER_DENY
 
 
 def opencode_permissions(env: Mapping[str, str]) -> dict:
-    """按容器角色给 opencode 的工具权限。AGENT_ROLE 由镜像定(kb-import 镜像里是 kb-import)。"""
     role = (env.get("AGENT_ROLE") or ROLE_RUNTIME).strip()
     if role not in (ROLE_RUNTIME, ROLE_KB_IMPORT):
-        raise ConfigError("AGENT_ROLE=%r 不认识,只能是 %s / %s" % (role, ROLE_RUNTIME, ROLE_KB_IMPORT))
-    skills = skills_dir(env)
-    # 顺序就是规则:先全拒 → 放行技能脚本与只读命令 → 拒掉一切重定向 → 给放行过的命令补安全结尾 → 再拒受限规则
-    # → 技能脚本接加引号的 heredoc(正文里可以有 `>`)→ 把 heredoc 命令行上的重定向、越界与敏感路径拒回去。
-    skill_cmds = _skill_script_patterns(skills)
-    allowed = list(skill_cmds)
-    search = [ROOTSPEC_SEARCH] + ["%s/search_docs.py" % v for v in _var_forms(ROOTSPEC_VAR)[:2]] \
-        + ['%s/search_docs.py"' % v for v in _var_forms(ROOTSPEC_VAR)[2:]]
-    allowed += ["%s %s" % (py, s) + tail for py in _PY for s in search for tail in ("", " *")]   # 根规范检索
-    allowed += [p for cmd in _READ_ONLY_COMMANDS for p in (cmd, cmd + " *")]
-    allowed += list(_RESTRICTED_READ_ONLY)
-    bash: Dict[str, str] = {"*": "deny"}
-    bash.update((p, "allow") for p in allowed)
-    bash["*>*"] = "deny"
-    bash.update((p + suffix, "allow") for p in allowed if p.endswith("*") for suffix in _SAFE_REDIRECTS)
-    bash.update((p, "deny") for p in _BASH_DENY_FINAL)
-    bash.update(_heredoc_rules(skill_cmds))
-    task_perm = {"*": "deny", "gsdb-*": "allow"} if (role == ROLE_RUNTIME and fanout_enabled(env)) else "deny"
-    read_perm: Dict[str, str] = {"*": "allow"}
-    read_perm.update((pat, "deny") for pat in _SENSITIVE_PATH_DENY)
-    return {
-        "edit": "deny" if role == ROLE_RUNTIME else "allow",
-        "webfetch": "deny", "websearch": "deny",               # 数据不出域
-        "skill": {"*": "deny", "gaussdb-*": "allow"},
-        "task": task_perm,
-        "read": read_perm, "glob": "allow", "grep": "allow", "list": "allow",
-        "external_directory": "allow",          # 知识库 $GSDB_KB_DIR 与根规范 $GSDB_ROOTSPEC_HOME/docs 在项目目录之外,模型要能读原文
-        "bash": bash,
-    }
+        raise ConfigError("不认识的 AGENT_ROLE")
+    worker = SUBAGENT_WORKER_NAME if role == ROLE_RUNTIME and fanout_enabled(env) else None
+    return toolscope.permissions(env, writable=role == ROLE_KB_IMPORT, worker=worker)
 
 
 def render_opencode_config(env: Mapping[str, str]) -> dict:
-    """opencode.json。设了 MODEL_PROXY_URL(凭据代理)时模型 Key 不进这个文件 —— 它在模型能读到的容器里。"""
+    """所有路由均经凭据代理；运行时文件、配置 API 与工具进程只见占位值。"""
     proxy = (env.get("MODEL_PROXY_URL") or "").strip()
     need = ("MODEL_ID",) if proxy else ("MODEL_BASE_URL", "MODEL_API_KEY", "MODEL_ID")
     missing = [k for k in need if not env.get(k)]
@@ -347,12 +239,12 @@ def render_opencode_config(env: Mapping[str, str]) -> dict:
     mods = input_modalities(env)
     if mods:
         model_def["modalities"] = {"input": mods, "output": ["text"]}
-    options = ({"baseURL": proxy, "apiKey": "credproxy"} if proxy          # 占位:真 Key 由代理加
-               else {"baseURL": env["MODEL_BASE_URL"], "apiKey": env["MODEL_API_KEY"]})
+    options = {"baseURL": proxy or "http://127.0.0.1:4099/model", "apiKey": "credproxy"}
     return {
         "$schema": "https://opencode.ai/config.json",
         "share": "disabled",                              # 绝不把对话分享到 opencode.ai
         "autoupdate": False,                              # 内网,且版本由镜像钉死
+        "shell": toolscope.TOOL_SHELL,
         "permission": opencode_permissions(env),
         "agent": opencode_agents(env),                      # 压缩摘要用中文写;runtime 开启并行时注册 gsdb-worker 子代理
         "plugin": list(OPENCODE_PLUGINS),                 # 答完后的压缩不再自动续跑(见 OPENCODE_PLUGINS)

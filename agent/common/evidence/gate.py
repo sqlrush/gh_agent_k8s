@@ -377,28 +377,44 @@ def _entry_mentions_param(param: str, entry: Optional[kbcatalog.Entry], hit: Opt
     return any(_has_positive_param_mention(h, param) for h in haystacks)
 
 
+_CONDITION_SPLIT = re.compile(r"[，,。；;！？!?\n]|并且|而且|同时|且|即可|就能|方可|才能")
+_CONDITION_NEG = re.compile(r"无需|无须|不用|不需要|不必|没有|不经|未经|未获|未通过|不得|禁止|严禁|"
+                            r"跳过|绕过|免除|省略|略过|忽略|未|无|不")
+_CONDITION_FILLER = re.compile(r"仅限|仅在|仅当|只有|必须|需要|需在|临时执行|方可执行|直接执行|"
+                               r"通过后|通过|完成|之后|执行|原文|需要满足|应当")
+_CONDITION_GENERIC = {"业务", "变更", "窗口", "时间", "临时", "范围", "操作", "条件", "情况"}
+
+
+def _signed_condition_parts(text):
+    """按分句保留前提的方向；「未经审批不得执行」等价于必须审批。"""
+    from ..kb.text import normalize, query_tokens
+
+    text = normalize(text)
+    text = re.sub(r"(?:禁止|不能|不得|不可)(?:跳过|绕过|省略|略过|免除|不经)", "", text)
+    text = re.sub(r"(?:未(?:经|获|通过)?|没有)([^，,。；;]{1,24}?)(?:前|时)?"
+                  r"(?:不得|禁止|不能|不可)(?:直接|临时)?(?:执行|操作|调整)", r"\1", text)
+    for clause in _CONDITION_SPLIT.split(text):
+        # 前置词只否定后面的对象：「夜间窗口无需停库」仍然要求夜间窗口。
+        fields = _CONDITION_NEG.split(clause)
+        if len(fields) > 1 and not fields[-1].strip() and fields[0]:
+            fields = ["", fields[0]]  # 审批未通过
+        for index, fragment in enumerate(fields):
+            tokens = {t for t in query_tokens(_CONDITION_FILLER.sub(" ", fragment)) if len(t) >= 2}
+            if tokens:
+                yield index > 0, tokens
+
+
 def _condition_matches_declared(declared_conds: Sequence[Any], action: ActionItem) -> bool:
-    """核验动作携带的 kb_conditions/正文与条目声明的 action_conditions 存在实质语义重合。"""
-    from ..kb import text as kbtext
-    combined = " ".join([*(str(c) for c in action.kb_conditions), action.text or ""])
-    comb_low = combined.lower()
-    comb_toks = set(kbtext.tokenize(comb_low))
-    for cond in declared_conds:
-        c_str = str(cond or "").strip()
-        if not c_str:
-            continue
-        c_low = c_str.lower()
-        if len(c_low) >= 4 and (c_low in comb_low or c_low[:10] in comb_low):
-            return True
-        c_toks = [t for t in kbtext.tokenize(c_low) if len(t) >= 2]
-        if not c_toks:
-            if c_low in comb_low:
-                return True
-            continue
-        overlap = sum(1 for t in set(c_toks) if t in comb_toks or t in comb_low)
-        if overlap >= 2 or (overlap / float(len(set(c_toks)))) >= 0.4:
-            return True
-    return False
+    """每个声明的前提都要在动作中得到同向支持，正文也不能推翻所填条件。"""
+    required = [part for cond in declared_conds for part in _signed_condition_parts(str(cond or ""))]
+    submitted = [part for field in (*action.kb_conditions, action.text) for part in _signed_condition_parts(field)]
+    for negative, terms in required:
+        same = [other for sign, other in submitted if sign == negative]
+        if not any(len(terms & other) / len(terms) >= 0.6 for other in same):
+            return False
+        if any((terms & other) - _CONDITION_GENERIC for sign, other in submitted if sign != negative):
+            return False
+    return bool(required)
 
 
 def _is_entry_superseded(meta: Mapping[str, Any], hit: Optional[Mapping[str, Any]]) -> bool:
@@ -595,6 +611,9 @@ def _check_gate3_actions_and_guc(
                 ))
 
         _check_action_parameters(idx, act, cat, ledger, env_version, today, violations)
+        for detail in (act.verify, act.rollback, act.why, act.risk_reason):
+            if detail and guc_policy.recommendations(detail):
+                _check_action_parameters(idx, replace(act, text=detail), cat, ledger, env_version, today, violations)
 
 
 def _check_action_parameters(idx, act, cat, ledger, env_version, today, violations):
@@ -666,7 +685,7 @@ def validate(
     catalog: Optional[kbcatalog.Catalog] = None,
     today: str = "",
 ) -> GateResult:
-    """对 StructuredJudgment 执行全部五道硬校验。"""
+    """逐项审计传入的判断。交付写作素材时由 prepare_submission 修正文字并处理硬伤。"""
     cat = _resolve_catalog(catalog, kb_dir)
     env_ver = _extract_env_version(env_profile)
     day = _today_str(today)

@@ -17,6 +17,7 @@ TIER_DEEP = "deep"
 STOP_NONE = ""
 STOP_EXPLAINED = "STOP_EXPLAINED"
 STOP_DB_NORMAL = "STOP_DB_NORMAL"
+STOP_EVIDENCE_INSUFFICIENT = "STOP_EVIDENCE_INSUFFICIENT"
 STOP_BUDGET = "STOP_BUDGET"
 STOP_TIME_BUDGET = "STOP_TIME_BUDGET"
 STOP_HEALTH_NO_DRILLDOWN = "STOP_HEALTH_NO_DRILLDOWN"
@@ -94,6 +95,7 @@ def evaluate_stop_rules(
     top_cause_confirmed: bool = False,
     share_measure: str = "异常增量占比",
     db_normal_signal: bool = False,
+    evidence_gap: str = "",
     dominant_wait_class: str = "",
     steps_used: int = 1,
     elapsed_s: float = 0.0,
@@ -138,12 +140,20 @@ def evaluate_stop_rules(
             steps_used=steps_used, budget=spec, triggered_rules=tuple(triggered),
         )
 
+    if evidence_gap:
+        triggered.append(STOP_EVIDENCE_INSUFFICIENT)
+        return StopDecision(
+            should_stop=True, code=STOP_EVIDENCE_INSUFFICIENT, reason=evidence_gap,
+            dominant_wait_only=dominant_wait_class, elapsed_s=elapsed_s,
+            steps_used=steps_used, budget=spec, triggered_rules=tuple(triggered),
+        )
+
     # 规则 2: 数据库侧时间模型相对基线无显著增长 / 命中低负载闸
     if db_normal_signal:
         triggered.append(STOP_DB_NORMAL)
         return StopDecision(
             should_stop=True, code=STOP_DB_NORMAL,
-            reason="当前时间模型达到低负载或基线门槛，按实际采样范围回答",
+            reason="本次采样范围内没有观察到数据库侧瓶颈",
             dominant_wait_only=dominant_wait_class, elapsed_s=elapsed_s,
             steps_used=steps_used, budget=spec, triggered_rules=tuple(triggered),
         )

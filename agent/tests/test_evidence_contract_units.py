@@ -466,8 +466,14 @@ def test_report_matrix_through_cli(case, ledger, judgment, tmp_path, monkeypatch
     script = pathlib.Path(__file__).resolve().parents[1] / "skills/gaussdb-diagnose/scripts/diagnose.py"
     result = subprocess.run([sys.executable, str(script), "render", "--ledger", str(path), "--judgment", "-",
                              "--kb", str(tmp_path / "kb")], input=json.dumps(judgment), text=True, capture_output=True)
-    assert result.returncode == (0 if case in (1, 2) else 2), result.stderr
-    assert ("写作素材" in result.stdout) == (case in (1, 2))
+    assert result.returncode == (0 if case in (1, 2, 7) else 2), result.stderr
+    assert ("写作素材" in result.stdout) == (case in (1, 2, 7))
+    if case == 7:
+        allowed, excluded = result.stdout.split("### 正文禁提", 1)
+        assert "归档行数" not in allowed and "归档行数" in excluded
+        pack = json.loads((tmp_path / "state/conclusions/test/latest.json").read_text())
+        assert not pack["judgment"]["observations"]
+        assert any(c["field"] == "observations[0]" and "归档行数" in c["original"] for c in pack["corrections"])
 
 
 def test_uncommitted_transaction_is_positive_blocking_evidence(ledger, judgment):

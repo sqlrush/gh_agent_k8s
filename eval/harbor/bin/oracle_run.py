@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 HANDLE = re.compile(r"会话句柄：`([a-z0-9]{8,16})`")
+SNAPSHOT_WINDOW = re.compile(r"建议窗口：`--begin ([0-9]+) --end ([0-9]+)`")
 
 
 def commands(path: Path) -> list[str]:
@@ -60,7 +61,6 @@ def bindings(output):
     patterns = {
         "session": HANDLE,
         "ledger": r"台账文件：(/[-./0-9a-zA-Z_]+\.json)",
-        "sql_id": r"(?im)^\|\s*\d+\s*\|\s*(-?\d+)\s*\|[^\n]*?select \* from app\.orders where order_no like",
         "lock_eid": r"\[(E\d+)\] 阻塞根会话",
         "share_eid": r"\[(E\d+)\] 同次会话采样",
         "plan_eid": r"本次计划证据：\[(E\d+)\]",
@@ -70,6 +70,9 @@ def bindings(output):
         match = re.search(pattern, output)
         if match:
             found[key] = match[1]
+    window = SNAPSHOT_WINDOW.search(output)
+    if window:
+        found["begin_snap"], found["end_snap"] = window.groups()
     return found
 
 
@@ -85,7 +88,7 @@ def main(argv: list[str]) -> int:
         if cmd.startswith("EXPECT_EXIT "):
             expected = int(cmd.split()[1])
             continue
-        missing_args = set(re.findall(r"\{(session|ledger|sql_id|lock_eid|share_eid|plan_eid)\}", cmd)) - values.keys()
+        missing_args = set(re.findall(r"\{(session|ledger|lock_eid|share_eid|plan_eid|begin_snap|end_snap)\}", cmd)) - values.keys()
         if missing_args:
             errors.append("前序实测未提供 " + "、".join(sorted(missing_args)))
             break
@@ -135,25 +138,13 @@ def main(argv: list[str]) -> int:
             return ""
         return found.group(1)
 
-    reference = out.parent / "oracle-plan.txt"
-    plan = reference.read_text() if reference.exists() else ""
-    def from_plan(match):
-        hit = re.search(match[1], plan)
-        if hit:
-            return hit[1]
-        missing.append(match[1])
-        return ""
-    original = answer.read_text(encoding="utf-8").strip()
-    text = re.sub(r"\{\{实测:(.+?)\}\}", from_plan, original)
-    text = re.sub(r"\{\{re:(.+?)\}\}", fill, text)
-    if "{{re:" in text or "{{实测:" in text:
+    text = re.sub(r"\{\{re:(.+?)\}\}", fill, answer.read_text(encoding="utf-8").strip())
+    if "{{" in text:
         errors.append("回答含有未解析的证据占位符")
     t_end = time.time()
     steps.append({"step_id": len(steps) + 1, "source": "agent", "timestamp": t_end, "message": text})
     traj = {"schema_version": "ATIF-v1.7", "session_id": "oracle", "elapsed_s": round(t_end - t_start, 2),
             "agent": {"name": "oracle", "version": "0", "model_name": "oracle"}, "steps": steps}
-    if plan:
-        traj["oracle_reference"] = {"source": "本题数据库侧独立实跑 EXPLAIN ANALYZE", "plan": plan}
     if errors:
         print("；".join(errors), file=sys.stderr)
     out.parent.mkdir(parents=True, exist_ok=True)

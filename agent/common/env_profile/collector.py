@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import sys
+import time
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -99,7 +100,7 @@ def _run_concurrent(
     results, _timed_out = io_util.run_daemon_tasks(
         tasks,
         max_workers=max(1, int(max_workers)),
-        timeout_s=max(0.1, float(timeout_s)),
+        timeout_s=max(0.0, float(timeout_s)),
         on_error=lambda name, exc: SafeResult(script=name, ok=False, error=str(exc).splitlines()[0][:120]),
         on_timeout=lambda name, budget: SafeResult(script=name, ok=False, error="超时(>%.0fs)" % budget),
     )
@@ -150,12 +151,17 @@ def collect_env_profile(
     top_limit: int = 20,
 ) -> EnvProfile:
     """并发采集四层环境档案 + 本地知识库前置上下文 + 行为预期推导。"""
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    tasks = _build_tasks(runner, top_limit)
     if fingerprint is None and fp_res is None:
-        fp_res = safe_run(runner, "env.fingerprint")
+        tasks = {"env.fingerprint": lambda: safe_run(runner, "env.fingerprint"), **tasks}
+    res_map, skipped = _run_concurrent(tasks, max_workers=max_workers, timeout_s=deadline - time.monotonic())
+    if "env.fingerprint" in res_map:
+        fp_res = res_map["env.fingerprint"]
+    elif fp_res is not None and not fp_res.ok:
+        skipped.append("env.fingerprint:%s" % (fp_res.reason or "失败"))
+    if fingerprint is None and fp_res is not None:
         fingerprint = parsers.parse_fingerprint(fp_res)
-    res_map, skipped = _run_concurrent(_build_tasks(runner, top_limit), max_workers=max_workers, timeout_s=timeout_s)
-    if fp_res is not None and not fp_res.ok:
-        skipped = ["env.fingerprint:%s" % (fp_res.reason or "失败")] + skipped
 
     wdr_cov = res_map["env.wdr_coverage"]
     wdr_series_res: Optional[SafeResult] = None
@@ -164,9 +170,13 @@ def collect_env_profile(
         max_s = parsers.to_int(wdr_cov.rows[0].get("max_snap_id"))
         if max_s > min_s > 0:
             begin_s = max(min_s, max_s - 48)
-            wdr_series_res = safe_run(runner, "env.wdr_load_series", {"begin_snap": begin_s, "end_snap": max_s})
-            if not wdr_series_res.ok:
-                skipped.append("env.wdr_load_series:%s" % (wdr_series_res.reason or "失败"))
+            series, series_skipped = _run_concurrent(
+                {"env.wdr_load_series": lambda: safe_run(runner, "env.wdr_load_series",
+                                                        {"begin_snap": begin_s, "end_snap": max_s})},
+                max_workers=1, timeout_s=deadline - time.monotonic(),
+            )
+            wdr_series_res = series["env.wdr_load_series"]
+            skipped.extend(series_skipped)
 
     version_layer = parsers.parse_version_layer(
         conn, fingerprint, res_map["env.version_probe"], res_map["login.account_privs"],
@@ -217,9 +227,14 @@ def build_or_reuse_profile(
     max_workers: int = DEFAULT_MAX_WORKERS,
 ) -> Tuple[EnvProfile, bool]:
     """优先用轻量指纹 env.fingerprint 比对本地缓存;未变直接复用,指纹失败且有旧缓存时保留旧缓存并标注未校验。"""
+    deadline = time.monotonic() + max(0.0, timeout_s)
     key = store.instance_key_for(conn)
     cached = None if force_refresh else store.load_profile(key)
-    fp_res = safe_run(runner, "env.fingerprint")
+    probe, _ = _run_concurrent(
+        {"env.fingerprint": lambda: safe_run(runner, "env.fingerprint")},
+        max_workers=1, timeout_s=deadline - time.monotonic(),
+    )
+    fp_res = probe["env.fingerprint"]
     live_fp = parsers.parse_fingerprint(fp_res)
     if not force_refresh and not fp_res.ok and cached is not None:
         tag = "（指纹未校验）"
@@ -229,7 +244,8 @@ def build_or_reuse_profile(
         assert cached is not None
         return cached, True
     profile = collect_env_profile(
-        runner, conn, fingerprint=live_fp, fp_res=fp_res, timeout_s=timeout_s, max_workers=max_workers,
+        runner, conn, fingerprint=live_fp, fp_res=fp_res,
+        timeout_s=max(0.0, deadline - time.monotonic()), max_workers=max_workers,
     )
     store.save_profile(profile)
     return profile, False

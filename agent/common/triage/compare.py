@@ -89,47 +89,39 @@ def _sum_db_time_ms(series_rows: Sequence[Mapping[str, Any]]) -> Optional[float]
     return round((values[-1] - values[0]) / 1000, 2)
 
 
-def _agg_waits(rows: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
-    """聚合等待类别耗时(ms):对齐 diag.wdr_wait_series 的 wait_type + total_wait_us(微秒),兼容旧 ms 列名。"""
-    by_class_snaps: Dict[str, List[Tuple[str, float]]] = {}
-    legacy_ms: Dict[str, float] = {}
+def _agg_waits(rows: Sequence[Mapping[str, Any]], window: Tuple[int, int]) -> Dict[str, Optional[float]]:
+    """窗口返回的类别计时。出现但缺少端点、读数无效或计数器重置的类别保留为未知。"""
+    counters: Dict[str, Dict[int, float]] = {}
+    totals: Dict[str, Optional[float]] = {}
+    invalid = set()
     for r in rows:
         cls = str(r.get("wait_type") or r.get("wait_class") or r.get("type") or r.get("event") or "").strip()
         if not cls:
             continue
-        if "total_wait_us" in r or "wait_us" in r:
-            us = _flt(r, "total_wait_us", "wait_us")
-            if us is None or us < 0:
-                continue
-            snap = str(r.get("snapshot_id") or "")
-            by_class_snaps.setdefault(cls, []).append((snap, us))
-        else:
-            ms = _flt(r, "wait_time_ms", "total_wait_time_ms", "wait_time")
-            if ms is not None and ms >= 0:
-                legacy_ms[cls] = legacy_ms.get(cls, 0.0) + ms
-
-    out: Dict[str, float] = dict(legacy_ms)
-    for cls, pts in by_class_snaps.items():
-        distinct_snaps = {s for s, _ in pts if s}
-        if len(distinct_snaps) >= 2:
-            # 同一快照内若有多条先按 snapshot_id 求和,再取相邻快照正增量
-            per_snap: Dict[str, float] = {}
-            order: List[str] = []
-            for s, us in pts:
-                if s not in per_snap:
-                    order.append(s)
-                    per_snap[s] = 0.0
-                per_snap[s] += us
-            vals = [per_snap[s] for s in order]
-            if any(b < a for a, b in zip(vals, vals[1:])):
-                continue
-            delta_us = vals[-1] - vals[0]
-            ms = round(delta_us / 1000.0, 2)
-        else:
+        microseconds = "total_wait_us" in r or "wait_us" in r
+        val = _flt(r, "total_wait_us", "wait_us") if microseconds else _flt(r, "wait_time_ms", "total_wait_time_ms", "wait_time")
+        if val is None or val < 0:
+            invalid.add(cls)
             continue
-        if ms >= 0:
-            out[cls] = round(out.get(cls, 0.0) + ms, 2)
-    return out
+        if microseconds and "snapshot_id" in r:
+            try:
+                snap = int(r["snapshot_id"])
+            except (TypeError, ValueError):
+                invalid.add(cls)
+                continue
+            by_snap = counters.setdefault(cls, {})
+            by_snap[snap] = by_snap.get(snap, 0.0) + val
+        else:
+            # 兼容输入的窗口汇总行；白名单的累计计数均带 snapshot_id。
+            totals[cls] = totals.get(cls, 0.0) + (val / 1000 if microseconds else val)
+    for cls, points in counters.items():
+        values = [v for _, v in sorted(points.items())]
+        if window[0] not in points or window[1] not in points or any(b < a for a, b in zip(values, values[1:])):
+            invalid.add(cls)
+        else:
+            totals[cls] = (points[window[1]] - points[window[0]]) / 1000
+    totals.update(dict.fromkeys(invalid))
+    return totals
 
 
 def compute_compare(
@@ -150,12 +142,16 @@ def compute_compare(
     delta_db = cur_db - base_db if cur_db is not None and base_db is not None else None
     ratio_db = (cur_db / base_db) if cur_db is not None and base_db and base_db > 0 else None
 
-    cur_w = _agg_waits(cur_wait_rows)
-    base_w = _agg_waits(base_wait_rows)
-    all_cls = set(cur_w) & set(base_w)
+    cur_w = _agg_waits(cur_wait_rows, cur_window)
+    base_w = _agg_waits(base_wait_rows, base_window)
+    # 只有窗口本身有完整计时记录，缺席的类别才代表该窗口没有这种等待。
+    cur_default = 0.0 if any(v is not None for v in cur_w.values()) else None
+    base_default = 0.0 if any(v is not None for v in base_w.values()) else None
     w_deltas: List[WaitDelta] = []
-    for cls in all_cls:
-        c_ms, b_ms = cur_w[cls], base_w[cls]
+    for cls in sorted(cur_w.keys() | base_w.keys()):
+        c_ms, b_ms = cur_w.get(cls, cur_default), base_w.get(cls, base_default)
+        if c_ms is None or b_ms is None:
+            continue
         d_ms = c_ms - b_ms
         r_val = (c_ms / b_ms) if b_ms > 0 else None
         w_deltas.append(WaitDelta(wait_class=cls, cur_ms=c_ms, base_ms=b_ms, delta_ms=d_ms, ratio=r_val))
@@ -278,6 +274,8 @@ def render_compare_markdown(report: CompareReport) -> str:
         lines.append("- **等待类变化**：" + "；".join(
             "%s %+.1fms（%.1f→%.1f）" % (w.wait_class, w.delta_ms, w.base_ms, w.cur_ms) for w in top_w
         ))
+    else:
+        lines.append("- 两个窗口缺少可比较的等待计时")
     biz_sqls = [s for s in report.sql_deltas if not s.is_maintenance][:3]
     if biz_sqls:
         lines.append("- **Top SQL 变化拆解**：")

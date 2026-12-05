@@ -9,7 +9,7 @@ create table app.orders(
   updated_at timestamp default now()
 );
 insert into app.orders(id, order_no, customer_id, status, amount)
-select g, 'ORD' || lpad(g::text, 8, '0'), g % 500, 'NEW', (g % 97) * 10
+select g, 'ORD' || lpad((g + 5000)::text, 8, '0'), g % 500, 'NEW', (g % 97) * 10
 from generate_series(1, 5000) g;
 create index idx_orders_order_no on app.orders(order_no);
 analyze app.orders;

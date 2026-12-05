@@ -461,7 +461,9 @@ def test_diagnose_cli_triage_creates_ledger_and_compact_summary(tmp_path, monkey
     monkeypatch.setattr(cli_mod, "_resolve_runner_and_key", lambda _c, **_kw: (fake_runner, "inst1__appdb", None))
     assert cli_mod.main(["triage", "--query", "锁等待超时"]) == 0
     out = capsys.readouterr().out
-    assert "台账文件：" in out and "判断模板" in out and "confirm_check" in out
+    assert "台账文件：" in out and "判断模板" in out and "已核实证据组" in out
+    short = json.loads(out.splitlines()[-1])
+    assert short["root_causes"] == [{"candidate_id": "E2", "db_mechanism": "空闲事务持锁阻塞后续请求"}]
     assert len(out.encode("utf-8")) <= 2048
 
 

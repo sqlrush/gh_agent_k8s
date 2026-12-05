@@ -108,7 +108,7 @@ def test_old_interp_still_renders(tmp_path):
 
 def test_kb_refs_are_coloured_by_script_and_fabricated_ones_dropped(tmp_path):
     out = finalreport.render_report(_ev(), _interp(), kb_dir=_kb(tmp_path))
-    good = "<font color=#2f6fdb>DDL 变更时会话级锁等待上限不超过 30 秒</font>(引用自本行规范库 GS-CHG-003)"
+    good = "<font color=#2f6fdb>DDL 变更时会话级锁等待上限不超过 30 秒</font>(引用自规范库 GS-CHG-003)"
     assert good in out.split("## ③ 解决方案")[0]
     body, appendix = out.split("## 附录")
     assert "GS-CHG-999" not in body and "编出来的一条" not in out
@@ -125,7 +125,7 @@ def test_ansi_follows_the_same_order_and_drops_tags(tmp_path):
     out = finalreport.render_report(_ev(), _interp(summary="s"), fmt="ansi", no_color=True, kb_dir=_kb(tmp_path))
     pos = [out.index(h) for h in ("① 负载画像", "② 问题与元凶", "③ 解决方案", "④ 总结和结论", "附录")]
     assert pos == sorted(pos)
-    assert "<font" not in out and "(引用自本行规范库 GS-CHG-003)" in out
+    assert "<font" not in out and "(引用自规范库 GS-CHG-003)" in out
 
 
 def test_interp_json_new_keys_parse_and_bad_values_are_ignored():
@@ -143,7 +143,7 @@ def test_interp_json_new_keys_parse_and_bad_values_are_ignored():
 def test_citestyle_matches_the_template_rules():
     assert citestyle.library_for("PD-G25132C-01481") == ("GaussDB 官方文档库", citestyle.OFFICIAL_COLOR)
     assert citestyle.library_for("PD-0001") == ("产品文档库", citestyle.OFFICIAL_COLOR)     # 本行导入的产品文档也是官方说法
-    assert citestyle.library_for("S3-20260416-FPAYS-PAYS支付流水重复提交")[0] == "本行案例库"
+    assert citestyle.library_for("S3-20260416-DEMO-示例事务")[0] == "案例库"
     assert citestyle.library_for("lockwait_timeout") is None
     assert (citestyle.format_ref("WK-0002", "调到 1GB", "未验证")
             == "<font color=#2f6fdb>调到 1GB</font>(引用自 Wiki 经验库 WK-0002,未验证)")
@@ -172,4 +172,4 @@ def test_kb_refs_resolve_in_a_fresh_process(tmp_path):
             % (str(scripts), str(_ROOT), str(kb)))
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=str(scripts))
     assert out.returncode == 0, out.stderr
-    assert "(引用自本行规范库 GS-CHG-003)" in out.stdout and "GS-CHG-999:未找到" in out.stdout
+    assert "(引用自规范库 GS-CHG-003)" in out.stdout and "GS-CHG-999:未找到" in out.stdout

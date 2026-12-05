@@ -19,12 +19,18 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 export PATH="$HOME/.orbstack/bin:/opt/homebrew/bin:$HOME/.local/bin:$PATH"
 
 CRED_DIR=${EVAL_CRED_DIR:-$HOME/.config/gsdb-eval}
-for f in deepseek.env vertex.env og5.env; do
-  [ -r "$CRED_DIR/$f" ] || { echo "缺凭据文件 $CRED_DIR/$f(README「凭据怎么传」)" >&2; exit 1; }
-done
-set -a
-. "$CRED_DIR/deepseek.env"; . "$CRED_DIR/vertex.env"; . "$CRED_DIR/og5.env"
-set +a
+if [ "${1:-}" = "--with-model-proxy" ]; then
+  shift
+  : "${MODEL_PROXY_URL:?缺评测模型代理地址}"
+else
+  for f in deepseek.env vertex.env og5.env; do
+    [ -r "$CRED_DIR/$f" ] || { echo "缺凭据文件 $CRED_DIR/$f(README「凭据怎么传」)" >&2; exit 1; }
+  done
+  set -a
+  . "$CRED_DIR/deepseek.env"; . "$CRED_DIR/vertex.env"; . "$CRED_DIR/og5.env"
+  set +a
+  exec python3 -E -s "$ROOT/../../docker/modelbroker.py" --harbor-job "$BASH" "$0" --with-model-proxy "$@"
+fi
 
 VERSION=${VERSION:-v1.5.5-rc4}
 KIND=${KIND:-runtime}
@@ -62,7 +68,7 @@ done
 "$ROOT/bin/sync_lib.sh"
 
 # 生产同款 opencode 配置(权限白名单 + provider + 1.5.5 起的上下文上限),密钥是占位符;模型 id / 地址不是密钥
-OC_ENV=(-e MODEL_ID="${MODEL#*/}" -e MODEL_BASE_URL="${MODEL_BASE_URL:?}" -e MODEL_PROVIDER_NAME="$PROVIDER"
+OC_ENV=(-e MODEL_ID="${MODEL#*/}" -e MODEL_PROXY_URL -e MODEL_PROVIDER_NAME="$PROVIDER"
         -e MODEL_INPUT_MODALITIES="${MODEL_INPUT_MODALITIES:-text,image}")
 [ -n "${MODEL_CONTEXT_LIMIT:-}" ] && OC_ENV+=(-e MODEL_CONTEXT_LIMIT="$MODEL_CONTEXT_LIMIT")
 [ -n "${MODEL_OUTPUT_LIMIT:-}" ] && OC_ENV+=(-e MODEL_OUTPUT_LIMIT="$MODEL_OUTPUT_LIMIT")

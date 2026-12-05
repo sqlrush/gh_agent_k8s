@@ -45,6 +45,7 @@ class TimeModelSummary:
     realtime_active_sessions: Optional[int] = None
     realtime_waiting_sessions: Optional[int] = None
     realtime_max_wait_s: Optional[float] = None
+    realtime_lock_root: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -69,6 +70,7 @@ class TimeModelSummary:
             "source_kind": self.source_kind,
             "realtime_active_sessions": self.realtime_active_sessions,
             "realtime_waiting_sessions": self.realtime_waiting_sessions,
+            "realtime_lock_root": self.realtime_lock_root,
             "realtime_max_wait_s": self.realtime_max_wait_s,
         }
 
@@ -319,7 +321,7 @@ def add_evidence(add, tm):
             "同次会话采样中 %d/%d 个活跃会话在等锁（占 %.1f%%）"
             % (tm.realtime_waiting_sessions, tm.realtime_active_sessions, tm.dominant_pct),
             metric="realtime_lock_wait_ratio_pct", value=tm.dominant_pct,
-            objects=("锁等待",))
+            objects=tuple(x for x in ("锁等待", tm.realtime_lock_root) if x))
     elif tm.realtime_active_sessions is not None and tm.realtime_waiting_sessions is not None:
         add("triage.time_model", "time_model", "本次前台采样：活跃会话 %d 个，等锁会话 %d 个" %
             (tm.realtime_active_sessions, tm.realtime_waiting_sessions), metric="active_sessions", value=tm.realtime_active_sessions)

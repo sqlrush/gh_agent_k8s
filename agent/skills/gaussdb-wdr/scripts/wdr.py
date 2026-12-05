@@ -48,7 +48,7 @@ from interp import load_evidence, load_interp  # noqa: E402
 from finalreport import render_report  # noqa: E402
 import followup  # noqa: E402
 from model import DIM_TOPSQL, Options  # noqa: E402
-from report import render_evidence, render_evidence_json  # noqa: E402
+from report import render_evidence, render_evidence_json, render_sql_ranking  # noqa: E402
 from snaps import InstanceUnavailable, snaps as run_snaps  # noqa: E402
 from thresholds import default_thresholds  # noqa: E402
 import wdr_degrade  # noqa: E402
@@ -103,6 +103,8 @@ def _cmd_collect(args) -> int:
         ev.conn = common.config.resolved_name(args.conn)
         if args.format == "json":
             print(render_evidence_json(ev))
+        elif args.focus == "top-sql":
+            print(render_sql_ranking(ev), end="")
         else:
             print(render_evidence(ev), end="")
         # 2026-12-01 v1.5.5(N7):后面几行都走 stderr,「给智能体的下一步」区块要在输出最后。stdout 接到管道时
@@ -120,6 +122,10 @@ def _cmd_collect(args) -> int:
         # 点开就该是那一段,而不是全部历史再让他自己去顶栏选一次。
         # 快照时间形如 `2026-10-17 10:46:29`,大盘的时间段参数要 `2026-10-17T10:46`。
         reports.announce("wdr", saved, ev.conn, span=_dash_span(ev.window))
+        if args.focus == "top-sql":
+            if save_error:
+                print(save_error, file=sys.stderr)
+            return 0
         _announce_followup(ev, followup.render_step(SCRIPT_PATH, evidence_path, save_error), session_handle=args.session)
         return 0
     except common.DBError as exc:
@@ -283,6 +289,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     pc.add_argument("--save-evidence", dest="save_evidence", default="",
                     help="证据包存到这个路径(默认自动存到状态目录的 wdr-evidence/ 下,路径在「给智能体的下一步」里给出)")
     pc.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    pc.add_argument("--focus", choices=["top-sql"], help="生成窗口 SQL 排名报告，完整采集仍按同一窗口归档")
     pc.add_argument("--timeout", type=int, default=None)
 
     pr = sub.add_parser("render", help="render final report from evidence + interp (no DB)")

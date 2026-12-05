@@ -1,5 +1,6 @@
 """通用证据台账、五道硬校验证据门、写作素材生成器与结论包统一导出。"""
 from .gate import GateResult, GateViolation, MAX_RETRIES, validate
+from .submission import prepare_submission
 from .ledger import (
     MAX_BRANCH_BYTES,
     BranchResult,
@@ -52,6 +53,6 @@ __all__ = [
     "VALID_PRIORITIES", "VALID_STATUSES",
     "append_items", "build_critic_checklist", "build_pack", "elapsed_since_start", "from_triage_pack",
     "is_past_render_deadline", "load_latest", "load_ledger", "merge_branch_results", "needs_peer_review",
-    "parse_branch_result", "render_degraded_inconclusive", "render_judgment", "render_trace",
+    "parse_branch_result", "prepare_submission", "render_degraded_inconclusive", "render_judgment", "render_trace",
     "render_writing_brief", "save_ledger", "save_pack", "validate", "update_ledger", "with_retry_count",
 ]

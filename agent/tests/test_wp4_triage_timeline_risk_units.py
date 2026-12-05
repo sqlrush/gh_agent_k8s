@@ -438,10 +438,21 @@ def test_dispatch_single_when_serial_est_under_40s_or_single_branch():
 
 
 def test_dispatch_wdr_infers_three_independent_branches():
-    cands = infer_candidate_branches(session_handle="abc123", top_sql_ids=("9988",), wdr_requested=True)
+    cands = infer_candidate_branches(session_handle="abc123", top_sql_ids=("9988",), wdr_requested=True,
+                                     has_kb_precedent=True)
     plan = build_dispatch_plan(intent="diagnose", candidates=cands)
     assert len(cands) == 3 and plan.mode == "fanout"
     assert [b.id for b in plan.branches] == ["B_WDR_LOAD", "B_WDR_SQL", "B_KB_NORM"]
+
+
+def test_dispatch_wdr_with_existing_sql_and_no_precedent_runs_only_those_two_skills():
+    candidates = infer_candidate_branches(session_handle="abc123", top_sql_ids=("9988",), wdr_requested=True)
+    plan = build_dispatch_plan(intent="diagnose", candidates=candidates)
+    assert plan.mode == "fanout" and plan.serial_est_s == 44
+    assert [(b.id, b.skill, b.args) for b in plan.branches] == [
+        ("B_WDR_LOAD", "gaussdb-wdr", ("snaps", "--session", "abc123")),
+        ("B_WDR_SQL", "gaussdb-sqltune", ("--session", "abc123", "9988")),
+    ]
 
 
 def test_dispatch_fanout_max_clamps_invalid_and_upper_bound():
@@ -500,8 +511,11 @@ def test_collect_triage_concurrent_with_parallel_kb_and_detail_persist(tmp_path)
         kb_dir=kb, begin_snap=1, end_snap=4, detail_dir=tmp_path / "details",
     )
     assert pack.time_model.dominant_wait_class == "LOCK_EVENT" and pack.time_model.onset_shape == "sudden"
-    assert pack.stop_decision.code == STOP_EXPLAINED
+    # 窗口主等待类已知，当前锁链不能证明该持锁者在过去的快照窗口中阻塞了业务。
+    assert not pack.stop_decision.should_stop and not pack.candidate_causes
     assert pack.dispatch_plan is not None and pack.dispatch_plan.mode == "single"
+    branch, = pack.dispatch_plan.branches
+    assert branch.id == "B_LOCK" and "--from" in branch.args and "--to" in branch.args
     assert pack.kb_hits["precedents"] and pack.kb_hits["precedents"][0]["id"] == "S1-20251010-DEMOA-空闲事务持锁阻塞"
     assert pack.kb_hits["defects"] and pack.kb_hits["defects"][0]["id"] == "KD-7001"
     assert pathlib.Path(pack.detail_file).is_file()

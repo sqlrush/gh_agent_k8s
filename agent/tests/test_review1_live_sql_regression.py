@@ -67,27 +67,39 @@ def test_live_r1_08_fingerprint_stable_across_session_override_and_version_probe
         conn.close()
 
 
+def plan_drift_regression_sql():
+    sql = _render_yaml_sql("diag/sql_plan_drift.yaml", {
+        "begin_time": "2026-01-01 00:00:00", "end_time": "2026-01-02 00:00:00", "limit": 20,
+    })
+    # 耗时变化使全部对照组可见，直接检验交付 SQL 产生的计划数。
+    fixture = """fixture AS (
+      SELECT sid AS unique_query_id, plan AS query_plan, elapsed AS db_time, 0 AS cpu_time,
+             0 AS lock_wait_time, timestamp '2026-01-01 12:00' AS start_time, 'select' AS query
+      FROM (VALUES
+        (101, $p$Index Scan using idx_1 on orders (cost=0.1..3 rows=1) (actual time=1..2 rows=1 loops=1)
+  Filter: ((code = 'ORD_ALPHA') AND (id = 1001))$p$, 1000),
+        (101, $p$Index Scan using idx_1 on orders (cost=0.7..6 rows=2) (actual time=3..4 rows=2 loops=1)
+  Filter: ((code = 'O''RD(BETA)') AND (id = 99999))$p$, 600000),
+        (102, 'Index Scan using idx_1 on orders', 1000), (102, 'Seq Scan on orders', 600000),
+        (103, 'Index Scan using idx_1 on orders', 1000), (103, 'Index Scan using idx_2 on orders', 600000),
+        (104, NULL, 1000), (104, '   ', 600000),
+        (105, $p$Index Scan using idx_a on orders  (cost=0.15..8.17 rows=1 width=64) (actual time=0.02..0.03 rows=1 loops=1)
+  Index Cond: (id = 1001)$p$, 1000),
+        (105, $p$Index Scan using idx_a on orders  (cost=0.25..12.40 rows=5 width=64) (actual time=0.10..0.15 rows=5 loops=1)
+  Index Cond: (id = 99999)$p$, 600000)
+      ) AS v(sid, plan, elapsed)
+    )"""
+    return sql.replace("WITH samples AS", "WITH " + fixture + ", samples AS").replace(
+        "dbe_perf.statement_history", "fixture")
+
+
 def test_live_r1_08_sql_plan_drift_normalizes_cost_and_constants():
-    """验证 diag.sql_plan_drift 的正则归一对相同计划不同代价/常量归为 distinct_plans=1(S2)。"""
     conn = _connect()
     try:
-        # 直接在实库校验同套 regexp_replace 表达式的归一化语义
-        q = """
-        WITH sample(plan) AS (
-            VALUES
-              ('Index Scan using idx_a on orders  (cost=0.15..8.17 rows=1 width=64) (actual time=0.02..0.03 rows=1 loops=1)\n  Index Cond: (id = 1001)'),
-              ('Index Scan using idx_a on orders  (cost=0.25..12.40 rows=5 width=64) (actual time=0.10..0.15 rows=5 loops=1)\n  Index Cond: (id = 99999)')
-        ),
-        norm AS (
-            SELECT regexp_replace(
-                regexp_replace(plan, '\\((cost|actual)[^\\)]*\\)', '', 'g'),
-                '[0-9]+(\\.[0-9]+)?', '#', 'g'
-            ) AS p FROM sample
-        )
-        SELECT count(DISTINCT p) AS distinct_plans FROM norm
-        """
-        rows = _query_dicts(conn, q)
-        assert int(rows[0]["distinct_plans"]) == 1
+        rows = _query_dicts(conn, plan_drift_regression_sql())
+        assert {row["unique_query_id"]: row["distinct_plans"] for row in rows} == {
+            101: 1, 102: 2, 103: 2, 104: 0, 105: 1,
+        }
     finally:
         conn.close()
 

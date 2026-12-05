@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .. import config as gconfig
+from .corrections import Correction
 from .ledger import EvidenceLedger
 from .schema import FollowupItem, StructuredJudgment
 
@@ -45,6 +46,7 @@ class ConclusionPack:
     recheck_targets: Tuple[FollowupItem, ...] = ()
     degraded: bool = False
     degrade_reason: str = ""
+    corrections: Tuple[Correction, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -60,6 +62,7 @@ class ConclusionPack:
             "recheck_targets": [f.to_dict() for f in self.recheck_targets],
             "degraded": self.degraded,
             "degrade_reason": self.degrade_reason,
+            "corrections": [c.to_dict() for c in self.corrections],
         }
 
     @classmethod
@@ -82,6 +85,7 @@ class ConclusionPack:
             recheck_targets=targets,
             degraded=bool(data.get("degraded", False)),
             degrade_reason=str(data.get("degrade_reason") or "").strip(),
+            corrections=tuple(Correction.from_dict(x) for x in data.get("corrections", ()) if isinstance(x, Mapping)),
         )
 
 
@@ -117,6 +121,7 @@ def build_pack(
     judgment: Optional[StructuredJudgment] = None,
     degraded: bool = False,
     degrade_reason: str = "",
+    corrections: Tuple[Correction, ...] = (),
 ) -> ConclusionPack:
     now_iso = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     pid = _dt.datetime.now().strftime("C-%Y%m%d-%H%M%S")
@@ -134,6 +139,7 @@ def build_pack(
         recheck_targets=_derive_recheck_targets(ledger, judgment),
         degraded=degraded,
         degrade_reason=degrade_reason,
+        corrections=corrections,
     )
 
 

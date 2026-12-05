@@ -9,7 +9,7 @@ services:
     extends: {file: ../../../env/compose/services.yaml, service: db}
     volumes: ["./fixture:/fixture:ro", "evalshare:/eval-share"]
     environment:
-      EVAL_EXTRA_PG_CONF: "track_stmt_stat_level = 'L2,L2'"
+      EVAL_EXTRA_PG_CONF: "track_stmt_stat_level = 'L2,L2'\\ntrack_stmt_parameter = on"
       EVAL_RESET_UNIQUE_SQL: "0"
   grmp:
     extends: {file: ../../../env/compose/services.yaml, service: grmp}

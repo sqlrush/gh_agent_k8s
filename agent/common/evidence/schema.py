@@ -21,7 +21,8 @@ VALID_OWNERS = ("app", "ops", "dba", "both")
 def _str_tuple(raw: Any) -> Tuple[str, ...]:
     if isinstance(raw, str):
         return (raw.strip(),) if raw.strip() else ()
-    return tuple(str(x).strip() for x in (raw or ()) if str(x).strip())
+    values = raw if isinstance(raw, (list, tuple)) else (raw,) if raw is not None else ()
+    return tuple(str(x).strip() for x in values if str(x).strip())
 
 
 def _opt_float(raw: Any) -> Optional[float]:
@@ -54,7 +55,7 @@ class ConfirmCheck:
 
     @classmethod
     def from_dict(cls, data: Optional[Mapping[str, Any]]) -> "ConfirmCheck":
-        d = data or {}
+        d = data if isinstance(data, Mapping) else {}
         return cls(
             exists_ids=_str_tuple(d.get("exists_ids")),
             time_match_ids=_str_tuple(d.get("time_match_ids")),
@@ -76,6 +77,7 @@ class RootCause:
     impact: str = ""
     mechanism: str = ""
     evidence_points: Tuple[str, ...] = ()
+    candidate_id: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -94,6 +96,8 @@ class RootCause:
             out["mechanism"] = self.mechanism
         if self.evidence_points:
             out["evidence_points"] = list(self.evidence_points)
+        if self.candidate_id:
+            out["candidate_id"] = self.candidate_id
         return out
 
     @classmethod
@@ -111,6 +115,7 @@ class RootCause:
             impact=str(data.get("impact") or "").strip(),
             mechanism=str(data.get("mechanism") or "").strip(),
             evidence_points=_str_tuple(data.get("evidence_points")),
+            candidate_id=str(data.get("candidate_id") or "").strip(),
         )
 
 
@@ -438,17 +443,17 @@ class InvestigationTrace:
     @classmethod
     def from_dict(cls, data: Optional[Mapping[str, Any]]) -> "InvestigationTrace":
         d = data or {}
-        excl = tuple(
-            ExcludedHypothesis.from_dict(x) for x in (d.get("excluded") or ())
-            if isinstance(x, Mapping)
-        )
+        raw_excluded = d.get("excluded") or ()
+        entries = raw_excluded if isinstance(raw_excluded, (list, tuple)) else (raw_excluded,)
+        excl = tuple(ExcludedHypothesis.from_dict(x) for x in entries if isinstance(x, Mapping))
+        timing = str(d.get("timing_ms") or "")
         return cls(
             triage_summary=str(d.get("triage_summary") or "").strip(),
             branches_run=_str_tuple(d.get("branches_run")),
             excluded=excl,
             kb_hits=_str_tuple(d.get("kb_hits")),
             skipped_items=_str_tuple(d.get("skipped_items")),
-            timing_ms=int(d.get("timing_ms") or 0),
+            timing_ms=int(timing) if timing.isascii() and timing.isdigit() and len(timing) <= 16 else 0,
         )
 
 

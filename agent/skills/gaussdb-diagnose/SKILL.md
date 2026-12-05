@@ -15,21 +15,29 @@ metadata:
 
 ## 工作流
 
-1. **确认连接**：已登录则直接使用当前会话句柄（`--session <句柄>`）；未登录先调用 `gaussdb-login`。
-2. **首诊建账**：先执行单次并发首诊，生成 ≤2 KB 摘要、证据台账与 `single/fanout` 调度计划：
+1. 已有会话就用当前句柄。未登录时先用 `gaussdb-login`。短问题可直接依据登录返回的版本、角色等事实回答。
+2. 用用户原话做一次首诊。原话包含 SQL 或多行文本时，用单引号 heredoc 保留语句和绑定值。
+
    ```bash
-   python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py triage --session <句柄> --query '<现象摘要>'
+   python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py triage --session <句柄> --query-stdin <<'QUESTION'
+   <用户描述的现象及原 SQL>
+   QUESTION
    ```
-   - 调度为 `fanout` 时，一步并发发出计划中的 `gsdb-worker`（最多 3 支）。将每支返回的原始 JSON（≤1 KB）放进判断的 `branch_results`，随 `render` 一次合并校验。已有独立回包需要暂存时，也可使用 `merge-branches --ledger <台账路径> --input -`。
-   - 锁和慢查询同时出现时，将含 SQL 的现场原话用 `triage --query-stdin` 配单引号 heredoc 原样传入。已确认的锁链无需再派一支。按题目原 SQL 运行 `sqltune.py --session <当前句柄> --ledger <台账路径> --format brief --sql-stdin`，将输出中的计划证据编号用于查询侧判断。拿到计划后，下一步就用首诊给出的模板提交两条判断。按这两份回包写；不需再翻明细，也不要把订单号当作回滚行数。
-   - 单根锁链已经确证时，应用侧提交、回滚或回收连接可直接形成建议。只有准备建议由 DBA 强制结束会话或执行表级 DDL 时，再调用 `confirm --session <当前句柄> --ledger <台账路径> --pid <pid>` 或 `--table <表名>` 补充确证与量化风险。
-3. **证据门校验与写作素材（必经）**：每个判断只引支撑这句话的记录。引用建档参数时把它放在直接证据中；四项确证引用故障对象的采样或计划。按原采样口径和精度引用事务年龄、等待方语句运行时间、实际锁等待和配置上限。建议在测试库验证候选索引时，已有计划和表大小可直接支持这项核验；正式实施的风险另行确认。直接按首诊包末尾输出的「判断模板」（已带当前台账证据编号 `E1..En` 与命中知识库 ID；已确证核心根因有几个就在 `root_causes` 写几个，按影响排序，禁止带与本次问题无关的 `observations`）填完后提交 `render` 过五道硬校验。校验通过后脚本返回**写作素材（writing brief）**，**不要照抄脚本素材**，由你据此像一位资深 DBA 跟同事把事情讲清楚那样用自然语言写出最终回答——保留轻量小标题做骨架（如 `**根因**`、`**止血（P0）**`、`**根治（P1）**` 或 `**结论**`、`**建议**`、`**下一步**`），每块内写连贯段落讲透实测数字、基线/预期对比、机制与来由，每条建议自然写清做法、理由、做完看什么、代价/风险与「需人工执行」，不用「怎么做：」「为什么是它：」这类逐项标签。若退回（退出码 2），直接按所列字段和台账原文修正后重交；证据仍缺就提交未确证判断。工具返回「当前还不能确定根因」时，本轮采证和校验已经结束，立即依据该素材向用户说明已知事实、缺口及下一步。（最多退回 2 次，第 3 次或到 45s 截止线自动按「还不能确定根因」降级收敛）；若涉及高风险 P0 触发同行复核（退出码 3），按检查单完成反证自检后带 `--peer-reviewed` 重交：
+
+   摘要给出每个候选的选择键、已核实证据组、指标和可用的对照值。调度为 `single` 时按列出的定向命令查证；无待查分支就直接提交。调度为 `fanout` 时同一步并发计划中的 `gsdb-worker`，把返回的原始 JSON 一起放进判断的 `branch_results`。标准诊断按登录、首诊、必要的一步查证、提交四步安排；已有会话可省去登录。
+
+   更新阻塞、独立查询也变慢时，锁链候选可直接选用，查询按计划给出的原 SQL 取一次 `sqltune --ledger ... --format brief`。把返回的计划证据编号作为另一个 `candidate_id`，两条原因和各自处置在同一次提交。按计划实际显示的扫描、过滤、排序与索引说明查询侧因果；耗时与行数以对应采样口径为准。应用侧提交、回滚或回收连接可凭已确证锁链提出。候选组已给出同一根会话的回滚风险采样时，收齐分支就直接提交该候选。建议 DBA 强制结束会话而仍缺风险采样，或准备正式实施表级 DDL 时，用 `confirm --session <句柄> --ledger <台账路径> --pid <pid>` 或 `--table <表名>` 核对风险。
+
+3. 首诊显示“下一步直接 render”时，立即提交原模板中的 `candidate_id`，数字与证据编号由脚本带入。模板中的 db_mechanism 已按该候选的实测写好，能解释所问现象就原样采用；补选另一条查询的计划时，保留已选锁链的机制。补充具体锁模式或实际等锁时长，须有该对象、该口径的单独实测。把各自处置绑到 `RC1`、`RC2`，保留适用规范的 ID，命中先例时用区分证据说明采用或排除理由。数据库侧正常可提交 `{"status":"db_normal"}`，故障时段缺证可提交 `{"status":"inconclusive"}`。只有本次采样覆盖的时段才能用于诊断。
+
    ```bash
-   python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py render --ledger <台账路径> --judgment - <<'JSON'
-   {"status":"confirmed","root_causes":[{"id":"RC1","title":"...","primary_object":"...","impact":"...","app_view":"...","db_mechanism":"...","evidence_ids":["E1"],"confirm_check":{"exists_ids":["E1"],"time_match_ids":["E1"],"magnitude_ids":["E1"],"chain_closed_ids":["E1"]}}],"kb_adoption":{"precedent_matched":false,"precedent_note":"知识库无匹配先例"},"actions":[{"priority":"P0","owner":"app","root_cause_id":"RC1","text":"...","why":"...","verify":"...","risk_reason":"...","evidence_ids":["E1"],"manual":true}]}
+   python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py render --session <句柄> --ledger <台账路径> --judgment - <<'JSON'
+   {"status":"confirmed","root_causes":[{"candidate_id":"<候选编号>","db_mechanism":"<沿用所选候选的实测因果>"}],"actions":[{"root_cause_id":"RC1","priority":"P0","text":"<选定处置>"}]}
    JSON
    ```
-   （等待方语句的运行时间只说明该语句已运行多久。持锁语句的 WHERE 条件界定冲突对象。只有应用日志等现场证据才能确认事务内发生过外部调用。数据库无责用 `status="db_normal"` + `db_normal.{summary,key_metrics,handoff_direction}`；证据不足用 `status="inconclusive"` + `inconclusive.{confirmed_so_far,missing_evidence,next_step}` 且不填 P0/P1。）
+
+   证据门通过后，只用最后一次通过回包的正向素材直接成文。时间数值连同原来的主体、计时起点和单位一起写，例如“等待方语句已运行”描述该语句从开始到采样的时间。只在同一组实测另有锁等待起点或时长时，才报告实际等锁时间。处置写明谁执行、为何这样做、怎样复查和有哪些风险。草稿、退回提示、禁写区和另一次工具采样中的说法不回填到正文。按需要用「根因」「止血」「根治」或「结论」「下一步」分块。校验退回时根据列出的硬伤修正；已返回「当前还不能确定根因」即说明已知事实、缺口和一个下一步。高风险 P0 出现同行复核检查单时，按提示完成反证自检后带 `--peer-reviewed` 提交。
+
 4. **深挖对比 / 应急 / 复查 / 回放**：
    - 时段对比（深挖档，约 30–60s）：`python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py compare --session <句柄> --cur-begin <B1> --cur-end <E1> --base-begin <B0> --base-end <E0>`
    - 应急先留证并止血快查：`python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py emergency --session <句柄>`

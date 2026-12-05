@@ -25,7 +25,7 @@ _SRC = _ROOT / "docker" / "opencode-plugins" / "no-autocontinue.js"
 def test_every_rendered_config_loads_the_plugin_from_the_image(role):
     """三条启动路径(K8s 槽位 slotrun、按需模式与鲲鹏沙箱的 entrypoint.sh)都经 podctl 渲染 opencode.json。"""
     cfg = podctl.render_opencode_config(dict(_ENV, AGENT_ROLE=role))
-    assert cfg["plugin"] == list(podctl.OPENCODE_PLUGINS) == ["file://" + _PLUGIN_DIR + _SRC.name]
+    assert cfg["plugin"] == list(podctl.OPENCODE_PLUGINS) == ["file://" + _PLUGIN_DIR + name for name in (_SRC.name, "tool-scope.js")]
 
 
 def test_the_plugin_is_an_image_file_owned_by_root_not_the_writable_config_dir():

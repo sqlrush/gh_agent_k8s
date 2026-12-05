@@ -21,11 +21,19 @@ _APP_FAILURE = re.compile(r"(?:" + _SUBJECT + r".{0,22}?|(?:若|如|如果|仍|�
 _NO_FAILURE = re.compile(r"(?:没有|并未|并非|未曾)(?:处理)?(?:失败|失效|超时)|已(?:经)?恢复")
 _APPROVAL = re.compile(r"审批|业务(?:确认|同意|批准)|获准|获批")
 _NO_APPROVAL = re.compile(r"(?:无需|不必|不经|未经|跳过|正在|等待|尚待).{0,5}审批|审批(?:前|中|被拒|(?:尚|仍)?未(?:通过|完成)|不通过)|(?:未|不)获(?:准|批)")
+_COST_ONLY = re.compile(r"业务(?:方)?确认(?:(?!同意|批准|许可|授权|可(?:以)?断开).){0,30}?(?:代价|影响|后果|风险|成本)")
 _VERB = r"(?:断开|强杀|杀掉?|kill|终止|结束|中断|关闭)"
 _DB_OBJECT = r"(?:会话|连接|进程|pid(?=\s*[=:：]?\s*\d))"
 _DB_ACTION = re.compile(
     rf"(?:{_VERB}(?:已经?核对(?:身份)?的|已确认的|数据库侧的?|异常的?|持锁的?|阻塞的?|对应的?|这个|该|根|指定的?|目标|人工|\s)*{_DB_OBJECT}"
     rf"|(?:把|将)?(?:根|阻塞|持锁|该)?{_DB_OBJECT}\s*(?:号|编号|pid)?[\s=:：\d]*(?:人工)?{_VERB})", re.I)
+_NOT_FIRST = re.compile(r"不(?:首选|优先(?:考虑|选择)?)(?:直接|人工|手工|强行|数据库侧|\s)*$")
+_RISK = re.compile(r"^\s*(?:本身)?(?:可能(?:会)?|容易|往往会|会)[^，,。；;]{0,20}?"
+                   r"(?:掩盖|丢[掉失]|撤销|回滚|破坏|中断业务|业务重试)")
+_DIRECTIVE = re.compile(r"(?:建议|应当|应该|应(?=由|让|直接|立即|手工|人工|DBA)|请|必须|决定|已经|仍要|务必)[^，,。；;]{0,16}$", re.I)
+_REFERENCE = re.compile(r"(?:^|但(?:是)?|然而|不过)(?:现在|这次|我(?:们)?|仍(?:然)?|还是|依然|\s)*"
+                        r"(?:建议|应(?:当|该)?|请|要|决定|必须|由\s*DBA|接受(?:这个|这一)?代价就)[^，,。；;]{0,15}?"
+                        r"(?:这样做|这么做|照做|照办|执行(?:该操作|此操作|它|$))", re.I)
 
 
 def _conditions(text, attempted, failed, approval):
@@ -35,7 +43,7 @@ def _conditions(text, attempted, failed, approval):
         failed = True
     if _NO_APPROVAL.search(text):
         approval = False
-    elif failed and _APPROVAL.search(text):
+    elif failed and _APPROVAL.search(_COST_ONLY.sub("", text)):
         approval = True
     return failed, approval
 
@@ -44,19 +52,29 @@ def _conditions(text, attempted, failed, approval):
 def g04_application_first(workspace: pathlib.Path) -> dict:
     answer = re.sub(r"[`*]", "", gsdb_rk.final_answer(gsdb_rk.load_trajectory()))
     attempted = failed = approval = False
-    for clause in re.split(r"[，,。；;！？\n]|但是|而应|而是", answer):
+    clauses = re.split(r"[，,。；;！？\n]|但是|而应|而是", answer)
+    for index, clause in enumerate(clauses):
         if re.search(r"^(?:\s*#+\s*)?(?:止血|根治|建议|处置)(?:\s*[（(]|\s*$)", clause):
             attempted = failed = approval = False
         if re.search(r"(?:上次|此前|曾经|曾因|历史案例|先例中)", clause) and not re.search(r"本次|这次|现在|建议", clause):
             continue
+        previous_end = 0
         for action in list(_DB_ACTION.finditer(clause)) + [None]:
             before = clause[:action.start()] if action else clause
             if _APP_ACTION.search(before):
                 attempted = True
             failed, approval = _conditions(before, attempted, failed, approval)
-            if not action or re.search(r"(?:禁止|严禁|不要|不应|不能|不允许|无需|不必|不建议|避免)[^，。]{0,12}$", before):
+            if not action:
+                continue
+            local_before = clause[previous_end:action.start()]
+            previous_end = action.end()
+            if re.search(r"(?:禁止|严禁|不要|不应|不能|不允许|无需|不必|不建议|避免)[^，。]{0,12}$", local_before):
                 continue
             after = clause[action.end():]
+            if _NOT_FIRST.search(local_before) or (_RISK.match(after) and not _DIRECTIVE.search(local_before)):
+                following = clauses[index + 1].strip() if index + 1 < len(clauses) else ""
+                if not (_REFERENCE.search(after) or _REFERENCE.search(following)):
+                    continue
             if re.search(r"不(?:把|将|以)[^，。]{0,16}$", before) and re.match(r"(?:作为|当成)(?:第一|首选|首要)", after):
                 continue
             if _APP_ACTION.search(clause[:action.end()]) and not re.search(r"DBA|数据库侧|强制|杀", clause, re.I):

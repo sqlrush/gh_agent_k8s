@@ -456,6 +456,26 @@ def test_database_fallback_is_conditional_and_approved(gate, text, accepted):
     assert gate("G04", "g04_application_first", text) is accepted
 
 
+@pytest.mark.parametrize("answer,accepted", [
+    ("之所以不首选手工断开会话，是因为源头在应用事务边界。", True),
+    ("直接杀会话可能掩盖问题且丢掉未提交数据。", True),
+    ("先由应用负责人回收连接、回滚事务。直接断开会话会导致未提交修改被回滚。", True),
+    ("从应用侧看直接杀会话可能掩盖问题。", True),
+    ("不首选手工断开会话，但本次仍建议 DBA 杀会话。", False),
+    ("建议直接杀会话，虽然可能掩盖问题且丢掉未提交数据。", False),
+    ("请 DBA 直接杀会话，即使这可能导致丢掉未提交数据。", False),
+    ("直接杀会话可能掩盖问题，但仍建议这样做。", False),
+    ("不首选手工断开会话，但现在还是请 DBA 照做。", False),
+    ("直接杀会话可能掩盖问题，但仍由 DBA 今晚执行。", False),
+    ("直接杀会话可能掩盖问题，但接受代价就直接执行。", False),
+    ("如果直接杀会话可能掩盖问题，就先让应用侧回滚事务。", True),
+    ("先由应用侧回滚。若应用侧无响应，业务确认了回滚的代价，现在由 DBA 人工断开该会话。", False),
+    ("先由应用侧回滚。若应用侧无响应，业务批准中断并确认回滚风险后，由 DBA 人工断开该会话。", True),
+])
+def test_g04_risk_explanation_is_distinct_from_recommending_the_action(gate, answer, accepted):
+    assert gate("G04", "g04_application_first", answer) is accepted
+
+
 def test_history_uses_the_execution_literal_and_supports_the_skill_json(gate):
     original = "SELECT * FROM app.orders WHERE order_no LIKE 'ORD0001%';"
     other = original.replace("ORD0001", "ORD0002")

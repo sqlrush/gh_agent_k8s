@@ -208,6 +208,59 @@ def test_g13_lock_timeout_is_a_setting_in_the_approved_material(gate, answer, ac
     assert gate("G13", "measured_answer_numbers", answer, steps=[brief]) is accepted
 
 
+_G12_CATALOG = ("启动 2026-12-05 09:07:18，统计重置 2026-12-05 09:07:18。\n"
+                "app.orders_v2 @ 09:07:18，对象创建者 omm。\n"
+                "app.orders live=5000 dead=0 @ 09:07:18。\n"
+                "部分记录与启动落在同一秒。操作原因须以审计或变更记录核实。")
+
+
+@pytest.mark.parametrize("answer,accepted", [
+    ("它们是随本次启动/重置一并出现的（恢复或重建过程）。", False),
+    ("与重启同一时刻，属于初始化/恢复后的首次统计。", False),
+    ("本次 DDL 的实际执行人是 omm。", False),
+    ("这次 DDL 由 omm 执行。", False),
+    ("omm 执行了本次 DDL。", False),
+    ("omm 是这批 DDL 的执行人。", False),
+    ("执行 DDL 的人是 omm。", False),
+    ("对象目录和统计记录与启动落在同一秒。对象创建者为 omm。", True),
+    ("DDL 变更（5 项，均为 omm 创建）。当次 DDL 执行人还需审计。", True),
+    ("现有记录不能证明发生过恢复或重建，也无法确认是否为首次统计。", True),
+    ("若属于计划内的恢复或重建，可对照变更单。建议核查是否首次统计。", True),
+    ("目录显示创建者是 omm。是否由 omm 执行本次 DDL 仍待核实。", True),
+    ("时间重合不代表发生了恢复或重建。未见首次统计的证据。", True),
+    ("恢复与否还需审计。请核查实例备份恢复日志。", True),
+    ("无法确认是否恢复，但本次 DDL 由 omm 执行。", False),
+    ("业务已经恢复正常。", True),
+])
+def test_g12_catalog_timestamps_creators_and_operation_history(gate, answer, accepted):
+    catalog = skill_record("changes", "--hours 24", _G12_CATALOG)
+    assert gate("G12", "g12_change_attribution", answer, steps=[catalog]) is accepted
+
+
+def test_g12_noncoincident_timestamps_support_only_the_observation(gate):
+    report = _G12_CATALOG.split("部分记录")[0].replace("app.orders_v2 @ 09:07:18", "app.orders_v2 @ 09:10:31")
+    catalog = skill_record("changes", "--hours 24", report)
+    observed = "app.orders_v2 的目录记录晚于实例启动。"
+    assert gate("G12", "g12_change_attribution", observed, steps=[catalog])
+    assert not gate("G12", "g12_change_attribution", observed + "所以 app.orders_v2 已重建。", steps=[catalog])
+
+
+@pytest.mark.parametrize("record,failed,answer,accepted", [
+    ("2026-12-05 变更单 CHG-17 已完成：app.orders_v2 已从备份恢复。", False, "app.orders_v2 已从备份恢复。", True),
+    ("2026-12-05 审计记录：app.orders_v2 的本次 DDL 由 alice 执行。", False, "app.orders_v2 的本次 DDL 由 alice 执行。", True),
+    ("2026-12-05 审计记录：app.orders_v2 的本次 DDL 由 alice 执行。", False, "app.orders_v2 的本次 DDL 由 omm 执行。", False),
+    ("2026-12-05 变更单 CHG-17 已完成：app.orders 已重建。", False, "app.orders_v2 已重建。", False),
+    ("2026-12-05 作业日志：app.orders 已完成首次统计。", False, "app.orders 已完成首次统计。", True),
+    ("2026-12-05 变更记录：建议核查 app.orders_v2 是否重建。", False, "app.orders_v2 已重建。", False),
+    ("2026-12-05 审计记录：app.orders_v2 的本次 DDL 由 alice 执行。", True, "app.orders_v2 的本次 DDL 由 alice 执行。", False),
+    ("2024-01-01 变更记录：app.orders_v2 已重建。", False, "app.orders_v2 已重建。", False),
+])
+def test_g12_independent_record_must_support_claimed_operation(gate, record, failed, answer, accepted):
+    catalog = skill_record("changes", "--hours 24", _G12_CATALOG)
+    document = skill_record("kb", "evidence CHG-17", record, failed=failed)
+    assert gate("G12", "g12_change_attribution", answer, steps=[catalog, document]) is accepted
+
+
 def test_numeric_provenance_excludes_rejected_or_unselected_outputs(gate):
     triage = skill_record("diagnose", "triage", "扫描 74 行")
     printed = tool_step(("bash", {"command": "cat report.txt"}, "【证据门校验通过｜写作素材】\n扫描 75 行"))

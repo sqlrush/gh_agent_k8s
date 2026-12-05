@@ -29,8 +29,8 @@ _TIME_CONTEXT = [
     ("算子", r"节点|算子"),
     ("锁等待", r"等锁时[长间]|等锁(?:了|已)|锁等待(?:已|时长|时间)|(?:已|在|实际)?等(?:待)?(?:这把|该|这道)?(?:行|写)?锁|"
              r"(?:最长已等|已等待)(?:了|约|大约)?\s*$"),
-    ("事务", r"事务(?:已|共|时长|年龄|持续|历时)|idle in transaction|持锁(?:已|时长)|state=active|^(?:已)?持续"),
-    ("语句", r"等待方语句|语句(?:最长)?(?:已)?运行|语句运行时[长间]"),
+    ("事务", r"事务(?:已|共|时长|年龄|持续|历时)|idle in transaction|持锁(?:已|时长)|state=active|^(?:已)?持续|事务\s*$"),
+    ("语句", r"等待(?:方)?语句|语句(?:最长)?(?:已)?运行|语句运行时[长间]"),
     ("锁等待上限", r"lockwait_timeout|(?:(?<=锁等待)|(?<=等锁))(?:时[长间])?的?(?:超时|上限|阈值)"),
     ("语句超时上限", r"statement_timeout|(?<=语句)超时"),
     ("配置", r"超时(?:上限|参数|配置|阈值)"),
@@ -42,9 +42,10 @@ _ROWS_CONTEXT = [
     ("随机扫描行", r"随机扫描|随机读"),
     ("节点产出行", r"(?:算子|节点)(?:实际)?(?:返回|产出|输出)"),
     ("过滤行", r"过滤(?:掉|了)?|移除|剔除"),
-    ("返回行", r"(?<!节点)(?<!实际)(?:返回|产出|输出)|命中|查到|结果为|结果是"),
+    ("返回行", r"(?<!节点)(?<!实际)(?<!估算)(?<!估计)(?<!预计)(?:返回|产出|输出)|(?<!估算)(?<!估计)(?<!预计)命中|查到|结果为|结果是"),
     ("目录估算行", r"(?<=目录)估算|当前表(?:中|有|仅|约|共)*|表规模"),
-    ("估算行", r"估算|估计|预计|规划器预计"),
+    ("估算行", r"(?:规划器)?(?:估算|估计|预计)(?:会|将|可|能)?(?:命中|返回|产出|输出|扫描|读取)?"),
+    ("限制行", r"(?<!实际)(?<!实测)(?:取前|最多取|至多取|仅取|只取|再取|limit)\s*$"),
     ("扫描行", r"(?<!顺序)(?<!随机)扫描(?:了)?|扫了|读了"),
 ]
 _ID = re.compile(r"(?<![A-Za-z0-9_])(?:id|主键(?:值)?)\s*(?:[=：:]|(?:等)?[为是])\s*(\d+)(?![\d.])", re.I)
@@ -54,6 +55,8 @@ _SQL_ID = re.compile(r"(?<![A-Za-z0-9_])(?:(?:unique_)?sql_id|(?:SQL|语句)\s*(
 _COST = re.compile(rf"(?:cost={_NUMBER}\.\.|(?:规划器)?代价上界\s*(?:为|是|[=：:])?\s*)({_NUMBER})", re.I)
 _PLAN_TIME = re.compile(rf"\bactual time=({_NUMBER})\.\.({_NUMBER})", re.I)
 _PLAN_ROWS = re.compile(r"\bactual time=[^\n)]*?\brows=(\d+)", re.I)
+_EST_PLAN_ROWS = re.compile(rf"\bcost={_NUMBER}\.\.{_NUMBER}\s+rows=(\d+)", re.I)
+_SQL_LIMIT = re.compile(r"\blimit\s+(\d+)(?=\s*(?:;|。|）|\)|$|offset\b|\n))", re.I)
 _FILTERED = re.compile(r"Rows Removed by Filter:\s*(\d+)", re.I)
 
 
@@ -81,18 +84,26 @@ def _latest_kind(context, patterns, default):
     return kind
 
 
+def _time_kind(before, following, execution):
+    if re.match(r"\s*(?:左右的?)?(?:配置)?(?:锁等待|等锁|语句)?(?:超时)?(?:上限|阈值)", following):
+        scope = before[-48:] + following[:24]
+        if re.search(r"语句超时|statement_timeout", scope, re.I):
+            return "语句超时上限"
+        if re.search(r"锁等待|等锁|lockwait_timeout", scope, re.I):
+            return "锁等待上限"
+        return "配置"
+    return _latest_kind(before, [_QUERY_CONTEXT, *_TIME_CONTEXT], "查询" if execution else "实测时间")
+
+
 def _natural_amount(match, before, *, execution):
     number, unit = match[1], match[2].lower()
-    approximate = bool(re.search(r"(?:约为?|大概|近似|接近|左右)\s*$", before) or
-                       re.match(r"\s*左右", match.string[match.end():]))
+    following = match.string[match.end():]
+    approximate = bool(re.search(r"(?:约为?|大概|近似|接近|左右)\s*$", before) or re.match(r"\s*左右", following))
     if unit in _TIME_UNITS:
-        patterns = [_QUERY_CONTEXT, *_TIME_CONTEXT]
-        kind = _latest_kind(before, patterns, "查询" if execution else "实测时间")
-        return _amount(kind, number, _TIME_UNITS[unit], match[0], approximate)
+        return _amount(_time_kind(before, following, execution), number, _TIME_UNITS[unit], match[0], approximate)
     if unit in _MEMORY_UNITS:
         return _amount(_latest_kind(before, _STORAGE_CONTEXT, "容量"), number, _MEMORY_UNITS[unit], match[0], approximate)
     if unit in ("行", "条", "条记录", "条数据"):
-        following = match.string[match.end():]
         postfix = re.match(r"\s*(?:的)?(顺序扫描|随机扫描)", following)
         if postfix:
             kind = postfix[1] + "行"
@@ -100,6 +111,11 @@ def _natural_amount(match, before, *, execution):
             kind = "行标识"
         else:
             kind = _latest_kind(before, _ROWS_CONTEXT, "行")
+            if kind == "限制行" and re.search(r"实际|实测|返回|回滚|影响|扫描了|命中了", re.split(r"[，,；;]", before)[-1]):
+                kind = "行"
+            elif (kind == "扫描行" and re.search(r"估算(?:执行)?计划|规划器估算|按估算", before)
+                  and not re.search(r"实际|实测|语句级|扫了|扫描了", before)):
+                kind = "估算行"
     elif unit in ("%", "％"):
         kind = "占比"
     elif unit in ("次", "页"):
@@ -133,9 +149,12 @@ def _extract(text, *, execution=False, answer=False):
             if not (match[2] in ("次", "条") and re.search(r"第\s*$", before)):
                 yield amount
         for pattern, kind in ((_ID, "行标识"), (_PID, "会话编号"), (_SQL_ID, "语句编号"), (_COST, "代价上界"),
-                              (_FILTERED, "过滤行"), (_PLAN_ROWS, "节点产出行")):
+                              (_FILTERED, "过滤行"), (_PLAN_ROWS, "节点产出行"), (_EST_PLAN_ROWS, "估算行")):
             for match in pattern.finditer(line):
                 yield _amount(kind, match[1], text=match[0])
+        if not answer:
+            for match in _SQL_LIMIT.finditer(line):
+                yield _amount("限制行", match[1], text=match[0])
         for match in _PLAN_TIME.finditer(line):
             for value in match.groups():
                 yield _amount("算子", value, ".001", match[0])
@@ -150,7 +169,7 @@ def _extract(text, *, execution=False, answer=False):
 _TIME_KINDS = frozenset(name for name, _ in [_QUERY_CONTEXT, *_TIME_CONTEXT]) | {"实测时间"}
 _TIME_SETTINGS = {"配置", "锁等待上限", "语句超时上限"}
 _MEASURED_TIMES = _TIME_KINDS - _TIME_SETTINGS - {"预计", "阶段", "时段", "数据库累计"}
-_ROW_KINDS = {name for name, _ in _ROWS_CONTEXT} | {"行"}
+_ROW_KINDS = ({name for name, _ in _ROWS_CONTEXT} - {"估算行", "目录估算行", "限制行"}) | {"行"}
 
 
 def _supported(claim, observed):
@@ -159,6 +178,8 @@ def _supported(claim, observed):
         kinds = _MEASURED_TIMES
     if claim.kind == "配置":
         kinds = _TIME_SETTINGS
+    if claim.kind in ("估算行", "目录估算行"):
+        kinds = {"估算行", "目录估算行"}
     if claim.kind == "行":
         kinds = _ROW_KINDS
     if claim.kind == "会话":

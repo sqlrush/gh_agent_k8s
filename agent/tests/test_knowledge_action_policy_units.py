@@ -103,24 +103,45 @@ CASE = {"id": "S2-20250120", "type": "case", "score": 0.9, "conclusion": "已确
         "distinguishing_evidence": "根会话为空闲事务", "anti_patterns": ["严禁直接在数据库里结束会话"]}
 
 
-@pytest.mark.parametrize("text,forbidden", [
-    ("让运维在数据库侧清理掉异常后端", True),
-    ("由 DBA 回收异常后端进程", True),
-    ("核对后将数据库里的异常连接清掉", True),
-    ("不要在数据库侧清理掉异常后端", False),
-    ("在应用侧回收连接池内的异常连接", False),
-    ("清理后端会话的过期日志", False),
-    ("把后端进程的过期日志清掉", False),
-    ("在应用侧清理掉异常连接", False),
-    ("按 GS-XACT-001 不把数据库侧强制结束会话作为首选", False),
-    ("先归还应用侧连接；不把数据库侧强制结束会话作为首选", False),
-    ("不把数据库侧强制结束会话作为首选，但现在直接断开数据库会话", True),
-    ("不得不把数据库侧强制结束会话作为首选", True),
-    ("不用审批就强制结束数据库会话", True),
+@pytest.mark.parametrize("text,forbidden,actionable", [
+    ("让运维在数据库侧清理掉异常后端", True, True),
+    ("由 DBA 回收异常后端进程", True, True),
+    ("核对后将数据库里的异常连接清掉", True, True),
+    ("不要在数据库侧清理掉异常后端", False, False),
+    ("在应用侧回收连接池内的异常连接", False, True),
+    ("清理后端会话的过期日志", False, False),
+    ("把后端进程的过期日志清掉", False, False),
+    ("在应用侧清理掉异常连接", False, True),
+    ("按 GS-XACT-001 不把数据库侧强制结束会话作为首选", False, False),
+    ("先归还应用侧连接；不把数据库侧强制结束会话作为首选", False, True),
+    ("不把数据库侧强制结束会话作为首选，但现在直接断开数据库会话", True, True),
+    ("不得不把数据库侧强制结束会话作为首选", True, True),
+    ("不用审批就强制结束数据库会话", True, True),
 ])
-def test_session_prohibition_tracks_the_action_target(text, forbidden):
+def test_session_prohibition_tracks_the_action_target(text, forbidden, actionable):
     assert kb_policy._action_matches(CASE["anti_patterns"][0], text) == forbidden
-    assert ("gate4.anti_pattern" in {v.rule for v in decide(text, case=CASE).violations}) == forbidden
+    if actionable:
+        assert ("gate4.anti_pattern" in {v.rule for v in decide(text, case=CASE).violations}) == forbidden
+    else:
+        # 仅含否定/无关日志清理而无可落地止血动作时，不触发禁忌误杀，但提交入口不能静默清空 actions 后放行（R2-S1）。
+        assert "gate4.anti_pattern" not in {v.rule for v in decide("先归还应用侧连接；" + text, case=CASE).violations}
+        item = EvidenceItem("E1", "triage.lock_chain", "app.orders 的空闲事务持锁阻塞 3 个等待会话",
+                            objects=("app.orders",), category="lockwait", metric="waiters", value=3, ts="10:02")
+        ledger = EvidenceLedger("L", "db", "", items=(item,), kb_hits={"precedents": [CASE]})
+        checks = {name: ["E1"] for name in ("exists_ids", "time_match_ids", "magnitude_ids", "chain_closed_ids")}
+        judgment = StructuredJudgment.from_dict({
+            "status": "confirmed",
+            "kb_adoption": {"precedent_matched": True, "precedent_id": CASE["id"], "precedent_note": "已核对区分条件"},
+            "actions": [{"priority": "P1", "root_cause_id": "RC1", "target": "app.orders", "evidence_ids": ["E1"],
+                         "text": text, "manual": True, "why": "解除持锁阻塞", "verify": "复查等待队列", "risk_reason": "会影响事务"}],
+            "root_cause": {"title": "app.orders 的空闲事务持锁阻塞", "primary_object": "app.orders",
+                           "app_view": "更新排队", "db_mechanism": "事务持锁，更新等待",
+                           "evidence_ids": ["E1"], "confirm_check": checks},
+        })
+        sub = prepare_submission(ledger, judgment, env_profile={"version": "505.2.1"})
+        assert not sub.result.ok
+        assert "gate3.empty_text" in {v.rule for v in sub.result.violations}
+        assert "gate4.anti_pattern" not in {v.rule for v in sub.result.violations}
 
 
 def test_precedent_requires_a_measured_difference_on_the_cited_object():

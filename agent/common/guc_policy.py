@@ -92,19 +92,23 @@ _NEGATES_CHANGE = re.compile(
     r"(?:不(?:需要|用|必|再|建议|推荐|要|能|会|得|宜|应该?|可以?|允许)?|无需|无须|没必要|没有必要|"
     r"禁止|严禁|避免|切勿|勿|别|而非|而不是|并非)"
     rf"(?:{_OBSERVATION_BASIS}|直接|临时|手动|盲目|擅自|轻易|再|建议|推荐|尝试|一上来就|生产库|全局|全库|会话级|实例级|"
+    r"执行|运行|调用|下发|使用|\bselect\b|\bperform\b|"
     r"在(?:该|本|生产|全局|实例|会话|数据库|库|上|中|级|层面)+|(?:将|把|对)\s*[\x60\"'「]?[a-z][a-z0-9_.]*[\x60\"'」]?\s*(?:的?参数值?)?|\s)*$"
     r"|\b(?:do\s+not|don['’]t|should\s+not|must\s+not|never|avoid|without|no\s+need\s+to)"
-    r"(?:\s+(?:ever|directly|manually|temporarily|blindly))*\s*$", re.I | re.ASCII)
+    r"(?:\s+(?:ever|directly|manually|temporarily|blindly|run|execute|call|select|perform))*\s*$", re.I | re.ASCII)
 _NEGATIVE_RESULT = re.compile(r"(?:解决不了|无济于事|没有用|没用|无效|会放大|(?:后|会导致).{0,18}不再保证)")
 _SENTENCE = re.compile(r"[^。;；\n!?！？]+")
 _CLAUSE = re.compile(r"[，,（）()—]|但(?:是)?|而是|\b(?:but|instead|then)\b|(?<=[a-z])\.\s+", re.I | re.ASCII)
 _NAME = re.compile(r"(?<![a-z0-9_./])(%s)(?![a-z0-9_]|\.[a-z_])" %
                    "|".join(sorted(map(re.escape, KNOWN), key=len, reverse=True)), re.I | re.ASCII)
 # 显式调参命令中的任意 snake_case 参数名(覆盖 50 项 NOT_ADVISED 之外的数百个内核参数)
+_SET_CONFIG_CALL = re.compile(r"\b(?:pg_catalog\.)?set_config\s*\([^)]*\)", re.I | re.ASCII)
 _CMD_GUC_PATTERNS = (
     re.compile(r"\bgs_guc\b[^\n;]*?-c\s*['\"]?([a-z][a-z0-9_.]*)\s*=", re.I | re.ASCII),
     re.compile(r"\b(?:ALTER\s+SYSTEM\s+)?SET\s+(?:(?:SESSION|LOCAL)\s+)?"
                r'["\x60]?([a-z][a-z0-9_.]*)["\x60]?\s*(?:=|TO\b)\s*(?=\S)', re.I | re.ASCII),
+    re.compile(r"\b(?:pg_catalog\.)?set_config\s*\(\s*(?:E?'|\$\$|[\"'\x60])([a-z][a-z0-9_.]*)(?:'|\$\$|[\"'\x60])\s*,",
+               re.I | re.ASCII),
 )
 # 常见内核 GUC 前后缀模式:当中文调参句中出现清单外内核参数(如 enable_double_write / wal_level)时同样捕获
 _GUC_PREFIXES = (
@@ -159,8 +163,28 @@ def _positive_change(clause, verb):
     return not _NEGATES_CHANGE.search(clause[:verb.start()]) and not _NEGATIVE_RESULT.search(clause[verb.end():])
 
 
+def _split_clauses(sentence: str) -> List[str]:
+    """按子句切分，但保护 set_config(...) 函数调用内的括号与逗号不被拆散。"""
+    saved: List[str] = []
+
+    def _mask(m: re.Match) -> str:
+        saved.append(m.group(0))
+        return f"__SET_CONFIG_{len(saved) - 1}__"
+
+    masked = _SET_CONFIG_CALL.sub(_mask, sentence)
+    if not saved:
+        return _CLAUSE.split(sentence)
+    out = []
+    for part in _CLAUSE.split(masked):
+        for idx, original in enumerate(saved):
+            part = part.replace(f"__SET_CONFIG_{idx}__", original)
+        out.append(part)
+    return out
+
+
 def _recommended_names(clause: str):
-    if re.match(r"^\s*[\x60\"']*(?:SHOW|SELECT|UPDATE|INSERT)\s", clause, re.I | re.ASCII):
+    if (re.match(r"^\s*[\x60\"']*(?:SHOW|SELECT|UPDATE|INSERT)\s", clause, re.I | re.ASCII)
+            and not _SET_CONFIG_CALL.search(clause)):
         return
     commands = [m for pat in _CMD_GUC_PATTERNS for m in pat.finditer(clause)]
     for command in commands:
@@ -192,7 +216,7 @@ def recommendations(text: str) -> List[Tuple[str, str]]:
     out: List[Tuple[str, str]] = []
     for m in _SENTENCE.finditer(text):
         sentence = m.group().strip()
-        names = dict.fromkeys(name for clause in _CLAUSE.split(sentence) for name in _recommended_names(clause))
+        names = dict.fromkeys(name for clause in _split_clauses(sentence) for name in _recommended_names(clause))
         out.extend((name, sentence) for name in names)
     return out
 

@@ -47,7 +47,7 @@ _CONCRETE_OBJ_RE = re.compile(
 # 禁止进正文/动作的系统 SQL
 _SYS_SQL_RE = re.compile(
     r"\b(?:select\s+.{0,80}\bfrom\s+(?:pg_|gs_|dbe_perf\.|information_schema\.)"
-    r"|pg_terminate_backend\s*\(|pg_cancel_backend\s*\()",
+    r"|pg_terminate_backend\s*\(|pg_cancel_backend\s*\(|(?:pg_catalog\.)?set_config\s*\()",
     re.I | re.S,
 )
 

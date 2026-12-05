@@ -110,7 +110,7 @@ def _support_defaults(j, ledger, changes):
 _SOFT_RULES = {
     "gate1.app_view", "gate1.db_mechanism", "gate1.db_normal_summary", "gate1.inconclusive_fields",
     "gate1.inconclusive_one_step", "gate1.diag_no_unrelated_observations", "gate1.observations_cap",
-    "gate2.unsupported_number", "gate3.empty_text", "gate3.priority",
+    "gate2.unsupported_number", "gate3.priority",
     "gate3.no_env_fact_in_high", "gate4.precedent_note",
 }
 
@@ -191,7 +191,21 @@ def prepare_submission(ledger, raw, *, env_profile=None, catalog=None, initial_c
         return Submission(j, GateResult(False, tuple(errors), ledger.retry_count, ledger.retry_count >= MAX_RETRIES), tuple(changes))
     selected, edits = normalize_material(j, ledger, catalog)
     final = validate(ledger, selected, env_profile=env_profile, catalog=catalog)
-    # 再验一次采纳的建议，确保整理措辞不会丢失规范所要求的操作或 D6 执行条件。
-    hard = tuple(v for v in final.violations if _hard(v, selected))
-    return Submission(selected, GateResult(not hard, hard, ledger.retry_count,
-                                          bool(hard) and ledger.retry_count >= MAX_RETRIES), tuple(changes) + edits)
+    # 再验一次采纳的建议，确保整理措辞不会丢失规范所要求的操作或 D6 执行条件；
+    # 若已确证根因的处置被清空或某根因不再保留任何有效处置，则作为硬伤退回。
+    hard = [v for v in final.violations if _hard(v, selected)]
+    if selected.status == "confirmed":
+        dropped = [c for c in edits if c.field.endswith(".text") and not c.replacement and c.reason == "处置正文缺少可采用的做法"]
+        kept_roots = {a.root_cause_id for a in selected.actions if a.root_cause_id}
+        orig_roots = {a.root_cause_id for a in j.actions if a.root_cause_id}
+        if dropped and (not selected.actions or (orig_roots - kept_roots)):
+            for c in dropped:
+                hard.append(GateViolation(c.field, "gate3.empty_text", "处置正文缺少针对实测根因的有效做法，请补充明确可落地的处置"))
+        elif dropped:
+            for c in dropped:
+                hard.append(GateViolation(c.field, "gate3.empty_text", "处置正文缺少可采用的做法，请补充具体处置"))
+        elif "actions" in raw and not selected.actions:
+            hard.append(GateViolation("actions", "gate3.empty_text", "已确证根因必须提供至少 1 条有效处置建议"))
+    hard_tuple = tuple(hard)
+    return Submission(selected, GateResult(not hard_tuple, hard_tuple, ledger.retry_count,
+                                          bool(hard_tuple) and ledger.retry_count >= MAX_RETRIES), tuple(changes) + edits)

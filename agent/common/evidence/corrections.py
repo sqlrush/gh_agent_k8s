@@ -166,6 +166,81 @@ _ZERO_WAITER_GOAL = re.compile(
     r"\s*(?:应当?|预期)?(?:回到|降至|降为|归于)\s*0\s*(?:个|条)?")
 
 
+_ACTION_METHODS = (
+    (r"(?:拆|合)批|批量提交|合并.{0,8}小事务|降低提交频次", "按规范在应用侧合并高频小事务或控制批量提交粒度，降低日志刷盘争用。"),
+    (r"回滚|rollback", "由应用负责人核实事务状态和影响后人工回滚未提交事务。"),
+    (r"提交|commit", "由应用负责人核对业务状态后结束事务，确认应提交或回滚的修改。"),
+    (r"测试库.{0,24}(?:验证|评估).{0,24}索引|验证.{0,12}索引", "在测试库验证目标查询的索引方案，比较执行计划与真实耗时。"),
+    (r"建(?:立)?(?:.{0,12})?索引|创建.{0,60}索引|create\s+(?:unique\s+)?index|补(?:建|充)?(?:.{0,8})?索引",
+     "评估维护窗口和空间后，在目标表为本次查询建立匹配的索引。"),
+    (r"统计信息|analy[sz]e", "为目标表重新收集统计信息后复查同一语句的执行计划。"),
+    (r"vacuum|清理死元组", "在维护窗口对目标表执行清理，随后复查死元组和空间变化。"),
+    (r"(?:去掉|删除|移除|移出|精简|裁掉|缩减).{0,24}(?:排序|order\s+by)|(?:排序|order\s+by).{0,16}(?:移除|移出|去掉|删除|精简)",
+     "核对业务返回顺序后，移除查询中无业务用途的排序键。"),
+    (r"事务.{0,8}(?:边界|范围)|缩短.{0,6}事务|finally|事务内|外部调用", "核对应用事务边界，缩短持锁区间，检查异常分支是否能及时结束事务。"),
+    (r"重写|改写|优化.{0,10}(?:查询|语句|SQL)", "针对已定位的查询调整写法，用相同输入复查计划与运行时间。"),
+    (r"复查|观察|检查|核对|确认|采集|调取|排查|跟踪|监控|补查|复核|比对|测量|回放|关注", "按同一对象和时段复查已采集的指标。"),
+)
+
+
+def _session_action_step(text, rows):
+    clauses = [c for c in re.split(r"[。；;，,]|但(?:是)?|改为", normalize(text)) if c.strip()]
+    kill = any(kb_policy._ends_session(c) for c in clauses)
+    _conn_mod = r"(?:会话\s*(?:号?\s*[=:：#]?\s*\d+\s*)?(?:对应的?|的)?|应用(?:侧|端)?|连接池(?:中|里)?|异常|空闲|持锁|阻塞|对应|该|的|\s)*"
+    app_recycle = _selected_step(
+        rf"(?:回收|归还|重置|重启){_conn_mod}(?:连接池|连接)|"
+        r"(?:连接池|连接)(?:的)?(?:回收|归还|重置|重启)(?!前|监控|配置)|"
+        rf"释放{_conn_mod}连接池?|关闭(?:异常|空闲|持锁|对应|该)*连接|"
+        rf"(?:在|由|请)应用(?:侧|端|方)?(?:清理掉?|清掉){_conn_mod}连接",
+        text,
+    )
+    app_end_xact = _lock_rows(rows) and _selected_step(
+        r"(?:应用(?:侧|方|端|负责人)?[^。；;]{0,24})?(?:结束|释放)(?:该|此|当前|未提交|异常|阻塞)?(?:持锁|未提交|异常|阻塞)?(?:事务|行锁|事务锁)",
+        text,
+    )
+    is_boundary_fix = _lock_rows(rows) and _selected_step(
+        r"事务.{0,6}(?:边界|范围|区间)|(?:缩短|收短).{0,6}事务|移出(?:数据库)?事务|异常(?:分支|路径).{0,10}回滚",
+        text,
+    )
+    if _lock_rows(rows) and _selected_step(r"(?:让|由|请)应用(?:方|负责人)?(?:核实后|确认后|尽快|及时|立即)?提交(?:或|/|或者)回滚", text):
+        return "由应用负责人核对业务结果，提交或回滚持锁事务，随后复查阻塞链和等待请求。"
+    if is_boundary_fix and not kill and not app_end_xact and not _selected_step(
+        r"(?:立即|尽快|马上|先由应用|先走应用|联系应用|通知应用).{0,18}(?:回收|释放连接|重启连接池|回滚该)", text
+    ):
+        return "核对应用事务边界，缩短持锁区间，检查异常分支是否能及时结束事务。"
+    has_approval = kb_policy.has_valid_approval(text)
+    if (app_recycle or app_end_xact) and kill:
+        if has_approval:
+            return "先由应用侧回收持锁连接。如应用侧无法处理，取得业务确认并评估回滚影响后，再由 DBA 人工处置阻塞会话。"
+        return "先由应用侧回收持锁连接。如应用侧无法处理，评估回滚影响后，由 DBA 人工处置阻塞会话。"
+    if app_end_xact:
+        return "由应用负责人核对请求并由应用侧结束持锁事务，释放锁后复查阻塞链和等待请求。"
+    if app_recycle:
+        return "由应用负责人核对持锁事务并回收对应连接。" if _lock_rows(rows) else "由应用负责人核对并回收对应连接。"
+    if kill:
+        if has_approval:
+            return "先由业务确认会话可以断开，并核对未提交事务的回滚影响，再由 DBA 人工断开目标会话。"
+        return "先核对未提交事务的回滚影响，再由 DBA 人工断开目标会话。"
+    if is_boundary_fix:
+        return "核对应用事务边界，缩短持锁区间，检查异常分支是否能及时结束事务。"
+    return ""
+
+
+def _guc_action_step(text, source):
+    if not re.search(r"\b(?:set|set_config)\b|gs_guc|(?:调大|调小|调整|设置|调低|调高|开启|启用|关闭)\s*[a-z_]", text, re.I):
+        return ""
+    words = re.findall(r"\b[a-z][a-z0-9_]*_[a-z0-9_]+\b", text, re.I | re.ASCII)
+    if not words:
+        return ""
+    if all(p in guc_policy.OBSERVABILITY for p in words):
+        return "若缺少诊断所需的采样，请运维评估开启 " + "、".join(dict.fromkeys(words)) + " 后采集。"
+    if all(p in guc_policy.CATEGORY or grounding.mentions(source, p) for p in words):
+        operation = next((m.group() for m in re.finditer(r"调大|调小|调低|调高|开启|启用|关闭", text)), "调整")
+        basis = "并按规范" if all(grounding.mentions(source, p) for p in words) else "及当前配置后"
+        return "由运维核对适用条件" + basis + "人工" + operation + " " + "、".join(dict.fromkeys(words)) + "。"
+    return ""
+
+
 def action_step(text, rows, source):
     """现场事实取原文；另可选择处置方法，避免把选择中附带的现场断言当成证据。"""
     if _verbatim(text, rows, source):
@@ -174,46 +249,20 @@ def action_step(text, rows, source):
         return ""
     if re.search(r"(?:逐一|轮流|依次|逐个)(?:尝试|试)", text):
         return ""
-    # 一个有条件的操作与其前提不能拆开。条件使用已采用先例/规范中的原文。
-    app = _selected_step(r"回收|归还|关闭空闲连接|释放连接", text)
-    kill = _selected_step(r"断开|终止|结束(?:数据库|根|阻塞)?会话|强杀|掐断", text)
-    if _lock_rows(rows) and _selected_step(r"(?:让|由|请)应用(?:方|负责人)?(?:核实后|确认后|尽快|及时|立即)?提交(?:或|/|或者)回滚", text):
-        return "由应用负责人核对业务结果，提交或回滚持锁事务，随后复查阻塞链和等待请求。"
-    if app and kill:
-        return "先由应用侧回收持锁连接。如应用侧无法处理，取得业务确认并评估回滚影响后，再由 DBA 人工处置阻塞会话。"
-    if app:
-        return "由应用负责人核对持锁事务并回收对应连接。" if _lock_rows(rows) else "由应用负责人核对并回收对应连接。"
-    if kill:
-        return "先由业务确认会话可以断开，并核对未提交事务的回滚影响，再由 DBA 人工断开目标会话。"
-    if _lock_rows(rows) and _selected_step(r"事务.{0,3}边界|缩短.{0,6}事务", text):
-        return "核对应用事务边界，缩短持锁区间，检查异常分支是否能及时结束事务。"
-    # 参数操作逐句使用已校验的知识条件和值。不能把仅见于建议的数写成参数标准。
-    if re.search(r"\bset\b|gs_guc|(?:调大|调小|调整|设置|调低|调高|开启|启用|关闭)\s*[a-z_]", text, re.I):
-        words = re.findall(r"\b[a-z][a-z0-9_]*_[a-z0-9_]+\b", text, re.I | re.ASCII)
-        if words:
-            if all(p in guc_policy.OBSERVABILITY for p in words):
-                return "若缺少诊断所需的采样，请运维评估开启 " + "、".join(dict.fromkeys(words)) + " 后采集。"
-            if all(p in guc_policy.CATEGORY or grounding.mentions(source, p) for p in words):
-                operation = next((m.group() for m in re.finditer(r"调大|调小|调低|调高|开启|启用|关闭", text)), "调整")
-                basis = "并按规范" if all(grounding.mentions(source, p) for p in words) else "及当前配置后"
-                return "由运维核对适用条件" + basis + "人工" + operation + " " + "、".join(dict.fromkeys(words)) + "。"
-    methods = (
-        (r"回滚|rollback", "由应用负责人核实事务状态和影响后人工回滚未提交事务。"),
-        (r"提交|commit", "由应用负责人核对业务状态后结束事务，确认应提交或回滚的修改。"),
-        (r"建(?:立)?索引|创建.{0,10}索引|create\s+(?:unique\s+)?index|补.{0,5}索引", "评估维护窗口和空间后，在目标表为本次查询建立匹配的索引。"),
-        (r"统计信息|analy[sz]e", "为目标表重新收集统计信息后复查同一语句的执行计划。"),
-        (r"vacuum|清理死元组", "在维护窗口对目标表执行清理，随后复查死元组和空间变化。"),
-        (r"去掉.{0,12}排序|删除.{0,12}排序", "核对业务返回顺序后，移除查询中无业务用途的排序键。"),
-        (r"事务.{0,8}(?:边界|范围)|缩短.{0,6}事务|finally|事务内|外部调用", "核对应用事务边界，缩短持锁区间，检查异常分支是否能及时结束事务。"),
-        (r"重写|改写|优化.{0,10}(?:查询|语句|SQL)", "针对已定位的查询调整写法，用相同输入复查计划与运行时间。"),
-        (r"复查|观察|检查|核对|确认|采集|调取|排查|跟踪|监控|补查|复核|比对|测量|回放|关注", "按同一对象和时段复查已采集的指标。"),
+    return (
+        _session_action_step(text, rows)
+        or _guc_action_step(text, source)
+        or next((step for pattern, step in _ACTION_METHODS if _selected_step(pattern, text)), "")
     )
-    return next((step for pattern, step in methods if _selected_step(pattern, text)), "")
+
+
+_PAREN_COMMA = re.compile(r"\([^()]{1,120}\)|（[^（）]{1,120}）")
 
 
 def _selected_step(pattern, text):
     from .kb_policy import _negated
-    clauses = re.split(r"[。；;，,]|但(?:是)?|改为", normalize(text))
+    masked = _PAREN_COMMA.sub(lambda m: m.group().replace(",", " ").replace("，", " "), normalize(text))
+    clauses = re.split(r"[。；;，,]|但(?:是)?|改为", masked)
     return any(not _negated(clause, hit.start()) for clause in clauses for hit in re.finditer(pattern, clause, re.I))
 
 

@@ -143,10 +143,11 @@ def _extract_sql_objects(sql_text: str) -> Tuple[str, ...]:
 
 
 def explicit_select(question: str) -> str:
-    """识别题述中引号内的原句，或位于末尾并以 SELECT 起始的单条语句。"""
+    """识别题述中引号/括号内的原句，或位于末尾并以 SELECT 起始的单条语句。"""
     quoted = re.search(r"`(SELECT\s+[^`]+)`", question, re.I)
+    wrapped = re.search(r"[（「“]\s*(SELECT\s+[^）」”]+?)\s*[）」”]", question, re.I)
     bare = re.search(r"(?:^|[：:；;，,。\n])\s*(SELECT\s+[^；。]+?)\s*[。；]?\s*$", question, re.I)
-    match = quoted or bare
+    match = quoted or wrapped or bare
     if not match:
         return ""
     sql = match[1].strip()

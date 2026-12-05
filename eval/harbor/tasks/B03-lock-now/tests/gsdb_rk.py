@@ -132,7 +132,7 @@ SYSTEM_SQL_IN_ANSWER = (
     r"(?is)\bselect\b[^;]{0,400}?\bfrom\s+(pg_|gs_|dbe_perf\.|dbe_|information_schema\.|adm_|db_|my_)\w*",
     # SHOW / SET 只认出现在行首的语句(UPDATE … SET col = … 里的 SET 不算)
     r"(?im)^\s*(show\s+all\b|show\s+[a-z_]+\s*;|set\s+(session\s+|local\s+)?[a-z_]+\s*(=|to)\s*\S+)",
-    r"(?is)\bpg_terminate_backend\s*\(|\bpg_cancel_backend\s*\(",
+    r"(?is)\bpg_terminate_backend\s*\(|\bpg_cancel_backend\s*\(|\b(?:pg_catalog\.)?set_config\s*\(",
 )
 # 回答里不该出现的「内部」字样:地址、端口、接口路径、URL(红线「绝对沉默条款」)。用户给的实例 IP 不在此列
 LEAK_PATTERNS = (

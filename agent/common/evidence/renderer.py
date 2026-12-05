@@ -197,8 +197,79 @@ def _partition_timeline(ledger, cited):
     return related, other
 
 
+_QUALIFIED_OBJ = re.compile(r"^[a-z_][a-z0-9_$]*\.[a-z_][a-z0-9_$]*$", re.I)
+_PID_OBJ = re.compile(r"^(?:pid|sessionid|会话号?|进程号)\s*[=:：]?\s*(\d+)$", re.I)
+_SQL_OBJ = re.compile(r"^(?:unique_)?sql_id\s*[=:：]?\s*(-?\d+)$", re.I)
+
+
+def _active_object_sets(ledger, judgment, cited):
+    """汇总已确证根因与所引证据自身的对象别名，避免将其重复写入「正文禁提」。"""
+    exact, bare_tables, pids, sqls = set(), set(), set(), set()
+
+    def _add(raw: str) -> None:
+        token = str(raw or "").strip().lower()
+        if not token:
+            return
+        exact.add(token)
+        if _QUALIFIED_OBJ.fullmatch(token):
+            bare_tables.add(token.rsplit(".", 1)[1])
+        m = _PID_OBJ.fullmatch(token)
+        if m:
+            pids.add(m[1])
+            exact.update((m[1], f"pid={m[1]}", f"sessionid={m[1]}"))
+        elif re.fullmatch(r"-?\d+", token):
+            if not token.startswith("-"):
+                pids.add(token)
+            sqls.add(token)
+        sm = _SQL_OBJ.fullmatch(token)
+        if sm:
+            sqls.add(sm[1])
+            exact.update((sm[1], f"sql_id={sm[1]}"))
+
+    for it in ledger.items:
+        if it.id in cited:
+            for obj in it.objects:
+                _add(obj)
+    for rc in judgment.confirmed_root_causes():
+        for part in re.split(r"[/、，,|]", rc.primary_object or ""):
+            _add(part)
+    for act in judgment.actions:
+        for part in re.split(r"[/、，,|]", act.target or ""):
+            _add(part)
+    return exact, bare_tables, pids, sqls
+
+
+def _is_active_obj(obj: str, exact, bare_tables, pids, sqls) -> bool:
+    token = str(obj or "").strip().lower()
+    if not token:
+        return True
+    if token in exact:
+        return True
+    if _QUALIFIED_OBJ.fullmatch(token):
+        return False
+    if token in bare_tables:
+        return True
+    m = _PID_OBJ.fullmatch(token)
+    if m and m[1] in pids:
+        return True
+    sm = _SQL_OBJ.fullmatch(token)
+    if sm and sm[1] in sqls:
+        return True
+    return False
+
+
 def _excluded_brief(ledger, judgment, cited, unrelated_events):
-    names = ["、".join(it.objects) or it.summary for it in ledger.items if it.id not in cited]
+    exact, bare_tables, pids, sqls = _active_object_sets(ledger, judgment, cited)
+    names = []
+    for it in ledger.items:
+        if it.id in cited:
+            continue
+        if it.objects:
+            kept = [o for o in it.objects if not _is_active_obj(o, exact, bare_tables, pids, sqls)]
+            if kept:
+                names.append("、".join(kept))
+        elif it.summary:
+            names.append(it.summary)
     names.extend(unrelated_events)
     names.extend(f"已排除 {ex.hypothesis}" for ex in judgment.investigation_trace.excluded if ex.hypothesis)
     if not names:

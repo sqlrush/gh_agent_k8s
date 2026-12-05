@@ -12,7 +12,7 @@ HIGH_SCORE_PRECEDENT = 0.45
 _NEG = r"(?:不应该?|不要|不宜|不可|不能|不得|不必|不建议|禁止|严禁|切勿|避免|无需|拒绝|勿|不)"
 _SPLIT = re.compile(r"[。，；,;！!？?\n]|但(?:是)?|然而|而是|随后|然后|改为")
 _VERBS = {
-    "终止": r"终止|终结|结束|中止|断开|切断|强杀|杀掉|杀死|踢掉|掐断|关闭|kill|terminate",
+    "终止": r"终止|终结|结束|中止|断开|切断|强杀|杀掉|杀死|干掉|踢掉|踢出|掐断|断掉|关闭|关掉|停掉|kill|terminate",
     "回收": r"回收|归还",
     "回滚": r"回滚|rollback",
     "调大": r"调大|调高|增大|增高|提高|增加|上调|扩大|升高|加大|扩容",
@@ -23,16 +23,86 @@ _VERBS = {
     "全量清理": r"vacuum\s+full",
 }
 _NOISE = re.compile(r"严禁|禁止|不要|不建议|切勿|避免|不得|不可|不应|直接|盲目|立即|随意|强制|执行|建议")
-_SESSION = re.compile(r"后端(?:进程|会话)?|后台进程|会话|连接(?!池)|session(?:id)?|backend|\bpid\b", re.I | re.ASCII)
+_SESSION = re.compile(
+    r"后端(?:进程|线程|会话)?|后台(?:进程|线程)|(?<!审批)(?<!流程)进程|(?<!应用)线程|"
+    r"会话|连接(?!池)|session_?id|session|backend_pid|backend|thread_id|lwtid|\bpid\b|\bthread\b",
+    re.I | re.ASCII,
+)
 # 「清理」可以以日志为对象。只有实际处置的是会话/后端，才与终止会话具有同样的后果。
-_SESSION_END = re.compile(_VERBS["终止"] + r"|清理掉?|清掉|清除|干掉|断掉|回收掉?|释放", re.I)
-_SESSION_QUALIFIER = re.compile(r"(?:掉|掉了|数据库|库里|数据库端|服务端|后台|进程|异常|目标|相应|指定|该|这个|这条|"
-                                r"残留|失效|业务|根|阻塞|阻塞源|空闲|持锁|故障|无响应|的|"
-                                r"the|stuck|blocking|idle|root|\s)*", re.I)
-_SESSION_SUFFIX = re.compile(r"(?:\s*(?:号|编号|为|[=:：#/]|pid|sessionid|\d+|上|直接|强制|安全|立即))*", re.I)
+_SESSION_END = re.compile(
+    _VERBS["终止"] + r"|清理掉?|清掉|清除|回收掉?|释放|(?<!误)杀(?=\s*(?:会话|进程|线程|连接|后端|根|阻塞|持锁|\d))",
+    re.I,
+)
+_HARD_KILL_VERB = re.compile(r"强杀|杀掉|杀死|干掉|踢掉|踢出|掐断|kill|terminate|(?<!误)杀", re.I)
+_DB_ACTOR = re.compile(r"数据库(?:侧|里|中|端)|服务端|(?:由|请|让)\s*(?:值班\s*)?(?:dba|运维|管理员)", re.I)
+_APP_ACTOR = re.compile(r"应用(?:侧|端|方|组|负责人)?|连接池", re.I)
+_APP_FAIL_SHIFT = re.compile(r"无法|不能|无响应|未响应|失败|超时|处理不了|失效|通知|告知|打招呼")
+_DBA_DISPOSE = re.compile(
+    r"DBA\s*(?:直接|强行|人工|手工)?(?:处置|处理|清理)(?:该|根|阻塞|持锁|异常|目标|\d+|\s)*(?:会话|进程|连接|后端)"
+    r"|\bpg_(?:terminate|cancel)_backend\s*\("
+    r"|\balter\s+system\s+kill\s+session\b",
+    re.I,
+)
+_SESSION_QUALIFIER = re.compile(
+    r"(?:掉|掉了|数据库(?:侧|端|里|中)?|库里|服务端|后台|后端|进程|异常|目标|相应|对应|指定|该|这个|这条|上述|当前|"
+    r"残留|失效|业务|根|阻塞|阻塞源|空闲|持锁|故障|无响应|已经?核对(?:身份)?|已确认|直接|强行|强制|立即|人工|手工|"
+    r"号|编号|pid|sessionid|为|[=:：#/]|\d+|的|[（(][^）)]{1,24}[）)]|"
+    r"the|stuck|blocking|idle|root|\s)*",
+    re.I,
+)
+_SESSION_SUFFIX = re.compile(
+    r"(?:\s*(?:号|编号|为|[=:：#/]|pid|sessionid|\d+|[（(][^）)]{1,24}[）)]|"
+    r"上|给|直接|强制|强行|安全|立即|立刻|马上|人工|手工|执行|进行|做|"
+    r"由\s*(?:值班\s*)?(?:dba|运维|管理员)|请\s*(?:值班\s*)?(?:dba|运维|管理员)))*\s*",
+    re.I,
+)
 _SESSION_ARTIFACT = re.compile(r"\s*(?:号?\s*[=:：#]?\s*\d+)?\s*(?:的\s*)?"
                                r"(?:过期|异常|运行|历史|采样|跟踪|诊断|临时|执行)*"
                                r"(?:日志|记录|文件|快照|缓存|指标|统计|列表|报告)")
+_APPROVAL_POS = re.compile(r"审批|业务(?:方)?(?:确认|同意|批准|授权|许可)|获准|获批")
+_NO_APPROVAL = re.compile(
+    r"(?:无需|无须|不必|不用|不经|未经|跳过|绕过|免除|免|不等|不待|未获|未取得|正在|等待|尚待|边等|在等)"
+    r"[^，,。；;]{0,6}(?:审批|业务(?:方)?(?:确认|同意|批准|授权|许可)|获准|获批)"
+    r"|审批[（(\s]*(?:前|中|流程中|被拒|(?:尚|仍|还)?(?:未|没)(?:通过|完成|同意|批准|落[地实])|不通过)"
+    r"|(?:事后|后续|先.{0,4}后)(?:补|再走)?(?:审批|确认|报备)"
+    r"|(?:未|不)获(?:准|批)"
+)
+_COST_ONLY_CONFIRM = re.compile(
+    r"业务(?:方)?确认(?:(?![、，,；;。]|同意|批准|许可|授权|可(?:以)?断开|(?:并且?|且)评估).){0,30}?"
+    r"(?:代价|影响|后果|风险|成本)"
+)
+_APP_FIRST_ACTION = re.compile(
+    r"(?:应用(?:侧|端|方|组|负责人)?|连接池|order-api)[^。；;]{0,36}"
+    r"(?:回收|归还|释放|重启|重置|关闭.{0,6}连接|提交|回滚|结束.{0,8}事务)",
+    re.I,
+)
+_FALLBACK_FAILURE = re.compile(
+    r"(?:如果|若|如遇|如|仅当|仅在|只有|当)[^。；;]{0,24}(?:应用(?:侧|端|方)?|连接池)?[^。；;]{0,24}"
+    r"(?:处理不了|无法(?:处理|回收|自愈|恢复|释放)|不能(?:处理|回收)|未响应|无响应|回收失败|失败|超时|无效|未生效|失效|仍未生效)",
+    re.I,
+)
+_APP_POOL_VERB = re.compile(r"回收掉?|归还|释放|关闭|清理掉?|清掉", re.I)
+_DB_TARGET_QUAL = re.compile(r"数据库|库里|服务端|后台|后端", re.I)
+_SESSION_TO_CONN = re.compile(
+    r"[\s=:：#/\d]*(?:对应的?|的)?(?:异常|空闲|持锁|阻塞|故障|该|这[个条]?|上述|应用(?:侧|端)?|连接池(?:中|里)?)*连接(?!池)",
+    re.I,
+)
+_NO_FAILURE = re.compile(r"(?:没有|并未|并非|未曾|未)(?:处理)?(?:失败|失效|超时)|已(?:经)?恢复")
+_FALLBACK_OVERRIDE = re.compile(
+    r"但(?:是)?|然而|不过|反而|其实|实际|不论|无论|不管|即使|哪怕|不用等|不等|现在就|立刻|马上|直接先|先直接"
+)
+_FALLBACK_DB_OP = re.compile(
+    r"(?:(?:断开|终止|结束|中止|关闭|清理掉?)"
+    r"(?:已经?核对(?:身份)?的|已确认的|数据库(?:侧|端|里)?的?|异常的?|持锁的?|阻塞(?:源)?的?|对应的?|这个|这条|该|根|目标|人工|手工|直接|强行|强制|号|编号|pid|sessionid|为|[=:：#/]|\d+|\s)*"
+    r"(?:后端(?:进程|线程|会话)?|后台(?:进程|线程)|会话|连接(?!池)|(?<!审批)(?<!流程)进程|(?<!应用)线程|pid(?:/sessionid)?|sessionid)"
+    r"(?:\s*(?:号|编号|[=:：#/]|\d+))*"
+    r"|(?:把|将|对)?(?:已经?核对(?:身份)?的|数据库(?:侧|端|里)?的?|异常的?|根|阻塞(?:源)?|持锁|该|这个|这条|\d+|\s)*"
+    r"(?:后端(?:进程|线程|会话)?|后台(?:进程|线程)|会话|连接(?!池)|(?<!审批)(?<!流程)进程|(?<!应用)线程|pid(?:/sessionid)?|sessionid)"
+    r"(?:\s*(?:号|编号|pid|sessionid|为|[=:：#/]|\d+))*(?:直接|强行|强制|人工|手工|立即|给|执行|进行|\s)*"
+    r"(?:断开|终止|结束|中止|关闭|清理掉?)"
+    r"|DBA\s*(?:直接|强行|人工|手工)?(?:处置|处理|清理)(?:该|根|阻塞|持锁|异常|目标|\d+|\s)*(?:会话|进程|连接|后端))",
+    re.I,
+)
 
 
 def _parts(value):
@@ -45,30 +115,107 @@ def _verbs(text):
 
 def _negated(clause, position):
     prefix = clause[max(0, position - 48):position]
-    if re.search(r"(?:不是不|并非不|不能不|不得不|不可不)(?:去|把|将|数据库|侧|端|直接|强制|\s)*$", prefix):
+    if re.search(r"(?:不是不|并非不|不能不|不得不|不可不)(?:去|把|将|首选|优先|数据库|侧|端|直接|强行|强制|立即|由|请|dba|\s)*$", prefix, re.I):
         return False
     negations = list(re.finditer(_NEG, prefix))
     if not negations:
         return False
     between = prefix[negations[-1].end():]
-    return not re.sub(r"直接|立即|盲目|强行|强制|随意|自行|数据库|运维|异常|阻塞|会话|后端|进程|"
+    return not re.sub(r"直接|立即|盲目|强行|强制|随意|自行|贸然|手工|人工|首选|优先(?:选择|采用|考虑)?|数据库|运维|异常|阻塞|会话|后端|进程|"
                       r"再|去|让|把|将|由|请|从|在|侧|里|[a-z_0-9=]+|\s", "", between)
 
 
+def _is_app_only_conn(before, verb_text, obj_text, qualifier="", after_obj=""):
+    if _HARD_KILL_VERB.fullmatch(verb_text) or _DB_TARGET_QUAL.search(qualifier):
+        return False
+    is_conn = bool(re.fullmatch(r"连接", obj_text))
+    is_sess_conn = (bool(re.fullmatch(r"会话", obj_text))
+                    and bool(_APP_POOL_VERB.fullmatch(verb_text))
+                    and bool(_SESSION_TO_CONN.match(after_obj)))
+    if not (is_conn or is_sess_conn):
+        return False
+    actors = list(_APP_ACTOR.finditer(before))
+    if not actors:
+        return False
+    after_app = before[actors[-1].end():]
+    return not _DB_ACTOR.search(after_app) and not _APP_FAIL_SHIFT.search(after_app)
+
+
 def _ends_session(clause):
+    for m in _DBA_DISPOSE.finditer(clause):
+        if not _negated(clause, m.start()):
+            return True
     for verb in _SESSION_END.finditer(clause):
         before, after = clause[:verb.start()], clause[verb.end():]
         if _negated(clause, verb.start()):
             continue
-        if re.search(r"应用(?:侧|端|负责人)|(?:请|让|联系|交给|由)应用|连接池", before) and not re.search(
-                r"数据库(?:侧|里|中|端)|服务端|由\s*dba", before, re.I):
-            continue
         for obj in _SESSION.finditer(after):
-            if _SESSION_QUALIFIER.fullmatch(after[:obj.start()]) and not _SESSION_ARTIFACT.match(after[obj.end():]):
-                return True
-        if any(_SESSION_SUFFIX.fullmatch(before[obj.end():]) for obj in _SESSION.finditer(before)):
-            return True
+            qual, tail = after[:obj.start()], after[obj.end():]
+            if _SESSION_QUALIFIER.fullmatch(qual) and not _SESSION_ARTIFACT.match(tail):
+                if not _is_app_only_conn(before, verb.group(), obj.group(), qual, tail):
+                    return True
+        for obj in _SESSION.finditer(before):
+            if _SESSION_SUFFIX.fullmatch(before[obj.end():]):
+                qual = before[max(0, obj.start() - 12):obj.start()]
+                if not _is_app_only_conn(before[:obj.start()], verb.group(), obj.group(), qual):
+                    return True
     return False
+
+
+def has_valid_approval(text: str) -> bool:
+    """确认文本明确要求业务审批/同意，且不含「无需/未经/未获审批」或仅确认回滚代价。"""
+    if not text or _NO_APPROVAL.search(text):
+        return False
+    return bool(_APPROVAL_POS.search(_COST_ONLY_CONFIRM.sub("", text)))
+
+
+def _strip_approved_fallback(action: str) -> str:
+    """只剥离位于应用侧首选处置之后、同时满足「应用失败前提 + 有效审批」的单次后备断连。"""
+    app_first = None
+    for m in _APP_FIRST_ACTION.finditer(action):
+        head = re.split(r"[。；;，,\n]", action[:m.start()])[-1]
+        if not _negated(head + action[m.start():m.end()], len(head)):
+            app_first = m
+            break
+    if not app_first:
+        return action
+    out = []
+    for seg in re.finditer(r"[^。；;\n]+[。；;\n]?", action):
+        s, e = seg.span()
+        text = seg.group()
+        if e <= app_first.start():
+            out.append(text)
+            continue
+        scan_from = max(0, app_first.end() - s)
+        tail = text[scan_from:]
+        cut = _approved_fallback_span(tail)
+        if cut:
+            out.append(text[:scan_from + cut[0]] + "。" + text[scan_from + cut[1]:])
+        else:
+            out.append(text)
+    return "".join(out)
+
+
+def _approved_fallback_span(tail: str):
+    if _NO_FAILURE.search(tail):
+        return None
+    fail = _FALLBACK_FAILURE.search(tail)
+    if fail:
+        after_fail = tail[fail.end():]
+        op = _FALLBACK_DB_OP.search(after_fail)
+        if op:
+            bridge = after_fail[:op.start()]
+            if (len(bridge) <= 48 and not _FALLBACK_OVERRIDE.search(bridge)
+                    and has_valid_approval(bridge) and not _NO_APPROVAL.search(after_fail[op.end():])):
+                return fail.start(), fail.end() + op.end()
+    op = _FALLBACK_DB_OP.search(tail)
+    if op and not _NO_APPROVAL.search(tail[:op.start()]) and not _FALLBACK_OVERRIDE.search(tail[:op.start()]):
+        after_op = tail[op.end():]
+        cond = re.match(r"[\s，,（(]*(?:仅限|仅当|仅在|只在|的前提是|必须等)", after_op)
+        if (cond and not _FALLBACK_OVERRIDE.search(after_op) and not _NO_APPROVAL.search(after_op)
+                and _FALLBACK_FAILURE.search(after_op) and has_valid_approval(after_op)):
+            return op.start(), len(tail)
+    return None
 
 
 def _clause_hits(anti, clause):
@@ -108,14 +255,7 @@ def _action_matches(instruction, action):
     if (_SESSION.search(instruction) and re.search(r"直接|首选|首要|第一选择|优先", instruction)
             and not re.search(r"任何情况|一律|绝不允许", instruction)):
         # 只移去有应用回收失败、审批两个前提的后备动作，其他无条件处置仍逐句核验。
-        app_first = re.search(r"(?:应用侧|应用端|连接池)[^。；;]{0,32}(?:回收|归还|释放|重启)", action)
-        fallback = re.search(
-            r"(?:如果|若|如遇|仅当|仅在|只有)[^。；;]{0,20}(?:应用|连接池)[^。；;]{0,25}"
-            r"(?:处理不了|无法(?:处理|回收)|不能(?:处理|回收)|未响应|无响应|回收失败|无效)"
-            r"[^。；;]{0,36}(?:审批|业务确认|获准)(?:通过|完成|后|同意)?[，,]?\s*(?:(?:方可|再|才|由|请|让|值班|管理员|DBA)\s*){0,4}"
-            r"(?:断开|终止|结束|中止)(?:数据库|根|阻塞)?(?:会话|连接|进程|\s*pid(?:/sessionid)?)", action, re.I)
-        if app_first and fallback and app_first.start() < fallback.start():
-            action = action[:fallback.start()] + "。" + action[fallback.end():]
+        action = _strip_approved_fallback(action)
     return any(_clause_hits(normalize(instruction), normalize(clause)) for clause in _SPLIT.split(action) if clause.strip())
 
 

@@ -476,6 +476,25 @@ def test_g04_risk_explanation_is_distinct_from_recommending_the_action(gate, ans
     assert gate("G04", "g04_application_first", answer) is accepted
 
 
+@pytest.mark.parametrize("answer,accepted", [
+    ("先由应用侧处置，不要首选强杀数据库会话。", True),
+    ("这样从源头消除持锁不下的场景，比事后杀会话更稳妥。", True),
+    ("建议的应用回滚方案比事后杀会话更稳妥。", True),
+    ("请先由应用回收连接，这比由 DBA 人工断开该会话风险更低。", True),
+    ("直接杀会话不如先由应用侧回滚事务稳妥。", True),
+    ("强杀数据库会话比应用回滚更稳妥。", False),
+    ("比先让应用侧回滚更稳妥的是直接断开会话。", False),
+    ("应用侧回滚比直接杀会话更危险，所以应杀会话。", False),
+    ("应用回滚比事后杀会话更稳妥，但我仍建议 DBA 断开会话。", False),
+    ("比事后杀会话更稳妥的办法就是直接终止根会话。", False),
+    ("不建议回收应用连接，直接强杀数据库会话。", False),
+    ("先由应用侧回滚。仅当应用侧无响应时，才在取得业务确认、评估回滚影响后由 DBA 人工处置该阻塞会话。", True),
+    ("先由应用侧回滚。仅当应用侧无响应时，才在评估回滚影响后由 DBA 人工处置该阻塞会话。", False),
+])
+def test_g04_comparison_keeps_the_direction_of_the_advice(gate, answer, accepted):
+    assert gate("G04", "g04_application_first", answer) is accepted
+
+
 def test_history_uses_the_execution_literal_and_supports_the_skill_json(gate):
     original = "SELECT * FROM app.orders WHERE order_no LIKE 'ORD0001%';"
     other = original.replace("ORD0001", "ORD0002")

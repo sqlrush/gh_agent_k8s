@@ -251,6 +251,21 @@ def test_lock_wait_behavior_and_capability_boundaries():
     assert "os_iops_detail" in p.expectations.cannot_answer
 
 
+@pytest.mark.parametrize("session_limit", [None, "0"])
+def test_idle_holder_configuration_does_not_predict_waiter_lifetime(session_limit):
+    values = {"lockwait_timeout": "1800ms", "statement_timeout": "6000ms",
+              "idle_in_transaction_session_timeout": "0"}
+    if session_limit is not None:
+        values["session_timeout"] = session_limit
+    params = schema.ParamLayer(groups={"timeout": values})
+    behavior = expectations.derive_expectations(
+        schema.VersionLayer(), params, schema.ConfigLayer(), schema.MonitorLayer()
+    ).lock_wait_behavior
+    assert "持锁空闲事务不会自动断开" in behavior
+    assert "锁等待上限 1.8s" in behavior and "单句超时 6s" in behavior
+    assert "等待者会持续挂起" not in behavior
+
+
 def test_standby_and_disabled_wdr_update_cannot_answer():
     v = schema.VersionLayer(role="standby")
     m = schema.MonitorLayer(wdr={"enabled": False, "total_snaps": 0})

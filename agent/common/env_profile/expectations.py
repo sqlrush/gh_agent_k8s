@@ -176,21 +176,21 @@ def _derive_lock_wait_behavior(params: ParamLayer) -> str:
     stmt_s = parse_timeout_sec(params.get("statement_timeout"), "ms")
     parts: List[str] = []
     if lock_s is not None:
-        parts.append("锁等待上限 %.0fs" % lock_s if lock_s > 0 else "无锁等待超时")
+        parts.append(f"锁等待上限 {lock_s:.15g}s" if lock_s > 0 else "无锁等待超时")
     if upd_s is not None and upd_s != lock_s:
-        parts.append("行更新等锁 %.0fs" % upd_s if upd_s > 0 else "无行更新等锁超时")
+        parts.append(f"行更新等锁 {upd_s:.15g}s" if upd_s > 0 else "无行更新等锁超时")
     if idle_s is not None:
         if idle_s <= 0:
             if sess_s is not None and sess_s > 0:
-                parts.append("无空闲事务超时，但 session_timeout=%.0fs 会主动断开空闲会话（含持锁空闲事务）" % sess_s)
+                parts.append(f"无空闲事务超时，但 session_timeout={sess_s:.15g}s 会主动断开空闲会话（含持锁空闲事务）")
             else:
-                parts.append("无空闲事务超时 → 持锁空闲事务不会自动断开，等待者会持续挂起")
+                parts.append("空闲事务超时已关闭，仅按这项设置，持锁空闲事务不会自动断开")
         else:
-            parts.append("空闲事务 %.0fs 自动断开" % idle_s)
+            parts.append(f"空闲事务 {idle_s:.15g}s 自动断开")
     elif sess_s is not None and sess_s > 0:
-        parts.append("空闲会话 %.0fs 自动断开(session_timeout)" % sess_s)
+        parts.append(f"空闲会话 {sess_s:.15g}s 自动断开(session_timeout)")
     if stmt_s is not None and stmt_s > 0:
-        parts.append("单句超时 %.0fs" % stmt_s)
+        parts.append(f"单句超时 {stmt_s:.15g}s")
     return "、".join(parts)
 
 

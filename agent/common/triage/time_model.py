@@ -336,15 +336,27 @@ def add_evidence(add, tm):
                 metric="dominant_wait_pct", value=tm.dominant_pct, contribution_pct=tm.dominant_pct)
 
 
-def add_lock_timeout(add, profile):
-    """保留以实际建档时间采得的锁超时参数。空值不写入台账。"""
+def add_lock_timeout(add, profile, *, include_statement_timeout: bool = False):
+    """保留以实际建档时间采得的锁超时参数(及可选的非零单句超时参数)。空值不写入台账。"""
     from ..env_profile.expectations import parse_timeout_sec
     params = getattr(profile, "param_layer", None)
     if params is None:
         return
-    raw = params.get("lockwait_timeout")
-    seconds = parse_timeout_sec(raw)
+    built_at = getattr(profile, "built_at", "")
+    seconds = parse_timeout_sec(params.get("lockwait_timeout"))
     if seconds is not None:
         add("env.profile", "configuration", "建档时 lockwait_timeout 为 %g 秒；这是配置上限" % seconds,
-            metric="lockwait_timeout_seconds", value=seconds, objects=("lockwait_timeout",),
+            metric="lockwait_timeout_seconds", value=seconds, objects=("lockwait_timeout",), ts=built_at)
+    if include_statement_timeout:
+        add_statement_timeout(add, profile)
+
+
+def add_statement_timeout(add, profile):
+    """保留非零 statement_timeout 配置上限供慢查询/锁等待解读引用。"""
+    from ..env_profile.expectations import parse_timeout_sec
+    params = getattr(profile, "param_layer", None)
+    stmt_sec = parse_timeout_sec(params.get("statement_timeout")) if params is not None else None
+    if stmt_sec is not None and stmt_sec > 0:
+        add("env.profile", "configuration", "建档时 statement_timeout（单句超时）为 %g 秒；这是配置上限" % stmt_sec,
+            metric="statement_timeout_seconds", value=stmt_sec, objects=("statement_timeout",),
             ts=getattr(profile, "built_at", ""))

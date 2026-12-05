@@ -198,14 +198,17 @@ def prepare_submission(ledger, raw, *, env_profile=None, catalog=None, initial_c
         dropped = [c for c in edits if c.field.endswith(".text") and not c.replacement and c.reason == "处置正文缺少可采用的做法"]
         kept_roots = {a.root_cause_id for a in selected.actions if a.root_cause_id}
         orig_roots = {a.root_cause_id for a in j.actions if a.root_cause_id}
+        req_roots = {r.id for r in selected.confirmed_root_causes() if r.id}
         if dropped and (not selected.actions or (orig_roots - kept_roots)):
             for c in dropped:
                 hard.append(GateViolation(c.field, "gate3.empty_text", "处置正文缺少针对实测根因的有效做法，请补充明确可落地的处置"))
         elif dropped:
             for c in dropped:
                 hard.append(GateViolation(c.field, "gate3.empty_text", "处置正文缺少可采用的做法，请补充具体处置"))
-        elif "actions" in raw and not selected.actions:
+        elif not selected.actions:
             hard.append(GateViolation("actions", "gate3.empty_text", "已确证根因必须提供至少 1 条有效处置建议"))
+        elif len(req_roots) > 1 and (req_roots - kept_roots):
+            hard.append(GateViolation("actions", "gate3.empty_text", "每个已确证核心根因均须提供对应的有效处置建议"))
     hard_tuple = tuple(hard)
     return Submission(selected, GateResult(not hard_tuple, hard_tuple, ledger.retry_count,
                                           bool(hard_tuple) and ledger.retry_count >= MAX_RETRIES), tuple(changes) + edits)

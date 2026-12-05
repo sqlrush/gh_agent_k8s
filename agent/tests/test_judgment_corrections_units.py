@@ -133,7 +133,11 @@ def test_writer_finishes_on_the_measured_clocks_and_keeps_action_ownership(ledge
 
 def test_measured_lock_and_separate_query_objects_use_their_own_causal_chains(ledger):
     queried = replace(ledger, query_text="下单更新卡住，另一条报表查询很慢：select * from app.invoices")
-    result = prepare_submission(queried, {"root_causes": [{"candidate_id": "E1"}]})
+    no_act = prepare_submission(queried, {"root_causes": [{"candidate_id": "E1"}]})
+    assert [v.rule for v in no_act.result.violations] == ["gate3.empty_text"]
+    assert no_act.judgment.confirmed_root_causes()[0].confirm_check.chain_closed_ids == ("E1",)
+    result = prepare_submission(queried, {"root_causes": [{"candidate_id": "E1"}],
+                                          "actions": [{"root_cause_id": "RC1", "text": "回收对应连接"}]})
     assert result.result.ok, result.result.violations
     assert result.judgment.confirmed_root_causes()[0].confirm_check.chain_closed_ids == ("E1",)
     unrelated = replace(queried, query_text="仅排查更新 app.invoices 卡住的原因")

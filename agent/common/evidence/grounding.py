@@ -333,13 +333,54 @@ def proof_errors(root: RootCause, ledger: EvidenceLedger):
     if missing:
         yield "db_mechanism", f"实测证据没有支持该机制：{missing}"
     for it in direct + exists + magnitude + chain + timed:
-        if it.source == "env.profile" and it.metric == "lockwait_timeout_seconds" and _LOCK.search(root.db_mechanism + root.title):
+        if it.source == "env.profile" and it.metric in ("lockwait_timeout_seconds", "statement_timeout_seconds"):
             if it in exists + magnitude + chain + timed:
                 yield "confirm_check", f"{it.id} 是配置上限；存在性、时段、量级和因果链请引用现象本身的实测记录"
             continue
         if it.objects and not _associated(root, it, direct + exists + chain) and it.category not in ("time_model", "wait_event"):
             yield "confirm_check", "条件引用了另一个对象的记录"
             break
+
+
+def _has_positive_op(pattern: str, text: str) -> bool:
+    from .kb_policy import _negated
+    clauses = re.split(r"[。；;，,\n]|但(?:是)?|改为", normalize(text))
+    return any(not _negated(c, m.start()) for c in clauses for m in re.finditer(pattern, c, re.I))
+
+
+def _action_mechanism_error(action_text: str, rows: list, ledger: EvidenceLedger) -> str:
+    kb_text = " ".join(s for g in ledger.kb_hits.values() for r in g if isinstance(r, Mapping)
+                       for k in ("title", "rule", "summary", "anti_patterns", "sections") for _, s in strings(r.get(k)))
+    has_plan_or_sql = any(
+        it.category in ("sql", "sql_delta", "topsql", "plan", "index")
+        or any(k in it.source for k in ("sqltune", "topsql", "sql_", "index"))
+        or re.search(r"全表扫描|顺序扫描|seq\s*scan|index\s*scan|无索引|缺.{0,8}索引|已核对索引|执行计划", it.summary, re.I)
+        for it in rows
+    )
+    has_stats = has_plan_or_sql or any(
+        "stats" in it.source or "vacuum" in it.source
+        or re.search(r"统计信息|analy[sz]e|reltuples|死元组|dead_tup|stale", it.summary + " " + it.metric, re.I)
+        for it in rows
+    )
+    has_vac = (any("vacuum" in it.source or re.search(r"死元组|dead_tup|bloat|膨胀|vacuum|autovacuum|年龄|xid",
+                                                      it.summary + " " + it.metric, re.I) for it in rows)
+               or bool(re.search(r"\bvacuum\b|死元组|膨胀", kb_text, re.I)))
+    has_batch = (any(it.metric in ("sql_calls_surge", "sql_new_load") or it.source in ("triage.sql_delta", "triage.top_sql")
+                     or re.search(r"高频|小事务|批量|wal|xlog|sync|刷盘|日志同步|提交频次|(?:调用|执行)\s*\d+\s*次",
+                                  it.summary + " " + it.metric, re.I) for it in rows)
+                 or bool(re.search(r"小事务|批量提交|提交频次|刷盘", kb_text)))
+    has_sort = any(re.search(r"\bsort\b|排序|work_mem|落盘|temp", it.summary + " " + it.metric, re.I) for it in rows)
+    if _has_positive_op(r"建(?:立)?(?:.{0,12})?索引|创建.{0,60}索引|create\s+(?:unique\s+)?index|补(?:建|充)?(?:.{0,8})?索引|验证.{0,12}索引", action_text) and not has_plan_or_sql:
+        return "建议的索引处置与所挂根因的实测机制不符（缺少慢查询扫描或索引缺失证据）"
+    if _has_positive_op(r"统计信息|\banaly[sz]e\b", action_text) and not has_stats:
+        return "建议收集统计信息与所挂根因的实测机制不符（缺少执行计划或统计信息证据）"
+    if _has_positive_op(r"\bvacuum\b|清理死元组", action_text) and not has_vac:
+        return "建议清理死元组与所挂根因的实测机制不符（缺少死元组或膨胀证据）"
+    if _has_positive_op(r"合批|批量提交|合并.{0,8}小事务|降低提交频次", action_text) and not has_batch:
+        return "建议合并高频小事务与所挂根因的实测机制不符（缺少高频提交或日志同步等待证据）"
+    if _has_positive_op(r"(?:去掉|删除|移除|移出|精简|裁掉|缩减).{0,24}(?:排序|order\s+by)|(?:排序|order\s+by).{0,16}(?:移除|移出|去掉|删除|精简)", action_text) and not has_sort:
+        return "建议移除排序键与所挂根因的实测机制不符（缺少排序或落盘证据）"
+    return ""
 
 
 def action_scope_error(action: ActionItem, root: RootCause, ledger: EvidenceLedger):
@@ -362,7 +403,7 @@ def action_scope_error(action: ActionItem, root: RootCause, ledger: EvidenceLedg
     if action.target and not names_object(action.target, facts) and not _bare_table(action.target, sources + extra):
         if not any(mentions(action.target, name) for it in sources + extra for name in it.objects):
             return "建议的目标对象在根因证据中找不到"
-    return ""
+    return _action_mechanism_error(action.text, sources + extra, ledger)
 
 
 def _amount(value, unit):

@@ -626,8 +626,8 @@ def measured_answer_numbers(workspace: Path, source: str = "skills", table: str 
     if source == "plan":
         records = [record for _, record in observed_query_records(traj, table, column, prefix)]
         catalog = numbers.table_catalog(successful_skill_calls(traj, catalog=True), table)
-        missing = min((numbers.missing_claims(answer, record, execution=True, catalog=catalog) for record in records),
-                      key=len, default=["缺少原查询的真实执行记录"])
+        missing = min((numbers.missing_claims(answer, record, execution=True, catalog=catalog, question=user_question(traj))
+                       for record in records), key=len, default=["缺少原查询的真实执行记录"])
     else:
         calls = list(successful_skill_calls(traj))
         renders = [body for script, args, body in calls if script == "gaussdb-diagnose/scripts/diagnose.py"
@@ -636,9 +636,11 @@ def measured_answer_numbers(workspace: Path, source: str = "skills", table: str 
             if not renders:
                 return {"score": False, "reasoning": "缺少通过证据门的本轮写作素材"}
             body = re.split(r"(?m)^### (?:正文禁提|写作要求)", renders[-1], 1)[0]
+            extra_cfg = numbers.login_setting_catalog(calls)
         else:
             body = "\n".join(body for _, _, body in calls)
-        missing = numbers.missing_claims(answer, body)
+            extra_cfg = ()
+        missing = numbers.missing_claims(answer, body, catalog=extra_cfg, question=user_question(traj))
     return {"score": not missing, "reasoning": "无法按同一口径核对：" + "、".join(missing) if missing else "数字与本轮依据相符"}
 
 

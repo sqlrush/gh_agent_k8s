@@ -165,32 +165,58 @@ def _find_kb_record(
 
 # ---------------------------------------------------------------- 门 1: 已确证核心根因闸(不限个数,禁未确证与无关发现)
 
+def _has_contradicting_fault_evidence(ledger: EvidenceLedger) -> bool:
+    """当台账已有确证的活跃阻塞链或显著高负载异常候选时，禁止判定为 healthy / db_normal。"""
+    from ..triage.candidates import candidate_causes
+    if candidate_causes(ledger.items, query_text=ledger.query_text, eval_window=ledger.eval_window):
+        return True
+    past = grounding.historical_question(ledger.query_text)
+    in_win_mode = (ledger.eval_window or {}).get("mode") == "window"
+    for it in ledger.items:
+        if it.kind != "measured" or not it.confirmed:
+            continue
+        if it.source == "triage.lock_chain" and not past:
+            timed_ok = (not in_win_mode) or bool(it.ts and grounding._in_window(it.ts, ledger.eval_window))
+            if timed_ok and (it.metric == "lock_cycle" or (isinstance(it.value, (int, float)) and it.value > 0)):
+                return True
+        if it.source == "triage.time_model" and it.metric == "db_ms_per_s":
+            if (isinstance(it.value, (int, float)) and isinstance(it.baseline, (int, float))
+                    and it.baseline > 0 and it.value >= max(20.0, it.baseline * 2.0)):
+                return True
+    return False
+
+
+def _check_issues_found(ledger: EvidenceLedger, judgment: StructuredJudgment, violations: List[GateViolation]) -> None:
+    ev_map = ledger.by_id()
+    if not judgment.health_issues:
+        violations.append(GateViolation("health_issues", "gate1.issues_required", "status=issues_found 必须提供 health_issues 列表"))
+    for idx, hi in enumerate(judgment.health_issues):
+        if not hi.title or not hi.impact or not hi.action or _SYS_SQL_RE.search(hi.action):
+            violations.append(GateViolation(f"health_issues[{idx}]", "gate1.issue_fields", "请交代实测异常、影响与安全的处置建议"))
+        if not hi.evidence_ids or any(not _is_measured_confirmed(eid, ev_map) for eid in hi.evidence_ids):
+            violations.append(GateViolation(
+                "health_issues[%d].evidence_ids" % idx, "gate1.issue_evidence",
+                "巡检异常「%s」必须引用台账中真实已证实的证据编号" % hi.title,
+            ))
+
+
 def _check_gate1_single_root(
     ledger: EvidenceLedger,
     judgment: StructuredJudgment,
     violations: List[GateViolation],
 ) -> None:
     if judgment.status not in VALID_STATUSES:
-        violations.append(GateViolation(
-            "status", "gate1.status",
-            "status=%r 非法,必须为 %s 之一" % (judgment.status, "/".join(VALID_STATUSES)),
-        ))
+        violations.append(GateViolation("status", "gate1.status", "status=%r 非法,必须为 %s 之一" % (judgment.status, "/".join(VALID_STATUSES))))
         return
-
-    # 诊断类回答严禁附带与本次问题无关的观察项;健康检查保留观察项(≤5 条)
-    if judgment.status in ("confirmed", "db_normal", "inconclusive"):
-        if judgment.observations:
-            violations.append(GateViolation(
-                "observations", "gate1.diag_no_unrelated_observations",
-                "诊断类回答不允许附带与本次问题无关的观察项(共 %d 条);无关发现仅留结论包或待健康检查时再报"
-                % len(judgment.observations),
-            ))
-    elif len(judgment.observations) > MAX_OBSERVATIONS:
+    if judgment.status in ("confirmed", "db_normal", "inconclusive") and judgment.observations:
         violations.append(GateViolation(
-            "observations", "gate1.observations_cap",
-            "观察项共 %d 条,超过上限 %d 条" % (len(judgment.observations), MAX_OBSERVATIONS),
+            "observations", "gate1.diag_no_unrelated_observations",
+            "诊断类回答不允许附带与本次问题无关的观察项(共 %d 条);无关发现仅留结论包或待健康检查时再报" % len(judgment.observations),
         ))
-
+    elif judgment.status not in ("confirmed", "db_normal", "inconclusive") and len(judgment.observations) > MAX_OBSERVATIONS:
+        violations.append(GateViolation("observations", "gate1.observations_cap", "观察项共 %d 条,超过上限 %d 条" % (len(judgment.observations), MAX_OBSERVATIONS)))
+    if judgment.status in ("healthy", "db_normal") and _has_contradicting_fault_evidence(ledger):
+        violations.append(GateViolation("status", "gate1.contradicts_evidence", "台账已存在明确的阻塞或异常高负载实测证据，不能判定为正常或无异常"))
     if judgment.status == "confirmed":
         _check_confirmed_roots(judgment, ledger.by_id(), violations)
     elif judgment.status == "inconclusive":
@@ -200,22 +226,10 @@ def _check_gate1_single_root(
             violations.append(GateViolation("db_normal", "gate1.db_normal_summary", "status=db_normal 必须填写 db_normal.summary"))
         if any(a.priority in ("P0", "P1") for a in judgment.actions):
             violations.append(GateViolation("actions", "gate1.db_normal_no_high", "数据库侧正常时禁止输出 P0/P1 数据库变更动作"))
-
     elif judgment.status == "healthy" and (judgment.health_issues or any(a.priority in ("P0", "P1") for a in judgment.actions)):
         violations.append(GateViolation("actions", "gate1.healthy_no_high", "巡检无待处理异常时不能报告异常或要求紧急处置"))
     elif judgment.status == "issues_found":
-        ev_map = ledger.by_id()
-        if not judgment.health_issues:
-            violations.append(GateViolation("health_issues", "gate1.issues_required", "status=issues_found 必须提供 health_issues 列表"))
-        for idx, hi in enumerate(judgment.health_issues):
-            if not hi.title or not hi.impact or not hi.action or _SYS_SQL_RE.search(hi.action):
-                violations.append(GateViolation(f"health_issues[{idx}]", "gate1.issue_fields",
-                                                "请交代实测异常、影响与安全的处置建议"))
-            if not hi.evidence_ids or any(not _is_measured_confirmed(eid, ev_map) for eid in hi.evidence_ids):
-                violations.append(GateViolation(
-                    "health_issues[%d].evidence_ids" % idx, "gate1.issue_evidence",
-                    "巡检异常「%s」必须引用台账中真实已证实的证据编号" % hi.title,
-                ))
+        _check_issues_found(ledger, judgment, violations)
 
 
 def _check_confirmed_roots(judgment, ev_map, violations):
@@ -378,8 +392,11 @@ def _entry_mentions_param(param: str, entry: Optional[kbcatalog.Entry], hit: Opt
 
 
 _CONDITION_SPLIT = re.compile(r"[，,。；;！？!?\n]|并且|而且|同时|且|即可|就能|方可|才能")
-_CONDITION_NEG = re.compile(r"无需|无须|不用|不需要|不必|没有|不经|未经|未获|未通过|不得|禁止|严禁|"
-                            r"跳过|绕过|免除|省略|略过|忽略|未|无|不")
+_CONDITION_NEG = re.compile(
+    r"无需|无须|不用|不需要|不必|没有|没经过|不走|没走|省去|缺乏|不经|未经|未获批?|未通过|未批准|未同意|"
+    r"被驳回|被否决|被拒绝?|驳回|否决|拒绝|不同意|不批准|不通过|待批|待审|未决|"
+    r"不得|禁止|严禁|跳过|绕过|免除|省略|略过|忽略|未|无|不"
+)
 _CONDITION_FILLER = re.compile(r"仅限|仅在|仅当|只有|必须|需要|需在|临时执行|方可执行|直接执行|"
                                r"通过后|通过|完成|之后|执行|原文|需要满足|应当")
 _CONDITION_GENERIC = {"业务", "变更", "窗口", "时间", "临时", "范围", "操作", "条件", "情况"}
@@ -404,11 +421,21 @@ def _signed_condition_parts(text):
                 yield index > 0, tokens
 
 
+def _normalize_double_neg_approval(text: str) -> str:
+    text = re.sub(r"(?:禁止|不能|不得|不可)(?:跳过|绕过|省略|略过|免除|不经)", "", text)
+    return re.sub(r"(?:未(?:经|获|通过)?|没有)([^，,。；;]{1,24}?)(?:前|时)?"
+                  r"(?:不得|禁止|不能|不可)(?:直接|临时)?(?:执行|操作|调整)", r"\1", text)
+
+
 def _condition_matches_declared(declared_conds: Sequence[Any], action: ActionItem) -> bool:
     """每个声明的前提都要在动作中得到同向支持，正文也不能推翻所填条件。"""
     required = [part for cond in declared_conds for part in _signed_condition_parts(str(cond or ""))]
     submitted = [part for field in (*action.kb_conditions, action.text) for part in _signed_condition_parts(field)]
+    combined_text = _normalize_double_neg_approval("；".join(str(f or "") for f in (*action.kb_conditions, action.text)))
     for negative, terms in required:
+        if not negative and ("审批" in terms or {"业务", "确认"} <= terms):
+            if not kb_policy.has_valid_approval(combined_text):
+                return False
         same = [other for sign, other in submitted if sign == negative]
         if not any(len(terms & other) / len(terms) >= 0.6 for other in same):
             return False

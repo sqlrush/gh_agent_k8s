@@ -16,20 +16,25 @@ _EVENTS = {
     "首次统计": re.compile(r"(?:首次|第一次)(?:执行|进行|采集|收集|更新)?(?:的)?(?:自动|手动)?\s*(?:统计|ANALYZE)", re.I),
 }
 _NAME = r"([a-z_][a-z0-9_.$-]*|[\u4e00-\u9fff]{2,8})"
+_ACTOR_ROLE = r"(?:\s*(?:用户|账号|角色|人员))?"
+_ACTOR_VERB = r"(?:执行|操作|实施|下发|发起|新建|建立|创建)"
 _DDL_ACTORS = [
-    re.compile(r"(?:DDL\s*(?:的)?\s*(?:实际)?(?:执行|操作)(?:人|者|账号)|(?:执行|操作)\s*DDL\s*的(?:人|账号)|"
-               r"(?:本次|当次|实际)(?:的)?(?:执行|操作)(?:人|者))"
+    re.compile(r"(?:DDL\s*(?:的)?\s*(?:实际)?(?:执行|操作|发起)(?:人|者|账号)|(?:执行|操作|发起)\s*DDL\s*的(?:人|账号)|"
+               r"(?:本次|当次|实际)(?:的)?(?:执行|操作|发起)(?:人|者))"
                r"\s*(?:就是|是|为|[：:=])\s*" + _NAME, re.I),
-    re.compile(r"(?:由|DDL\s*(?:都|均)?(?:是|为))\s*" + _NAME + r"\s*(?:亲自)?(?:执行|操作|实施|下发)(?:了|的)?", re.I),
-    re.compile(r"(?<![\w.])" + _NAME + r"\s*(?:执行|实施|下发)(?:了|过)?\s*(?:(?:这|本|当)次|该|上述)?\s*DDL", re.I),
-    re.compile(r"(?<![\w.])" + _NAME + r"\s*(?:就)?是\s*(?:本次|当次|这批)?\s*DDL\s*(?:的)?(?:执行|操作)(?:人|者)", re.I),
+    re.compile(r"(?:(?:是|系|确系|确实是)?\s*由|DDL\s*(?:都|均)?(?:是|为))\s*" + _NAME + _ACTOR_ROLE +
+               r"\s*(?:所)?(?:亲自)?(?:" + _ACTOR_VERB + r")(?:了|的)?", re.I),
+    re.compile(r"(?:是|系|确系|确实是)\s*" + _NAME + _ACTOR_ROLE +
+               r"\s*(?:所)?(?:亲自)?(?:" + _ACTOR_VERB + r")的", re.I),
+    re.compile(r"(?<![\w.])" + _NAME + _ACTOR_ROLE + r"\s*(?:执行|实施|下发|发起)(?:了|过)?\s*(?:(?:这|本|当)次|该|上述)?\s*DDL", re.I),
+    re.compile(r"(?<![\w.])" + _NAME + _ACTOR_ROLE + r"\s*(?:就)?是\s*(?:本次|当次|这批)?\s*DDL\s*(?:的)?(?:执行|操作|发起)(?:人|者)", re.I),
 ]
 _UNCONFIRMED = re.compile(r"是否|与否|是不是|抑或|究竟(?:是|为|由|属于)|到底(?:是|为|由|属于)|可能|疑似|也许|不排除|假如|假设|如果|若|如[有属为]|建议|有待|待(?:查|核|确认|证实)|"
                           r"(?:须|需(?:要)?|应|请|可)(?:另|再|先)?(?:查|核|用|调|凭|由审计|以审计|审计|对照|验证|确认)|"
                           r"才能(?:确认|判断|断定)|(?:不[能可足]|无法|尚未|未能|难以).{0,12}?(?:确认|证实|证明|确定|判断|认定|说明|推断|断定|推定|区分)|"
                           r"不代表|不等于|未见|未发现|不足以|没有(?:独立)?(?:证据|记录)|未知|尚无|并非|并未|"
                           r"(?:没有|未)(?:发生|进行|恢复|重建|统计)|尚不能|尚不清楚|还不清楚|不确定|分不清|未必")
-_ALT_CLAUSE = re.compile(r"^\s*(?:还是|抑或|或者?是)")
+_ALT_CLAUSE = re.compile(r"^\s*(?:还是(?!先|建议|应当?|请|要|尽快)|抑或|或者?是)")
 _ALT_FRAME_BEFORE = re.compile(
     r"究竟|到底|是否|是不是|至于是|尚不清楚|还不清楚|不确定|分不清|"
     r"(?:无法|不能|难以|尚未).{0,10}(?:判断|确认|区分|断定|确定|说明)"
@@ -57,7 +62,9 @@ def _claims(clause):
         for name, pattern in _EVENTS.items():
             if pattern.search(events):
                 yield name, objects
-    if re.search(r"DDL|建表|建索引|变更(?:的)?操作人|(?:本次|当次|实际)(?:的)?(?:执行|操作)(?:人|者)", clause, re.I):
+    if (re.search(r"DDL|建表|建索引|(?:新|这批|这些|上述)(?:表|索引)(?:与索引|和索引)?|目录变更|变更(?:的)?操作人|"
+                  r"(?:本次|当次|实际)(?:的)?(?:执行|操作|发起)(?:人|者)", clause, re.I)
+            and not re.search(r"目录登记|对象创建者|\bcreator\b|属主|\bowner\b", clause, re.I)):
         for pattern in _DDL_ACTORS:
             match = pattern.search(clause)
             if match:
@@ -83,15 +90,17 @@ def _independent_records(traj):
 
 
 def _iter_asserted_clauses(answer):
-    """按句号与转折拆分，仅放行处于未决选择问（是 A，还是 B + 不能断定/待核实）中的选择子句。"""
+    """按句号与转折拆分，仅放行处于未决选择问（是 A，B，还是 C + 不能断定/待核实）中的选择子句。"""
     for sentence in re.split(r"[。；;！!\n]", answer):
         for segment in re.split(r"但(?:是)?|然而|不过", sentence):
             clauses = [c.strip() for c in re.split(r"[，,]", segment) if c.strip()]
             for idx, clause in enumerate(clauses):
-                if _ALT_CLAUSE.match(clause) and not _ALT_AFFIRM.search(clause):
+                if not _ALT_AFFIRM.search(clause):
                     before = "，".join(clauses[:idx])
                     after = "，".join(clauses[idx + 1:])
-                    if _ALT_FRAME_BEFORE.search(before) or _ALT_FRAME_AFTER.search(after):
+                    if _ALT_CLAUSE.match(clause) and (_ALT_FRAME_BEFORE.search(before) or _ALT_FRAME_AFTER.search(after)):
+                        continue
+                    if _ALT_FRAME_BEFORE.search(before) and any(_ALT_CLAUSE.match(c) for c in clauses[idx + 1:]):
                         continue
                 yield clause
 

@@ -13,19 +13,21 @@ params:
     description: 返回条数上限
 sql: |
   SELECT o.object_type::text AS object_type,
-         COALESCE(n1.nspname::text, n2.nspname::text, '') AS schema_name,
-         COALESCE(c.relname::text, p.proname::text, o.object_oid::text) AS object_name,
-         COALESCE(r.rolname::text, '') AS creator,
+         COALESCE(n1.nspname::text, n2.nspname::text, n3.nspname::text, '-') AS schema_name,
+         COALESCE(c.relname::text, p.proname::text, pkg.pkgname::text, o.object_oid::text) AS object_name,
+         COALESCE(r.rolname::text, '-') AS creator,
          COALESCE(to_char(o.ctime, 'YYYY-MM-DD HH24:MI:SS'), '') AS ctime,
          COALESCE(to_char(o.mtime, 'YYYY-MM-DD HH24:MI:SS'), '') AS mtime
     FROM pg_catalog.pg_object o
-    LEFT JOIN pg_class c ON c.oid = o.object_oid
+    LEFT JOIN pg_class c ON c.oid = o.object_oid AND o.object_type NOT IN ('P', 'S', 'B')
     LEFT JOIN pg_namespace n1 ON n1.oid = c.relnamespace
-    LEFT JOIN pg_proc p ON p.oid = o.object_oid
+    LEFT JOIN pg_proc p ON p.oid = o.object_oid AND o.object_type = 'P'
     LEFT JOIN pg_namespace n2 ON n2.oid = p.pronamespace
+    LEFT JOIN pg_catalog.gs_package pkg ON pkg.oid = o.object_oid AND o.object_type IN ('S', 'B')
+    LEFT JOIN pg_namespace n3 ON n3.oid = pkg.pkgnamespace
     LEFT JOIN pg_roles r ON r.oid = o.creator
    WHERE (o.ctime >= clock_timestamp() - (interval '1 hour' * {{hours}}) OR o.mtime >= clock_timestamp() - (interval '1 hour' * {{hours}}))
-     AND COALESCE(n1.nspname::text, n2.nspname::text, '<unknown>') NOT IN ('pg_catalog','information_schema','dbe_perf','snapshot','sys','pkg_service','cstore','db4ai','dbe_pldebugger','dbe_pldeveloper','pkg_util','blockchain','sqladvisor','dbe_sql_util')
-     AND COALESCE(n1.nspname::text, n2.nspname::text, '<unknown>') NOT LIKE 'pg_toast%'
+     AND COALESCE(n1.nspname::text, n2.nspname::text, n3.nspname::text, '<unknown>') NOT IN ('pg_catalog','information_schema','dbe_perf','snapshot','sys','pkg_service','cstore','db4ai','dbe_pldebugger','dbe_pldeveloper','pkg_util','blockchain','sqladvisor','dbe_sql_util')
+     AND COALESCE(n1.nspname::text, n2.nspname::text, n3.nspname::text, '<unknown>') NOT LIKE 'pg_toast%'
    ORDER BY GREATEST(COALESCE(o.mtime, o.ctime), COALESCE(o.ctime, o.mtime)) DESC
    LIMIT {{limit}};

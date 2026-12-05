@@ -19,9 +19,9 @@ added:
     - pg_class、pg_namespace、pg_attribute、pg_proc 元数据目录，以及 version()、pg_postmaster_start_time()、pg_is_in_recovery()
     - 一次调用摸清当前实例的内核版本及关键视图、列与函数可用矩阵，按实测结果动态决定后续取数策略，避免跨版本报错。不访问被探测的目标视图本身。必须在 postgres 库执行。只读
   env.fingerprint:
-    - 实例轻量指纹（版本、启动时间、主备态、非默认参数 MD5、统计重置时间）
-    - pg_settings（非默认参数计数与聚合 MD5）、pg_stat_database（stats_reset）、version()、pg_postmaster_start_time()、pg_is_in_recovery()
-    - 后续登录快速比对已缓存的环境档案是否失效：版本、重启、参数或统计均未变化时直接复用缓存，减少重复巡检开销。在 postgres 库执行。只读
+    - 实例轻量指纹（版本、启动时间、主备态、非默认参数及表级 reloptions MD5、统计重置时间）
+    - pg_settings（非默认参数计数与聚合 MD5）、pg_db_role_setting、pg_class 与 pg_namespace（非系统表 reloptions）、pg_stat_database（stats_reset）、version()、pg_postmaster_start_time()、pg_is_in_recovery()
+    - 后续登录快速比对已缓存的环境档案是否失效：版本、重启、参数、表存储选项或统计均未变化时直接复用缓存，减少重复巡检开销。在 postgres 库执行。只读
   env.os_runtime:
     - 操作系统层运行状态指标（CPU、负载、IOWAIT、物理内存等）
     - dbe_perf.os_runtime（name、value）

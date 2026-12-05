@@ -5,6 +5,7 @@ import { resolve } from "node:path"
 const GUARD = "/opt/agent/toolscope.py"
 const PYTHON = "/usr/local/bin/python3"
 const BRANCH_MS = 25_000
+const DEFAULT_MAX_STEPS = 3
 const READ = new Set(["read", "glob", "grep", "list", "ls"])
 const WRITE = new Set(["write", "edit", "multiedit"])
 
@@ -21,6 +22,8 @@ export const GsdbToolScope = async ({ client, directory }) => {
   const timers = new Map()
   const configured = Number(process.env.GSDB_BRANCH_TIMEOUT_SECONDS)
   const limit = configured > 0 ? Math.min(BRANCH_MS, configured * 1000) : BRANCH_MS
+  const cfgSteps = Number(process.env.GSDB_BRANCH_MAX_STEPS)
+  const maxSteps = Number.isInteger(cfgSteps) && cfgSteps > 0 ? cfgSteps : DEFAULT_MAX_STEPS
 
   function clear(id) {
     clearTimeout(timers.get(id)?.timer)
@@ -31,7 +34,7 @@ export const GsdbToolScope = async ({ client, directory }) => {
     if (timers.has(id)) return
     if (!Number.isFinite(created)) throw new Error("子会话缺少创建时间")
     const until = Math.min(Date.now(), created) + limit
-    const branch = { until, timer: undefined }
+    const branch = { until, steps: 0, timer: undefined }
     async function abort() {
       try {
         const result = await client.session.abort({ path: { id }, query: { directory } })
@@ -64,7 +67,13 @@ export const GsdbToolScope = async ({ client, directory }) => {
     },
     "tool.execute.before": async ({ tool, sessionID }, { args }) => {
       const branch = timers.get(sessionID)
-      if (branch && Date.now() >= branch.until) throw new Error("该分支已到查证截止时间")
+      if (branch) {
+        if (Date.now() >= branch.until) throw new Error("该分支已到查证截止时间")
+        if (tool !== "skill") {
+          if (branch.steps >= maxSteps) throw new Error("该分支已达工具调用步数上限")
+          branch.steps += 1
+        }
+      }
       if (tool === "bash" || tool === "shell") {
         const workdir = checkedPath(directory, args.workdir || directory, "read")
         // opencode 保留模型提交的命令；配置中的受信 shell 会在执行时再次校验并展开参数。

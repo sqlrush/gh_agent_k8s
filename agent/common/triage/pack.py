@@ -327,18 +327,38 @@ def _persist_detail(instance_key: str, pack_id: str, payload: Dict[str, Any], de
         return ""
 
 
+def _add_sql_and_change_evidence(add, tm: tmodel.TimeModelSummary, sqls: Sequence[tsql.SqlDeltaItem], chg: Optional[tchanges.ChangesReport]) -> None:
+    biz_sqls = [s for s in sqls if not s.is_maintenance]
+    for top in biz_sqls[:3]:
+        if top.delta_db_ms is None:
+            add("triage.top_sql", "sql", "语句 %s 在榜内累计耗时 %.1f ms，执行 %d 次，平均 %.1f ms；没有对比窗口" %
+                (top.sql_id, top.cur_db_ms, top.cur_calls, top.cur_avg_ms), metric="sql_total_ms", value=top.cur_db_ms, objects=(top.sql_id,))
+            break
+        if top.delta_db_ms > 0:
+            metric = {"calls_surge": "sql_calls_surge", "both": "sql_calls_surge",
+                      "new_sql": "sql_new_load"}.get(top.driver) if tdispatch.sql_needs_check(top) else None
+            add("triage.sql_delta", "sql", "语句 %s：故障窗口与基线的累计耗时 %.1f / %.1f ms，调用 %d / %d 次，单次 %.1f ms / %s；累计增加 %.1f ms，占榜内正增量 %.1f%%" %
+                (top.sql_id, top.cur_db_ms, top.base_db_ms, top.cur_calls, top.base_calls, top.cur_avg_ms,
+                 ("%.1f ms" % top.base_avg_ms) if top.base_calls else "无调用", top.delta_db_ms, top.delta_share_pct),
+                metric=metric or "sql_window_total_ms", value=top.cur_db_ms, baseline=top.base_db_ms,
+                contribution_pct=top.delta_share_pct, objects=(top.sql_id, *_extract_sql_objects(top.query_sample)))
+    if chg and (chg.has_changes or any(src.startswith("change.") for src in chg.measured_sources)
+                or any("change." in note for note in chg.skipped_items)):
+        add("triage.changes", "change", "近 %d 小时：%s%s" % (chg.hours, chg.count_summary(), "，窗口内启动过实例" if chg.restarted_within_window else ""),
+            metric="observed_changes", value=None)
+    if tm.current_db_ms_per_s is not None and tm.baseline_db_ms_per_s is not None:
+        add("triage.time_model", "time_model", "快照窗口数据库总耗时速率 %.2f 毫秒/秒，建档基线 %.2f 毫秒/秒" %
+            (tm.current_db_ms_per_s, tm.baseline_db_ms_per_s), metric="db_ms_per_s", value=tm.current_db_ms_per_s, baseline=tm.baseline_db_ms_per_s)
+
+
 def _build_evidence(
-    tm: tmodel.TimeModelSummary,
-    locks: LockChainSummary,
-    sqls: Sequence[tsql.SqlDeltaItem],
-    chg: Optional[tchanges.ChangesReport],
-    sampled_at: str = "", env_profile=None,
+    tm: tmodel.TimeModelSummary, locks: LockChainSummary, sqls: Sequence[tsql.SqlDeltaItem],
+    chg: Optional[tchanges.ChangesReport], sampled_at: str = "", env_profile=None,
 ) -> Tuple[TriageEvidence, ...]:
     items: List[TriageEvidence] = []
-
-    def add(source: str, category: str, summary: str, **kw: Any) -> None:
-        items.append(TriageEvidence(id="E%d" % (len(items) + 1), source=source, category=category, summary=summary, ts=kw.pop("ts", sampled_at), **kw))
-
+    add = lambda source, category, summary, **kw: items.append(
+        TriageEvidence(id="E%d" % (len(items) + 1), source=source, category=category, summary=summary, ts=kw.pop("ts", sampled_at), **kw)
+    )
     tmodel.add_evidence(add, tm)
     for r0 in locks.root_sessions:
         age_txt = ("，事务已持续 %.1fs" % float(r0["xact_age_s"])) if float(r0.get("xact_age_s") or 0.0) > 0 else ""
@@ -349,43 +369,16 @@ def _build_evidence(
             % (r0["pid"], r0["app_name"] or "-", r0["state"] or "-", age_txt, obj_txt, r0["waiters"], wait_txt,
                "，等待方 " + "、".join(r0["waiter_apps"]) if r0.get("waiter_apps") else "",
                "，持锁方语句 " + r0["query"] if r0.get("query") else ""),
-            metric="root_waiters", value=r0["waiters"],
-            contribution_pct=None,
-            objects=tuple(dict.fromkeys(x for x in (str(r0["pid"]), r0["app_name"] or "lock",
-                                                    r0.get("lock_object") or "", str(r0["sessionid"])) if x)))
+            metric="root_waiters", value=r0["waiters"], contribution_pct=None,
+            objects=tuple(dict.fromkeys(x for x in (str(r0["pid"]), r0["app_name"] or "lock", r0.get("lock_object") or "", str(r0["sessionid"])) if x)))
     if locks.has_cycle:
         add("triage.lock_chain", "lock", "阻塞链检测到环形等待(死锁环),涉及 %d 条阻塞边" % locks.edge_count,
             metric="lock_cycle", value=locks.edge_count, objects=("deadlock",))
-
     if locks.root_sessions:
-        tmodel.add_lock_timeout(add, env_profile)
-    biz_sqls = [s for s in sqls if not s.is_maintenance]
-    for top in biz_sqls[:3]:
-        if top.delta_db_ms is None:
-            add("triage.top_sql", "sql", "语句 %s 在榜内累计耗时 %.1f ms，执行 %d 次，平均 %.1f ms；没有对比窗口" %
-                (top.sql_id, top.cur_db_ms, top.cur_calls, top.cur_avg_ms), metric="sql_total_ms", value=top.cur_db_ms,
-                objects=(top.sql_id,))
-            break
-        if top.delta_db_ms > 0:
-            metric = {"calls_surge": "sql_calls_surge", "both": "sql_calls_surge",
-                      "new_sql": "sql_new_load"}.get(top.driver) if tdispatch.sql_needs_check(top) else None
-            add("triage.sql_delta", "sql", "语句 %s：故障窗口与基线的累计耗时 %.1f / %.1f ms，"
-                "调用 %d / %d 次，单次 %.1f ms / %s；累计增加 %.1f ms，占榜内正增量 %.1f%%" %
-                (top.sql_id, top.cur_db_ms, top.base_db_ms, top.cur_calls, top.base_calls, top.cur_avg_ms,
-                 ("%.1f ms" % top.base_avg_ms) if top.base_calls else "无调用", top.delta_db_ms, top.delta_share_pct),
-                metric=metric or "sql_window_total_ms", value=top.cur_db_ms,
-                baseline=top.base_db_ms, contribution_pct=top.delta_share_pct,
-                objects=(top.sql_id, *_extract_sql_objects(top.query_sample)))
-
-    if chg and (chg.has_changes or any(src.startswith("change.") for src in chg.measured_sources)
-                or any("change." in note for note in chg.skipped_items)):
-        add("triage.changes", "change",
-            "近 %d 小时：%s%s" % (chg.hours, chg.count_summary(), "，窗口内启动过实例" if chg.restarted_within_window else ""),
-            metric="observed_changes", value=None)
-    if tm.current_db_ms_per_s is not None and tm.baseline_db_ms_per_s is not None:
-        add("triage.time_model", "time_model", "快照窗口数据库总耗时速率 %.2f 毫秒/秒，建档基线 %.2f 毫秒/秒" %
-            (tm.current_db_ms_per_s, tm.baseline_db_ms_per_s),
-            metric="db_ms_per_s", value=tm.current_db_ms_per_s, baseline=tm.baseline_db_ms_per_s)
+        tmodel.add_lock_timeout(add, env_profile, include_statement_timeout=True)
+    elif any(not s.is_maintenance for s in sqls):
+        tmodel.add_statement_timeout(add, env_profile)
+    _add_sql_and_change_evidence(add, tm, sqls, chg)
     return tuple(items)
 
 

@@ -102,13 +102,21 @@ _CLAUSE = re.compile(r"[，,（）()—]|但(?:是)?|而是|\b(?:but|instead|the
 _NAME = re.compile(r"(?<![a-z0-9_./])(%s)(?![a-z0-9_]|\.[a-z_])" %
                    "|".join(sorted(map(re.escape, KNOWN), key=len, reverse=True)), re.I | re.ASCII)
 # 显式调参命令中的任意 snake_case 参数名(覆盖 50 项 NOT_ADVISED 之外的数百个内核参数)
-_SET_CONFIG_CALL = re.compile(r"\b(?:pg_catalog\.)?set_config\s*\([^)]*\)", re.I | re.ASCII)
+_SET_CONFIG_CALL = re.compile(r"\b(?:pg_catalog\.)?set_config\s*\([^;)]*\)", re.I | re.ASCII)
+_MULTILINE_GUC_CMD = re.compile(
+    r"\b(?:pg_catalog\.)?set_config\s*\([^;)]*\)|\bALTER\s+SYSTEM\s+SET\s+[^;]+",
+    re.I | re.ASCII,
+)
 _CMD_GUC_PATTERNS = (
     re.compile(r"\bgs_guc\b[^\n;]*?-c\s*['\"]?([a-z][a-z0-9_.]*)\s*=", re.I | re.ASCII),
     re.compile(r"\b(?:ALTER\s+SYSTEM\s+)?SET\s+(?:(?:SESSION|LOCAL)\s+)?"
                r'["\x60]?([a-z][a-z0-9_.]*)["\x60]?\s*(?:=|TO\b)\s*(?=\S)', re.I | re.ASCII),
-    re.compile(r"\b(?:pg_catalog\.)?set_config\s*\(\s*(?:E?'|\$\$|[\"'\x60])([a-z][a-z0-9_.]*)(?:'|\$\$|[\"'\x60])\s*,",
-               re.I | re.ASCII),
+    re.compile(
+        r"\b(?:pg_catalog\.)?set_config\s*\(\s*"
+        r"(?:(?P<dq>\$[a-z0-9_]*\$)(?P<p1>[a-z][a-z0-9_.]*)(?P=dq)"
+        r"|(?:E?'|[\"'\x60])(?P<p2>[a-z][a-z0-9_.]*)[\"'\x60])\s*,",
+        re.I | re.ASCII,
+    ),
 )
 # 常见内核 GUC 前后缀模式:当中文调参句中出现清单外内核参数(如 enable_double_write / wal_level)时同样捕获
 _GUC_PREFIXES = (
@@ -189,7 +197,8 @@ def _recommended_names(clause: str):
     commands = [m for pat in _CMD_GUC_PATTERNS for m in pat.finditer(clause)]
     for command in commands:
         if _positive_change(clause, command):
-            yield command[1].lower()
+            gd = command.groupdict()
+            yield (gd.get("p1") or gd.get("p2") or command[1]).lower()
     # 命令中的 SET 已按整条命令的起点核验，避免把被禁止的命令再读成自然语言建议。
     verbs = [v for v in _ADVICE.finditer(clause) if not any(c.start() <= v.start() < c.end() for c in commands)]
     if not verbs:
@@ -213,8 +222,9 @@ def recommendations(text: str) -> List[Tuple[str, str]]:
     一句里同时有参数名(已知清单或显式调参命令/内核参数名)与修改动词才算建议;
     真正禁止调参的否定句不算,但「不用重启即可调大 X」这类正向建议不会被误豁免。
     """
+    normalized = _MULTILINE_GUC_CMD.sub(lambda m: re.sub(r"\s*\n\s*", " ", m.group(0)), text)
     out: List[Tuple[str, str]] = []
-    for m in _SENTENCE.finditer(text):
+    for m in _SENTENCE.finditer(normalized):
         sentence = m.group().strip()
         names = dict.fromkeys(name for clause in _split_clauses(sentence) for name in _recommended_names(clause))
         out.extend((name, sentence) for name in names)

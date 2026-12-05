@@ -32,8 +32,8 @@ sql: |
         LEFT JOIN snapshot.snap_summary_statement b
           ON b.snapshot_id = {{cur_b}}
          AND b.snap_unique_sql_id = e.snap_unique_sql_id
-         AND b.snap_user_name = e.snap_user_name
-         AND COALESCE(b.snap_node_name, '') = COALESCE(e.snap_node_name, '')
+         AND b.snap_user_name IS NOT DISTINCT FROM e.snap_user_name
+         AND b.snap_node_name IS NOT DISTINCT FROM e.snap_node_name
        WHERE e.snapshot_id = {{cur_e}}
        GROUP BY e.snap_unique_sql_id
   ), base AS (
@@ -44,8 +44,8 @@ sql: |
         LEFT JOIN snapshot.snap_summary_statement b
           ON b.snapshot_id = {{base_b}}
          AND b.snap_unique_sql_id = e.snap_unique_sql_id
-         AND b.snap_user_name = e.snap_user_name
-         AND COALESCE(b.snap_node_name, '') = COALESCE(e.snap_node_name, '')
+         AND b.snap_user_name IS NOT DISTINCT FROM e.snap_user_name
+         AND b.snap_node_name IS NOT DISTINCT FROM e.snap_node_name
        WHERE e.snapshot_id = {{base_e}}
        GROUP BY e.snap_unique_sql_id
   )

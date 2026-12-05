@@ -453,9 +453,12 @@ class KbSession:
 
     def _apply_env_weights(self, by_kind: Dict[str, List[Tuple[float, spg.Hit]]],
                            th: Any, env_ctx: EnvQueryContext) -> Dict[str, List[Tuple[float, spg.Hit]]]:
-        """先按原始分数过门槛,再叠加环境感知倍率并重排(防止低分噪声借乘子越过门槛)。"""
+        """先按原始分数过门槛并剔除版本不适用条目,再叠加环境感知倍率并重排。"""
+        from . import versions as kbversions
         floors = {"rule": th.clause, "case": th.case}
         today = datetime.date.today().isoformat()
+        prof = self.profile()
+        pmeta = {**(dict(prof.meta) if prof is not None else {}), **(env_ctx.profile_meta() or {})}
         weighted: Dict[str, List[Tuple[float, spg.Hit]]] = {}
         for kind, items in by_kind.items():
             floor = floors.get(kind, th.chunk)
@@ -464,6 +467,8 @@ class KbSession:
                 if base_score < floor:
                     continue
                 meta = hit.meta or {}
+                if kind in ("case", "rule") and pmeta and kbversions.judge(dict(meta), pmeta).state == kbversions.NOT_APPLICABLE:
+                    continue
                 w_score = kbenv.score_hit(base_score, hit.kind, meta, env_ctx,
                                           is_docset=bool(meta.get("docset")), today=today)
                 rows.append((w_score, hit))

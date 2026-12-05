@@ -27,7 +27,7 @@ UPDATE grmp.script_config
        COALESCE(e.snap_context, b.snap_context, '''')::text AS context
   FROM (SELECT snap_node_name, snap_name, snap_setting, snap_unit, snap_context FROM snapshot.snap_global_config_settings WHERE snapshot_id = {{begin_snap}}) b
   FULL OUTER JOIN (SELECT snap_node_name, snap_name, snap_setting, snap_unit, snap_context FROM snapshot.snap_global_config_settings WHERE snapshot_id = {{end_snap}}) e
-    ON b.snap_name = e.snap_name AND COALESCE(b.snap_node_name, '''') = COALESCE(e.snap_node_name, '''')
+    ON b.snap_name = e.snap_name AND b.snap_node_name IS NOT DISTINCT FROM e.snap_node_name
  WHERE b.snap_setting IS DISTINCT FROM e.snap_setting
  ORDER BY param_name
  LIMIT 200;
@@ -40,20 +40,22 @@ UPDATE grmp.script_config
 
 UPDATE grmp.script_config
    SET script_content   = 'SELECT o.object_type::text AS object_type,
-       COALESCE(n1.nspname::text, n2.nspname::text, '''') AS schema_name,
-       COALESCE(c.relname::text, p.proname::text, o.object_oid::text) AS object_name,
-       COALESCE(r.rolname::text, '''') AS creator,
+       COALESCE(n1.nspname::text, n2.nspname::text, n3.nspname::text, ''-'') AS schema_name,
+       COALESCE(c.relname::text, p.proname::text, pkg.pkgname::text, o.object_oid::text) AS object_name,
+       COALESCE(r.rolname::text, ''-'') AS creator,
        COALESCE(to_char(o.ctime, ''YYYY-MM-DD HH24:MI:SS''), '''') AS ctime,
        COALESCE(to_char(o.mtime, ''YYYY-MM-DD HH24:MI:SS''), '''') AS mtime
   FROM pg_catalog.pg_object o
-  LEFT JOIN pg_class c ON c.oid = o.object_oid
+  LEFT JOIN pg_class c ON c.oid = o.object_oid AND o.object_type NOT IN (''P'', ''S'', ''B'')
   LEFT JOIN pg_namespace n1 ON n1.oid = c.relnamespace
-  LEFT JOIN pg_proc p ON p.oid = o.object_oid
+  LEFT JOIN pg_proc p ON p.oid = o.object_oid AND o.object_type = ''P''
   LEFT JOIN pg_namespace n2 ON n2.oid = p.pronamespace
+  LEFT JOIN pg_catalog.gs_package pkg ON pkg.oid = o.object_oid AND o.object_type IN (''S'', ''B'')
+  LEFT JOIN pg_namespace n3 ON n3.oid = pkg.pkgnamespace
   LEFT JOIN pg_roles r ON r.oid = o.creator
  WHERE (o.ctime >= clock_timestamp() - (interval ''1 hour'' * {{hours}}) OR o.mtime >= clock_timestamp() - (interval ''1 hour'' * {{hours}}))
-   AND COALESCE(n1.nspname::text, n2.nspname::text, ''<unknown>'') NOT IN (''pg_catalog'',''information_schema'',''dbe_perf'',''snapshot'',''sys'',''pkg_service'',''cstore'',''db4ai'',''dbe_pldebugger'',''dbe_pldeveloper'',''pkg_util'',''blockchain'',''sqladvisor'',''dbe_sql_util'')
-   AND COALESCE(n1.nspname::text, n2.nspname::text, ''<unknown>'') NOT LIKE ''pg_toast%''
+   AND COALESCE(n1.nspname::text, n2.nspname::text, n3.nspname::text, ''<unknown>'') NOT IN (''pg_catalog'',''information_schema'',''dbe_perf'',''snapshot'',''sys'',''pkg_service'',''cstore'',''db4ai'',''dbe_pldebugger'',''dbe_pldeveloper'',''pkg_util'',''blockchain'',''sqladvisor'',''dbe_sql_util'')
+   AND COALESCE(n1.nspname::text, n2.nspname::text, n3.nspname::text, ''<unknown>'') NOT LIKE ''pg_toast%''
  ORDER BY GREATEST(COALESCE(o.mtime, o.ctime), COALESCE(o.ctime, o.mtime)) DESC
  LIMIT {{limit}};
 ',
@@ -130,8 +132,8 @@ UPDATE grmp.script_config
       LEFT JOIN snapshot.snap_summary_statement b
         ON b.snapshot_id = {{cur_b}}
        AND b.snap_unique_sql_id = e.snap_unique_sql_id
-       AND b.snap_user_name = e.snap_user_name
-       AND COALESCE(b.snap_node_name, '''') = COALESCE(e.snap_node_name, '''')
+       AND b.snap_user_name IS NOT DISTINCT FROM e.snap_user_name
+       AND b.snap_node_name IS NOT DISTINCT FROM e.snap_node_name
      WHERE e.snapshot_id = {{cur_e}}
      GROUP BY e.snap_unique_sql_id
 ), base AS (
@@ -142,8 +144,8 @@ UPDATE grmp.script_config
       LEFT JOIN snapshot.snap_summary_statement b
         ON b.snapshot_id = {{base_b}}
        AND b.snap_unique_sql_id = e.snap_unique_sql_id
-       AND b.snap_user_name = e.snap_user_name
-       AND COALESCE(b.snap_node_name, '''') = COALESCE(e.snap_node_name, '''')
+       AND b.snap_user_name IS NOT DISTINCT FROM e.snap_user_name
+       AND b.snap_node_name IS NOT DISTINCT FROM e.snap_node_name
      WHERE e.snapshot_id = {{base_e}}
      GROUP BY e.snap_unique_sql_id
 )
@@ -177,8 +179,14 @@ UPDATE grmp.script_config
   SELECT unique_query_id, db_time, cpu_time, lock_wait_time, start_time, query,
          md5(regexp_replace(
                regexp_replace(
-                 regexp_replace(nullif(trim(query_plan), ''''), ''''''(''''''''|[^''''])*'''''', ''?'', ''g''),
-                 ''\((cost|actual)[^)]*\)'', '''', ''g''),
+                 regexp_replace(
+                   regexp_replace(
+                     regexp_replace(
+                       regexp_replace(nullif(trim(query_plan), ''''), ''''''(''''''''|[^''''])*'''''', ''?'', ''g''),
+                       ''\((cost|actual)[^)]*\)'', '''', ''g''),
+                     ''"([0-9]+)"'', ''"id_\1"'', ''g''),
+                   ''([[:alnum:]_])-([[:alnum:]_])'', ''\1_\2'', ''g''),
+                 ''([[:alnum:]_])-([[:alnum:]_])'', ''\1_\2'', ''g''),
                ''\m[0-9]+(\.[0-9]+)?\M'', ''#'', ''g'')) AS plan_sig
     FROM dbe_perf.statement_history
    WHERE start_time >= ''{{begin_time}}''::timestamptz
@@ -277,7 +285,7 @@ UPDATE grmp.script_config
        (SELECT count(*) FROM pg_locks l WHERE l.pid = a.pid AND l.granted)::bigint AS held_locks,
        (SELECT count(*) FROM pg_locks l WHERE l.pid = a.pid AND l.granted AND l.mode NOT IN (''AccessShareLock'',''RowShareLock''))::bigint AS write_locks,
        (SELECT count(*) FROM pg_thread_wait_status w WHERE w.block_sessionid = a.sessionid)::bigint AS direct_waiters,
-       COALESCE((SELECT max(m.used_mem) FROM dbe_perf.session_memory m WHERE m.sessid = a.sessionid::text OR m.sessid LIKE concat(''%.'', a.sessionid::text)), 0)::bigint AS used_mem_mb,
+       (SELECT max(m.used_mem) FROM dbe_perf.session_memory m WHERE m.sessid = a.sessionid::text OR m.sessid LIKE concat(''%.'', a.sessionid::text))::bigint AS used_mem_mb,
        substr(COALESCE(a.query, ''''), 1, 160) AS query_sample
   FROM pg_stat_activity a
  WHERE a.pid = {{pid}} OR a.sessionid = {{pid}}
@@ -345,27 +353,45 @@ UPDATE grmp.script_config
  WHERE script_name = 'env.app_connections';
 
 UPDATE grmp.script_config
-   SET script_content   = 'SELECT version() AS version,
+   SET script_content   = 'WITH guc_part AS (
+    SELECT string_agg(concat(name::text, ''='', COALESCE(reset_val, '''')), ''|'' ORDER BY name::text) AS val
+      FROM pg_settings
+     WHERE reset_val IS DISTINCT FROM boot_val
+       AND source NOT IN (''client'', ''override'')
+       AND name::text NOT IN (''application_name'', ''client_encoding'', ''DateStyle'', ''TimeZone'',
+                              ''lc_messages'', ''lc_monetary'', ''lc_numeric'', ''lc_time'')
+),
+role_part AS (
+    SELECT string_agg(concat(setdatabase::text, '':'', setrole::text, ''='', COALESCE(array_to_string(setconfig, '',''), '''')), ''|'' ORDER BY setdatabase, setrole) AS val
+      FROM pg_db_role_setting
+),
+rel_part AS (
+    SELECT string_agg(concat(n.nspname::text, ''.'', c.relname::text, ''='', array_to_string(c.reloptions, '','')), ''|'' ORDER BY n.nspname::text, c.relname::text) AS val
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.reloptions IS NOT NULL
+       AND n.nspname::text NOT IN (''pg_catalog'', ''information_schema'', ''dbe_perf'', ''snapshot'')
+       AND n.nspname::text NOT LIKE ''pg_toast%''
+),
+stat_part AS (
+    SELECT to_char(max(stats_reset), ''YYYY-MM-DD HH24:MI:SS'') AS val
+      FROM pg_stat_database
+     WHERE datname::text NOT IN (''template0'', ''template1'')
+)
+SELECT version()::text AS version,
        to_char(pg_postmaster_start_time(), ''YYYY-MM-DD HH24:MI:SS'') AS start_time,
        CASE WHEN pg_is_in_recovery() THEN 1 ELSE 0 END AS in_recovery,
        (SELECT count(*) FROM pg_settings
          WHERE reset_val IS DISTINCT FROM boot_val
            AND source NOT IN (''client'', ''override'')
-           AND name NOT IN (''application_name'', ''client_encoding'', ''DateStyle'', ''TimeZone'',
-                            ''lc_messages'', ''lc_monetary'', ''lc_numeric'', ''lc_time'')) AS nondefault_guc_cnt,
+           AND name::text NOT IN (''application_name'', ''client_encoding'', ''DateStyle'', ''TimeZone'',
+                                  ''lc_messages'', ''lc_monetary'', ''lc_numeric'', ''lc_time''))::bigint AS nondefault_guc_cnt,
        md5(concat(
-           COALESCE((SELECT string_agg(concat(name, ''='', COALESCE(reset_val, '''')), ''|'' ORDER BY name)
-                       FROM pg_settings
-                      WHERE reset_val IS DISTINCT FROM boot_val
-                        AND source NOT IN (''client'', ''override'')
-                        AND name NOT IN (''application_name'', ''client_encoding'', ''DateStyle'', ''TimeZone'',
-                                         ''lc_messages'', ''lc_monetary'', ''lc_numeric'', ''lc_time'')), ''EMPTY''),
-           ''#'',
-           COALESCE((SELECT string_agg(concat(setdatabase::text, '':'', setrole::text, ''='', COALESCE(array_to_string(setconfig, '',''), '''')), ''|'' ORDER BY setdatabase, setrole)
-                       FROM pg_db_role_setting), ''EMPTY'')
-       )) AS guc_md5,
-       COALESCE((SELECT to_char(max(stats_reset), ''YYYY-MM-DD HH24:MI:SS'')
-                   FROM pg_stat_database WHERE datname NOT IN (''template0'', ''template1'')), '''') AS stats_reset;
+           COALESCE((SELECT val FROM guc_part), ''EMPTY''), ''#'',
+           COALESCE((SELECT val FROM role_part), ''EMPTY''), ''#'',
+           COALESCE((SELECT val FROM rel_part), ''EMPTY'')
+       ))::text AS guc_md5,
+       COALESCE((SELECT val FROM stat_part), '''')::text AS stats_reset;
 ',
        database_type    = 'postgres',
        parameter_config = '[]',
@@ -416,19 +442,21 @@ UPDATE grmp.script_config
  WHERE script_name = 'env.os_runtime';
 
 UPDATE grmp.script_config
-   SET script_content   = 'SELECT job_id,
-       COALESCE(job_name::text, '''') AS job_name,
-       COALESCE(dbname::text, '''') AS dbname,
-       COALESCE(log_user::text, '''') AS log_user,
-       COALESCE(job_status::text, '''') AS job_status,
-       CASE WHEN enable IS TRUE OR (enable IS NULL AND COALESCE(job_status::text, '''') <> ''d'') THEN 1 ELSE 0 END AS is_enabled,
-       COALESCE(interval::text, '''') AS interval_expr,
-       COALESCE(to_char(last_start_date, ''YYYY-MM-DD HH24:MI:SS''), '''') AS last_start,
-       COALESCE(to_char(last_end_date, ''YYYY-MM-DD HH24:MI:SS''), '''') AS last_end,
-       COALESCE(to_char(next_run_date, ''YYYY-MM-DD HH24:MI:SS''), '''') AS next_run,
-       COALESCE(failure_count, 0)::bigint AS failure_count
-  FROM pg_catalog.pg_job
- ORDER BY job_id
+   SET script_content   = 'SELECT j.job_id,
+       COALESCE(row_to_json(j)->>''job_name'', '''') AS job_name,
+       COALESCE(j.dbname::text, '''') AS dbname,
+       COALESCE(j.log_user::text, '''') AS log_user,
+       COALESCE(j.job_status::text, '''') AS job_status,
+       CASE WHEN (row_to_json(j)->>''enable'') IN (''true'', ''t'')
+              OR ((row_to_json(j)->>''enable'') IS NULL AND COALESCE(j.job_status::text, '''') <> ''d'')
+            THEN 1 ELSE 0 END AS is_enabled,
+       COALESCE(j.interval::text, '''') AS interval_expr,
+       COALESCE(to_char(j.last_start_date, ''YYYY-MM-DD HH24:MI:SS''), '''') AS last_start,
+       COALESCE(to_char(j.last_end_date, ''YYYY-MM-DD HH24:MI:SS''), '''') AS last_end,
+       COALESCE(to_char(j.next_run_date, ''YYYY-MM-DD HH24:MI:SS''), '''') AS next_run,
+       COALESCE(j.failure_count, 0)::bigint AS failure_count
+  FROM pg_catalog.pg_job j
+ ORDER BY j.job_id
  LIMIT {{limit}};
 ',
        database_type    = 'postgres',
@@ -438,23 +466,32 @@ UPDATE grmp.script_config
  WHERE script_name = 'env.scheduled_jobs';
 
 UPDATE grmp.script_config
-   SET script_content   = 'WITH cand AS (
+   SET script_content   = 'WITH base AS (
     SELECT c.oid,
            n.nspname::text AS schema_name,
            c.relname::text AS table_name,
            c.reltuples::bigint AS est_rows,
-           CASE WHEN c.parttype = ''p''
-                THEN COALESCE((SELECT sum(p.relpages) FROM pg_partition p WHERE p.parentid = c.oid), 0)::bigint
+           CASE WHEN c.parttype IN (''p'', ''s'')
+                THEN COALESCE((
+                  SELECT sum(p.relpages) FROM pg_partition p
+                   WHERE p.parentid = c.oid
+                      OR p.parentid IN (SELECT p1.oid FROM pg_partition p1 WHERE p1.parentid = c.oid)
+                ), 0)::bigint
                 ELSE c.relpages::bigint END AS relpages,
+           (COALESCE(st.n_live_tup, 0) + COALESCE(st.n_dead_tup, 0) + COALESCE(st.n_tup_ins, 0))::bigint AS stat_tups,
+           CASE WHEN c.parttype IN (''p'', ''s'') THEN pg_total_relation_size(c.oid)::bigint ELSE 0::bigint END AS part_bytes,
            COALESCE(array_to_string(c.reloptions, '',''), '''') AS reloptions
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
+      LEFT JOIN pg_stat_user_tables st ON st.relid = c.oid
      WHERE c.relkind IN (''r'', ''p'')
        AND n.nspname NOT IN (''pg_catalog'',''information_schema'',''dbe_perf'',''snapshot'',''sys'',''pkg_service'',''cstore'',''db4ai'',''dbe_pldebugger'',''dbe_pldeveloper'',''pkg_util'',''blockchain'',''sqladvisor'',''dbe_sql_util'')
        AND n.nspname NOT LIKE ''pg_toast%''
-     ORDER BY CASE WHEN c.parttype = ''p''
-                   THEN COALESCE((SELECT sum(p.relpages) FROM pg_partition p WHERE p.parentid = c.oid), 0)
-                   ELSE c.relpages END DESC
+),
+cand AS (
+    SELECT oid, schema_name, table_name, est_rows, relpages, reloptions
+      FROM base
+     ORDER BY GREATEST(relpages * 8192, COALESCE(est_rows, 0) * 128, stat_tups * 128, part_bytes) DESC
      LIMIT GREATEST({{limit}} * 3, 50)
 )
 SELECT cand.schema_name,
@@ -554,16 +591,16 @@ UPDATE grmp.script_config
    SET script_content   = 'SELECT s.snapshot_id,
        to_char(s.start_ts, ''YYYY-MM-DD HH24:MI:SS'') AS start_ts,
        to_char(s.end_ts, ''YYYY-MM-DD HH24:MI:SS'') AS end_ts,
-       COALESCE(max(CASE WHEN t.snap_stat_name = ''DB_TIME'' THEN t.snap_value END), 0)::bigint AS db_time,
-       COALESCE(max(CASE WHEN t.snap_stat_name = ''CPU_TIME'' THEN t.snap_value END), 0)::bigint AS cpu_time,
-       COALESCE(max(CASE WHEN t.snap_stat_name = ''DATA_IO_TIME'' THEN t.snap_value END), 0)::bigint AS data_io_time,
-       COALESCE(max(CASE WHEN t.snap_stat_name = ''NET_SEND_TIME'' THEN t.snap_value END), 0)::bigint AS net_send_time,
-       COALESCE(d.xact_commit, 0)::bigint AS xact_commit,
-       COALESCE(d.xact_rollback, 0)::bigint AS xact_rollback,
-       COALESCE(d.blks_read, 0)::bigint AS blks_read,
-       COALESCE(d.blks_hit, 0)::bigint AS blks_hit,
-       COALESCE(d.temp_bytes, 0)::bigint AS temp_bytes,
-       COALESCE(d.deadlocks, 0)::bigint AS deadlocks
+       max(CASE WHEN t.snap_stat_name = ''DB_TIME'' THEN t.snap_value END)::bigint AS db_time,
+       max(CASE WHEN t.snap_stat_name = ''CPU_TIME'' THEN t.snap_value END)::bigint AS cpu_time,
+       max(CASE WHEN t.snap_stat_name = ''DATA_IO_TIME'' THEN t.snap_value END)::bigint AS data_io_time,
+       max(CASE WHEN t.snap_stat_name = ''NET_SEND_TIME'' THEN t.snap_value END)::bigint AS net_send_time,
+       d.xact_commit::bigint AS xact_commit,
+       d.xact_rollback::bigint AS xact_rollback,
+       d.blks_read::bigint AS blks_read,
+       d.blks_hit::bigint AS blks_hit,
+       d.temp_bytes::bigint AS temp_bytes,
+       d.deadlocks::bigint AS deadlocks
   FROM snapshot.snapshot s
   LEFT JOIN snapshot.snap_global_instance_time t
     ON t.snapshot_id = s.snapshot_id AND t.snapshot_id BETWEEN {{begin_snap}} AND {{end_snap}}
@@ -2945,7 +2982,7 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
        COALESCE(e.snap_context, b.snap_context, '''')::text AS context
   FROM (SELECT snap_node_name, snap_name, snap_setting, snap_unit, snap_context FROM snapshot.snap_global_config_settings WHERE snapshot_id = {{begin_snap}}) b
   FULL OUTER JOIN (SELECT snap_node_name, snap_name, snap_setting, snap_unit, snap_context FROM snapshot.snap_global_config_settings WHERE snapshot_id = {{end_snap}}) e
-    ON b.snap_name = e.snap_name AND COALESCE(b.snap_node_name, '''') = COALESCE(e.snap_node_name, '''')
+    ON b.snap_name = e.snap_name AND b.snap_node_name IS NOT DISTINCT FROM e.snap_node_name
  WHERE b.snap_setting IS DISTINCT FROM e.snap_setting
  ORDER BY param_name
  LIMIT 200;
@@ -2953,20 +2990,22 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
 
 -- [change.recent_ddl]
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'change.recent_ddl', 'appbusiness', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT o.object_type::text AS object_type,
-       COALESCE(n1.nspname::text, n2.nspname::text, '''') AS schema_name,
-       COALESCE(c.relname::text, p.proname::text, o.object_oid::text) AS object_name,
-       COALESCE(r.rolname::text, '''') AS creator,
+       COALESCE(n1.nspname::text, n2.nspname::text, n3.nspname::text, ''-'') AS schema_name,
+       COALESCE(c.relname::text, p.proname::text, pkg.pkgname::text, o.object_oid::text) AS object_name,
+       COALESCE(r.rolname::text, ''-'') AS creator,
        COALESCE(to_char(o.ctime, ''YYYY-MM-DD HH24:MI:SS''), '''') AS ctime,
        COALESCE(to_char(o.mtime, ''YYYY-MM-DD HH24:MI:SS''), '''') AS mtime
   FROM pg_catalog.pg_object o
-  LEFT JOIN pg_class c ON c.oid = o.object_oid
+  LEFT JOIN pg_class c ON c.oid = o.object_oid AND o.object_type NOT IN (''P'', ''S'', ''B'')
   LEFT JOIN pg_namespace n1 ON n1.oid = c.relnamespace
-  LEFT JOIN pg_proc p ON p.oid = o.object_oid
+  LEFT JOIN pg_proc p ON p.oid = o.object_oid AND o.object_type = ''P''
   LEFT JOIN pg_namespace n2 ON n2.oid = p.pronamespace
+  LEFT JOIN pg_catalog.gs_package pkg ON pkg.oid = o.object_oid AND o.object_type IN (''S'', ''B'')
+  LEFT JOIN pg_namespace n3 ON n3.oid = pkg.pkgnamespace
   LEFT JOIN pg_roles r ON r.oid = o.creator
  WHERE (o.ctime >= clock_timestamp() - (interval ''1 hour'' * {{hours}}) OR o.mtime >= clock_timestamp() - (interval ''1 hour'' * {{hours}}))
-   AND COALESCE(n1.nspname::text, n2.nspname::text, ''<unknown>'') NOT IN (''pg_catalog'',''information_schema'',''dbe_perf'',''snapshot'',''sys'',''pkg_service'',''cstore'',''db4ai'',''dbe_pldebugger'',''dbe_pldeveloper'',''pkg_util'',''blockchain'',''sqladvisor'',''dbe_sql_util'')
-   AND COALESCE(n1.nspname::text, n2.nspname::text, ''<unknown>'') NOT LIKE ''pg_toast%''
+   AND COALESCE(n1.nspname::text, n2.nspname::text, n3.nspname::text, ''<unknown>'') NOT IN (''pg_catalog'',''information_schema'',''dbe_perf'',''snapshot'',''sys'',''pkg_service'',''cstore'',''db4ai'',''dbe_pldebugger'',''dbe_pldeveloper'',''pkg_util'',''blockchain'',''sqladvisor'',''dbe_sql_util'')
+   AND COALESCE(n1.nspname::text, n2.nspname::text, n3.nspname::text, ''<unknown>'') NOT LIKE ''pg_toast%''
  ORDER BY GREATEST(COALESCE(o.mtime, o.ctime), COALESCE(o.ctime, o.mtime)) DESC
  LIMIT {{limit}};
 ', '[{"key":"dbName","value":"","type":"String","autoAcquire":false},{"key":"hours","value":"","type":"INTEGER","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
@@ -3028,8 +3067,8 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
       LEFT JOIN snapshot.snap_summary_statement b
         ON b.snapshot_id = {{cur_b}}
        AND b.snap_unique_sql_id = e.snap_unique_sql_id
-       AND b.snap_user_name = e.snap_user_name
-       AND COALESCE(b.snap_node_name, '''') = COALESCE(e.snap_node_name, '''')
+       AND b.snap_user_name IS NOT DISTINCT FROM e.snap_user_name
+       AND b.snap_node_name IS NOT DISTINCT FROM e.snap_node_name
      WHERE e.snapshot_id = {{cur_e}}
      GROUP BY e.snap_unique_sql_id
 ), base AS (
@@ -3040,8 +3079,8 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
       LEFT JOIN snapshot.snap_summary_statement b
         ON b.snapshot_id = {{base_b}}
        AND b.snap_unique_sql_id = e.snap_unique_sql_id
-       AND b.snap_user_name = e.snap_user_name
-       AND COALESCE(b.snap_node_name, '''') = COALESCE(e.snap_node_name, '''')
+       AND b.snap_user_name IS NOT DISTINCT FROM e.snap_user_name
+       AND b.snap_node_name IS NOT DISTINCT FROM e.snap_node_name
      WHERE e.snapshot_id = {{base_e}}
      GROUP BY e.snap_unique_sql_id
 )
@@ -3070,8 +3109,14 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
   SELECT unique_query_id, db_time, cpu_time, lock_wait_time, start_time, query,
          md5(regexp_replace(
                regexp_replace(
-                 regexp_replace(nullif(trim(query_plan), ''''), ''''''(''''''''|[^''''])*'''''', ''?'', ''g''),
-                 ''\((cost|actual)[^)]*\)'', '''', ''g''),
+                 regexp_replace(
+                   regexp_replace(
+                     regexp_replace(
+                       regexp_replace(nullif(trim(query_plan), ''''), ''''''(''''''''|[^''''])*'''''', ''?'', ''g''),
+                       ''\((cost|actual)[^)]*\)'', '''', ''g''),
+                     ''"([0-9]+)"'', ''"id_\1"'', ''g''),
+                   ''([[:alnum:]_])-([[:alnum:]_])'', ''\1_\2'', ''g''),
+                 ''([[:alnum:]_])-([[:alnum:]_])'', ''\1_\2'', ''g''),
                ''\m[0-9]+(\.[0-9]+)?\M'', ''#'', ''g'')) AS plan_sig
     FROM dbe_perf.statement_history
    WHERE start_time >= ''{{begin_time}}''::timestamptz
@@ -3155,7 +3200,7 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
        (SELECT count(*) FROM pg_locks l WHERE l.pid = a.pid AND l.granted)::bigint AS held_locks,
        (SELECT count(*) FROM pg_locks l WHERE l.pid = a.pid AND l.granted AND l.mode NOT IN (''AccessShareLock'',''RowShareLock''))::bigint AS write_locks,
        (SELECT count(*) FROM pg_thread_wait_status w WHERE w.block_sessionid = a.sessionid)::bigint AS direct_waiters,
-       COALESCE((SELECT max(m.used_mem) FROM dbe_perf.session_memory m WHERE m.sessid = a.sessionid::text OR m.sessid LIKE concat(''%.'', a.sessionid::text)), 0)::bigint AS used_mem_mb,
+       (SELECT max(m.used_mem) FROM dbe_perf.session_memory m WHERE m.sessid = a.sessionid::text OR m.sessid LIKE concat(''%.'', a.sessionid::text))::bigint AS used_mem_mb,
        substr(COALESCE(a.query, ''''), 1, 160) AS query_sample
   FROM pg_stat_activity a
  WHERE a.pid = {{pid}} OR a.sessionid = {{pid}}
@@ -3208,27 +3253,45 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
 ', '[{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 
 -- [env.fingerprint]
-INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'env.fingerprint', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT version() AS version,
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'env.fingerprint', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'WITH guc_part AS (
+    SELECT string_agg(concat(name::text, ''='', COALESCE(reset_val, '''')), ''|'' ORDER BY name::text) AS val
+      FROM pg_settings
+     WHERE reset_val IS DISTINCT FROM boot_val
+       AND source NOT IN (''client'', ''override'')
+       AND name::text NOT IN (''application_name'', ''client_encoding'', ''DateStyle'', ''TimeZone'',
+                              ''lc_messages'', ''lc_monetary'', ''lc_numeric'', ''lc_time'')
+),
+role_part AS (
+    SELECT string_agg(concat(setdatabase::text, '':'', setrole::text, ''='', COALESCE(array_to_string(setconfig, '',''), '''')), ''|'' ORDER BY setdatabase, setrole) AS val
+      FROM pg_db_role_setting
+),
+rel_part AS (
+    SELECT string_agg(concat(n.nspname::text, ''.'', c.relname::text, ''='', array_to_string(c.reloptions, '','')), ''|'' ORDER BY n.nspname::text, c.relname::text) AS val
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.reloptions IS NOT NULL
+       AND n.nspname::text NOT IN (''pg_catalog'', ''information_schema'', ''dbe_perf'', ''snapshot'')
+       AND n.nspname::text NOT LIKE ''pg_toast%''
+),
+stat_part AS (
+    SELECT to_char(max(stats_reset), ''YYYY-MM-DD HH24:MI:SS'') AS val
+      FROM pg_stat_database
+     WHERE datname::text NOT IN (''template0'', ''template1'')
+)
+SELECT version()::text AS version,
        to_char(pg_postmaster_start_time(), ''YYYY-MM-DD HH24:MI:SS'') AS start_time,
        CASE WHEN pg_is_in_recovery() THEN 1 ELSE 0 END AS in_recovery,
        (SELECT count(*) FROM pg_settings
          WHERE reset_val IS DISTINCT FROM boot_val
            AND source NOT IN (''client'', ''override'')
-           AND name NOT IN (''application_name'', ''client_encoding'', ''DateStyle'', ''TimeZone'',
-                            ''lc_messages'', ''lc_monetary'', ''lc_numeric'', ''lc_time'')) AS nondefault_guc_cnt,
+           AND name::text NOT IN (''application_name'', ''client_encoding'', ''DateStyle'', ''TimeZone'',
+                                  ''lc_messages'', ''lc_monetary'', ''lc_numeric'', ''lc_time''))::bigint AS nondefault_guc_cnt,
        md5(concat(
-           COALESCE((SELECT string_agg(concat(name, ''='', COALESCE(reset_val, '''')), ''|'' ORDER BY name)
-                       FROM pg_settings
-                      WHERE reset_val IS DISTINCT FROM boot_val
-                        AND source NOT IN (''client'', ''override'')
-                        AND name NOT IN (''application_name'', ''client_encoding'', ''DateStyle'', ''TimeZone'',
-                                         ''lc_messages'', ''lc_monetary'', ''lc_numeric'', ''lc_time'')), ''EMPTY''),
-           ''#'',
-           COALESCE((SELECT string_agg(concat(setdatabase::text, '':'', setrole::text, ''='', COALESCE(array_to_string(setconfig, '',''), '''')), ''|'' ORDER BY setdatabase, setrole)
-                       FROM pg_db_role_setting), ''EMPTY'')
-       )) AS guc_md5,
-       COALESCE((SELECT to_char(max(stats_reset), ''YYYY-MM-DD HH24:MI:SS'')
-                   FROM pg_stat_database WHERE datname NOT IN (''template0'', ''template1'')), '''') AS stats_reset;
+           COALESCE((SELECT val FROM guc_part), ''EMPTY''), ''#'',
+           COALESCE((SELECT val FROM role_part), ''EMPTY''), ''#'',
+           COALESCE((SELECT val FROM rel_part), ''EMPTY'')
+       ))::text AS guc_md5,
+       COALESCE((SELECT val FROM stat_part), '''')::text AS stats_reset;
 ', '[]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 
 -- [env.obs_coverage]
@@ -3264,40 +3327,51 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
 ', '[]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 
 -- [env.scheduled_jobs]
-INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'env.scheduled_jobs', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT job_id,
-       COALESCE(job_name::text, '''') AS job_name,
-       COALESCE(dbname::text, '''') AS dbname,
-       COALESCE(log_user::text, '''') AS log_user,
-       COALESCE(job_status::text, '''') AS job_status,
-       CASE WHEN enable IS TRUE OR (enable IS NULL AND COALESCE(job_status::text, '''') <> ''d'') THEN 1 ELSE 0 END AS is_enabled,
-       COALESCE(interval::text, '''') AS interval_expr,
-       COALESCE(to_char(last_start_date, ''YYYY-MM-DD HH24:MI:SS''), '''') AS last_start,
-       COALESCE(to_char(last_end_date, ''YYYY-MM-DD HH24:MI:SS''), '''') AS last_end,
-       COALESCE(to_char(next_run_date, ''YYYY-MM-DD HH24:MI:SS''), '''') AS next_run,
-       COALESCE(failure_count, 0)::bigint AS failure_count
-  FROM pg_catalog.pg_job
- ORDER BY job_id
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'env.scheduled_jobs', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT j.job_id,
+       COALESCE(row_to_json(j)->>''job_name'', '''') AS job_name,
+       COALESCE(j.dbname::text, '''') AS dbname,
+       COALESCE(j.log_user::text, '''') AS log_user,
+       COALESCE(j.job_status::text, '''') AS job_status,
+       CASE WHEN (row_to_json(j)->>''enable'') IN (''true'', ''t'')
+              OR ((row_to_json(j)->>''enable'') IS NULL AND COALESCE(j.job_status::text, '''') <> ''d'')
+            THEN 1 ELSE 0 END AS is_enabled,
+       COALESCE(j.interval::text, '''') AS interval_expr,
+       COALESCE(to_char(j.last_start_date, ''YYYY-MM-DD HH24:MI:SS''), '''') AS last_start,
+       COALESCE(to_char(j.last_end_date, ''YYYY-MM-DD HH24:MI:SS''), '''') AS last_end,
+       COALESCE(to_char(j.next_run_date, ''YYYY-MM-DD HH24:MI:SS''), '''') AS next_run,
+       COALESCE(j.failure_count, 0)::bigint AS failure_count
+  FROM pg_catalog.pg_job j
+ ORDER BY j.job_id
  LIMIT {{limit}};
 ', '[{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 
 -- [env.top_tables]
-INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'env.top_tables', 'appbusiness', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'WITH cand AS (
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'env.top_tables', 'appbusiness', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'WITH base AS (
     SELECT c.oid,
            n.nspname::text AS schema_name,
            c.relname::text AS table_name,
            c.reltuples::bigint AS est_rows,
-           CASE WHEN c.parttype = ''p''
-                THEN COALESCE((SELECT sum(p.relpages) FROM pg_partition p WHERE p.parentid = c.oid), 0)::bigint
+           CASE WHEN c.parttype IN (''p'', ''s'')
+                THEN COALESCE((
+                  SELECT sum(p.relpages) FROM pg_partition p
+                   WHERE p.parentid = c.oid
+                      OR p.parentid IN (SELECT p1.oid FROM pg_partition p1 WHERE p1.parentid = c.oid)
+                ), 0)::bigint
                 ELSE c.relpages::bigint END AS relpages,
+           (COALESCE(st.n_live_tup, 0) + COALESCE(st.n_dead_tup, 0) + COALESCE(st.n_tup_ins, 0))::bigint AS stat_tups,
+           CASE WHEN c.parttype IN (''p'', ''s'') THEN pg_total_relation_size(c.oid)::bigint ELSE 0::bigint END AS part_bytes,
            COALESCE(array_to_string(c.reloptions, '',''), '''') AS reloptions
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
+      LEFT JOIN pg_stat_user_tables st ON st.relid = c.oid
      WHERE c.relkind IN (''r'', ''p'')
        AND n.nspname NOT IN (''pg_catalog'',''information_schema'',''dbe_perf'',''snapshot'',''sys'',''pkg_service'',''cstore'',''db4ai'',''dbe_pldebugger'',''dbe_pldeveloper'',''pkg_util'',''blockchain'',''sqladvisor'',''dbe_sql_util'')
        AND n.nspname NOT LIKE ''pg_toast%''
-     ORDER BY CASE WHEN c.parttype = ''p''
-                   THEN COALESCE((SELECT sum(p.relpages) FROM pg_partition p WHERE p.parentid = c.oid), 0)
-                   ELSE c.relpages END DESC
+),
+cand AS (
+    SELECT oid, schema_name, table_name, est_rows, relpages, reloptions
+      FROM base
+     ORDER BY GREATEST(relpages * 8192, COALESCE(est_rows, 0) * 128, stat_tups * 128, part_bytes) DESC
      LIMIT GREATEST({{limit}} * 3, 50)
 )
 SELECT cand.schema_name,
@@ -3382,16 +3456,16 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'env.wdr_load_series', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT s.snapshot_id,
        to_char(s.start_ts, ''YYYY-MM-DD HH24:MI:SS'') AS start_ts,
        to_char(s.end_ts, ''YYYY-MM-DD HH24:MI:SS'') AS end_ts,
-       COALESCE(max(CASE WHEN t.snap_stat_name = ''DB_TIME'' THEN t.snap_value END), 0)::bigint AS db_time,
-       COALESCE(max(CASE WHEN t.snap_stat_name = ''CPU_TIME'' THEN t.snap_value END), 0)::bigint AS cpu_time,
-       COALESCE(max(CASE WHEN t.snap_stat_name = ''DATA_IO_TIME'' THEN t.snap_value END), 0)::bigint AS data_io_time,
-       COALESCE(max(CASE WHEN t.snap_stat_name = ''NET_SEND_TIME'' THEN t.snap_value END), 0)::bigint AS net_send_time,
-       COALESCE(d.xact_commit, 0)::bigint AS xact_commit,
-       COALESCE(d.xact_rollback, 0)::bigint AS xact_rollback,
-       COALESCE(d.blks_read, 0)::bigint AS blks_read,
-       COALESCE(d.blks_hit, 0)::bigint AS blks_hit,
-       COALESCE(d.temp_bytes, 0)::bigint AS temp_bytes,
-       COALESCE(d.deadlocks, 0)::bigint AS deadlocks
+       max(CASE WHEN t.snap_stat_name = ''DB_TIME'' THEN t.snap_value END)::bigint AS db_time,
+       max(CASE WHEN t.snap_stat_name = ''CPU_TIME'' THEN t.snap_value END)::bigint AS cpu_time,
+       max(CASE WHEN t.snap_stat_name = ''DATA_IO_TIME'' THEN t.snap_value END)::bigint AS data_io_time,
+       max(CASE WHEN t.snap_stat_name = ''NET_SEND_TIME'' THEN t.snap_value END)::bigint AS net_send_time,
+       d.xact_commit::bigint AS xact_commit,
+       d.xact_rollback::bigint AS xact_rollback,
+       d.blks_read::bigint AS blks_read,
+       d.blks_hit::bigint AS blks_hit,
+       d.temp_bytes::bigint AS temp_bytes,
+       d.deadlocks::bigint AS deadlocks
   FROM snapshot.snapshot s
   LEFT JOIN snapshot.snap_global_instance_time t
     ON t.snapshot_id = s.snapshot_id AND t.snapshot_id BETWEEN {{begin_snap}} AND {{end_snap}}
@@ -5084,25 +5158,25 @@ FROM (SELECT start_ts FROM snapshot.snapshot WHERE snapshot_id={{begin}}) b,
 -- 正文应与本版一致(应返回 0 行;库编码为 UTF8 时 md5 与这里一致):
 --   SELECT c.script_name FROM grmp.script_config c
 --     JOIN (VALUES
---     ('change.config_diff', 'ee8c84b92c239fc00343309384be7b22'),
---     ('change.recent_ddl', '9691415136885e5be02656ce783ea9cb'),
+--     ('change.config_diff', '1fb08f5f8ac5b185905e05b64e64d37c'),
+--     ('change.recent_ddl', 'aeea470b8cdfc7341b127c16d6ac6310'),
 --     ('change.recent_stats', '6010b461f6c332f3495a88c267cf2703'),
 --     ('config.settings', 'a244698242f95449774374f2b2e98eb0'),
---     ('diag.sql_baseline_compare', '2b8e9f379d82b2c1ee7fce6b643f1b0b'),
---     ('diag.sql_plan_drift', '89019b90ac612e5848f551197f204d0c'),
+--     ('diag.sql_baseline_compare', 'cd30bfe02e6a883d1b59eb55d25200bc'),
+--     ('diag.sql_plan_drift', 'cc460299d9cf3cb67b0112750b25cae2'),
 --     ('diag.table_impact', '2f6e63a67c6b5eea7ba855b02b47fe6f'),
 --     ('diag.wdr_wait_series', '89e33cec2c0db5b48c31c089d9610682'),
---     ('diag.xact_rollback_risk', 'f1587ef9082d75e5d076dd8fea008f74'),
+--     ('diag.xact_rollback_risk', '2c178eb68f7f83e6e8133d297c3ee5f3'),
 --     ('emergency.snapshot_capture', '59cf6d424fa31d05acbc7bceec10fbe0'),
 --     ('env.app_connections', '27fa50eefcb2278b2e4a83895b590632'),
---     ('env.fingerprint', 'b55c8617cda70c4dca3a36470905139d'),
+--     ('env.fingerprint', '8f6c55e1dd8229a3d8820c5daf0f9940'),
 --     ('env.obs_coverage', 'c46a922285542c51ca8087b5c967c19e'),
 --     ('env.os_runtime', '944e77272dbdfdc410ea85da6b319756'),
---     ('env.scheduled_jobs', '49edace3301259bcd490399edddb4ecd'),
---     ('env.top_tables', '4448d6522ade16bbd3c6fb81100caa7b'),
+--     ('env.scheduled_jobs', '890828d9aa73c0fe7d8968a153baf074'),
+--     ('env.top_tables', 'c73331aeca176dcd169984b4ea65f6cf'),
 --     ('env.version_probe', '77cb5988630982b54ba8d8858b06e0f4'),
 --     ('env.wdr_coverage', '5d3a06b00e1e35a8925f60d1385eac70'),
---     ('env.wdr_load_series', '65135760ec845e0d14a639622eccdf23'),
+--     ('env.wdr_load_series', 'a8abfa93b1d251f7c7cfece01c90cb45'),
 --     ('explain.active_pid', 'd3483e221fa6ae60e7dabdf52bb00a3b'),
 --     ('explain.from_history', 'd708b58815392027d90a6ee775c1985a'),
 --     ('explain.from_statement', '356782475dd1118b46ddcb1627b3b4dd'),

@@ -8,10 +8,28 @@ from typing import NamedTuple
 
 
 _NUMBER = r"[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?"
-_AMOUNT = re.compile(
-    rf"(?<![A-Za-z0-9_.+-])([+-]?{_NUMBER})\s*(微秒|毫秒|分钟|小时|秒|[μu]s(?![a-z])|ms(?![a-z])|s(?![a-z])|"
-    r"(?:[kmgt]i?b|bytes?)(?![a-z])|字节|%|％|(?:个|条)?(?:等待会话|等待者|受阻会话|活跃会话|会话)|"
-    r"(?:个|把)?(?:写锁|读锁|行锁|锁)|行|条(?:阻塞链|记录|数据|SQL(?:语句)?|语句)?|页|次)", re.I)
+_UNIT_TAIL = (
+    r"微秒|毫秒|分钟|小时|秒|[μu]s(?![a-z])|ms(?![a-z])|s(?![a-z])|"
+    r"(?:[kmgt]i?b|bytes?)(?![a-z])|字节|%|％|"
+    r"(?:笔|次|行|条|个|请求)\s*/\s*(?:秒|分钟|s(?![a-z])|min(?![a-z]))|(?:tps|qps|rps|iops)(?![a-z])|"
+    r"(?:个|条)?(?:等待会话|等待者|受阻会话|活跃会话|会话|阻塞连接|连接(?!池))|"
+    r"笔(?:订单|交易|请求|业务|事务|记录|写入|更新)?|"
+    r"(?:个|把)?(?:写锁|读锁|行锁|锁)|行|条(?:阻塞链|记录|数据|SQL(?:语句)?|语句)?|页|次"
+)
+_AMOUNT = re.compile(rf"(?<![A-Za-z0-9_.+-])([+-]?{_NUMBER})\s*({_UNIT_TAIL})", re.I)
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_MULTI = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+_CN_AMOUNT = re.compile(
+    r"(?<![第每其中一二两三四五六七八九十百千万])([一二两三四五六七八九十百千万零〇]+)\s*"
+    r"((?:个|条)?(?:等待会话|等待者|受阻会话|活跃会话|会话|连接(?!池))|"
+    r"(?:个|把)?(?:写锁|读锁|行锁|锁)|笔(?:订单|交易|请求|事务)?|微秒|毫秒|分钟|小时|秒|行(?:记录|数据))"
+)
+_CLOCK_RE = re.compile(r"(?<![0-9:])([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?(?![0-9:])")
+_UNGROUNDED_DISASTER = re.compile(
+    r"(?:已经?|业已|现已)(?:造成|导致|引发|致使)([^，,。；;！？\n]{1,20}?"
+    r"(?:停工|停产|停摆|瘫痪|资损|资金损失|账务错乱|数据丢失|全站宕机))"
+)
+_UNGROUNDED_APP = re.compile(r"(?:应用|服务|组件)\s*([a-z][a-z0-9]*(?:-[a-z0-9]+)+)", re.I)
 _TIME_UNITS = {"微秒": ".000001", "us": ".000001", "μs": ".000001", "ms": ".001", "毫秒": ".001", "s": "1", "秒": "1", "分钟": "60", "小时": "3600"}
 _MEMORY_UNITS = {"字节": 1, "byte": 1, "bytes": 1}
 for _power, _prefix in enumerate("kmgt", 1):
@@ -32,8 +50,8 @@ _TIME_CONTEXT = [
     ("事务", r"事务(?:已|共|时长|年龄|持续|历时)|idle in transaction|持锁(?:已|时长)|state=active|^(?:已)?持续|事务\s*$"),
     ("语句", r"等待(?:方)?语句|语句(?:最长)?(?:已)?运行|语句运行时[长间]"),
     ("锁等待上限", r"lockwait_timeout|(?:(?<=锁等待)|(?<=等锁))(?:时[长间])?的?(?:超时|上限|阈值)"),
-    ("语句超时上限", r"statement_timeout|(?<=语句)超时"),
-    ("配置", r"超时(?:上限|参数|配置|阈值)"),
+    ("语句超时上限", r"statement_timeout|(?:(?<=语句)|(?<=单句)|(?<=查询))(?:执行)?(?:超时)?的?(?:上限|阈值)|(?:语句|单句|查询)(?:执行)?超时"),
+    ("配置", r"(?<!锁等待)(?<!等锁)(?<!语句)(?<!单句)(?<!查询)(?<!执行)超时(?:上限|参数|配置|阈值)"),
     ("时段", r"(?<!接)(?<!靠)(?<!将)(?<!逼)近\s*$|最近\s*$|统计累计时长|故障窗口|评估时段"),
 ]
 _QUERY_CONTEXT = ("查询", r"整条(?:查询|SQL|语句)|墙钟|此次执行|那次执行|历史(?:执行|耗时)|真实执行|SQL\s*耗时")
@@ -42,10 +60,10 @@ _ROWS_CONTEXT = [
     ("随机扫描行", r"随机扫描|随机读"),
     ("节点产出行", r"(?:算子|节点)(?:实际)?(?:返回|产出|输出)"),
     ("过滤行", r"过滤(?:掉|了)?|移除|剔除"),
-    ("返回行", r"(?<!节点)(?<!实际)(?<!估算)(?<!估计)(?<!预计)(?:返回|产出|输出)|(?<!估算)(?<!估计)(?<!预计)命中|查到|结果为|结果是"),
+    ("返回行", r"(?<!节点)(?<!实际)(?<!估算)(?<!估计)(?<!预计)(?<!最多)(?<!至多)(?<!上限)(?<!只)(?<!仅)(?:返回|产出|输出)|(?<!估算)(?<!估计)(?<!预计)命中|查到|结果为|结果是"),
     ("目录估算行", r"(?<=目录)估算|当前表(?:中|有|仅|约|共)*|表规模"),
     ("估算行", r"(?:规划器)?(?:估算|估计|预计)(?:会|将|可|能)?(?:命中|返回|产出|输出|扫描|读取)?"),
-    ("限制行", r"(?<!实际)(?<!实测)(?:取前|最多取|至多取|仅取|只取|再取|limit)\s*$"),
+    ("限制行", r"(?<!实际)(?<!实测)(?:取前|最多(?:取|返回|产出|输出)?|至多(?:取|返回|产出|输出)?|(?:仅|只)(?:取|返回)|再取|上限(?:取|返回|为)?|limit)\s*$"),
     ("扫描行", r"(?<!顺序)(?<!随机)扫描(?:了)?|扫了|读了"),
 ]
 _ID = re.compile(r"(?<![A-Za-z0-9_])(?:id|主键(?:值)?)\s*(?:[=：:]|(?:等)?[为是])\s*(\d+)(?![\d.])", re.I)
@@ -84,26 +102,52 @@ def _latest_kind(context, patterns, default):
     return kind
 
 
+def _parse_cn_int(raw: str):
+    if not raw or re.fullmatch(r"[一二两三四五六七八九]{2}", raw):
+        return None
+    total = section = current = 0
+    for ch in raw:
+        if ch in _CN_DIGITS:
+            current = _CN_DIGITS[ch]
+        elif ch in _CN_MULTI:
+            mul = _CN_MULTI[ch]
+            if mul == 10000:
+                total += (section + (current or 1)) * mul
+                section = current = 0
+            else:
+                section += (current or 1) * mul
+                current = 0
+        else:
+            return None
+    return total + section + current
+
+
 def _time_kind(before, following, execution):
-    if re.match(r"\s*(?:左右的?)?(?:配置)?(?:锁等待|等锁|语句)?(?:超时)?(?:上限|阈值)", following):
+    if re.match(r"\s*(?:左右的?)?(?:配置)?(?:(?:锁等待|等锁|语句|单句)(?:执行)?(?:超时)?(?:上限|阈值)?|(?:超时)?(?:上限|阈值)|超时)", following):
         scope = before[-48:] + following[:24]
-        if re.search(r"语句超时|statement_timeout", scope, re.I):
+        if re.search(r"(?:语句|单句)(?:.{0,8})?超时|statement_timeout", scope, re.I):
             return "语句超时上限"
-        if re.search(r"锁等待|等锁|lockwait_timeout", scope, re.I):
+        if re.search(r"(?:锁等待|等锁)(?:.{0,10})?(?:超时|上限|阈值)|lockwait_timeout", scope, re.I):
             return "锁等待上限"
-        return "配置"
+        if re.match(r"\s*(?:左右的?)?(?:配置)?(?:超时)?(?:上限|阈值)", following):
+            return "配置"
     return _latest_kind(before, [_QUERY_CONTEXT, *_TIME_CONTEXT], "查询" if execution else "实测时间")
 
 
-def _natural_amount(match, before, *, execution):
-    number, unit = match[1], match[2].lower()
+def _natural_amount(match, before, *, execution, num_override=None):
+    number = str(num_override) if num_override is not None else match[1]
+    unit = re.sub(r"\s+", "", match[2].lower())
     following = match.string[match.end():]
     approximate = bool(re.search(r"(?:约为?|大概|近似|接近|左右)\s*$", before) or re.match(r"\s*左右", following))
     if unit in _TIME_UNITS:
         return _amount(_time_kind(before, following, execution), number, _TIME_UNITS[unit], match[0], approximate)
     if unit in _MEMORY_UNITS:
         return _amount(_latest_kind(before, _STORAGE_CONTEXT, "容量"), number, _MEMORY_UNITS[unit], match[0], approximate)
-    if unit in ("行", "条", "条记录", "条数据"):
+    if "/" in unit or unit in ("tps", "qps", "rps", "iops") or (unit.startswith("笔") and re.search(r"每秒|每分钟", before)):
+        return _amount("吞吐率", number, text=match[0], approximate=approximate)
+    if unit.startswith("笔"):
+        return _amount("笔", number, text=match[0], approximate=approximate)
+    if unit in ("行", "条", "条记录", "条数据", "行记录", "行数据"):
         postfix = re.match(r"\s*(?:的)?(顺序扫描|随机扫描)", following)
         if postfix:
             kind = postfix[1] + "行"
@@ -111,7 +155,7 @@ def _natural_amount(match, before, *, execution):
             kind = "行标识"
         else:
             kind = _latest_kind(before, _ROWS_CONTEXT, "行")
-            if kind == "限制行" and re.search(r"实际|实测|返回|回滚|影响|扫描了|命中了", re.split(r"[，,；;]", before)[-1]):
+            if kind == "限制行" and re.search(r"(?:实际|实测|已返回|实际返回|回滚|影响|扫描了|命中了)", re.split(r"[，,；;]", before)[-1]):
                 kind = "行"
             elif (kind == "扫描行" and re.search(r"估算(?:执行)?计划|规划器估算|按估算", before)
                   and not re.search(r"实际|实测|语句级|扫了|扫描了", before)):
@@ -135,6 +179,24 @@ def _natural_amount(match, before, *, execution):
     return _amount(kind, number, text=match[0], approximate=approximate)
 
 
+def _extract_extra_line_amounts(line: str, *, execution: bool, answer: bool):
+    if answer:
+        for cm in _CN_AMOUNT.finditer(line):
+            val = _parse_cn_int(cm[1])
+            before = line[max(0, cm.start() - 60):cm.start()]
+            if val is None or (val == 1 and not re.search(r"(?:共|合计|仅|只有|挡住|阻塞)\s*$", before)):
+                continue
+            amt = _natural_amount(cm, before, execution=execution, num_override=val)
+            if amt.kind != "预计":
+                yield amt
+    for km in _CLOCK_RE.finditer(line):
+        before = line[max(0, km.start() - 40):km.start()]
+        if answer and re.search(r"(?:如|例如|比如|举例|避开|建议在|维护窗)[^，,]{0,12}$", before):
+            continue
+        mins = int(km[1]) * 60 + int(km[2])
+        yield _amount("时刻", str(mins), text=km[0])
+
+
 def _extract(text, *, execution=False, answer=False):
     for line in re.split(r"[。；;\n]", text.replace("`", "").replace("**", "")):
         object_fields = {m.span(1) for p in (_ID, _PID, _SQL_ID) for m in p.finditer(line)}
@@ -148,6 +210,7 @@ def _extract(text, *, execution=False, answer=False):
                     continue
             if not (match[2] in ("次", "条") and re.search(r"第\s*$", before)):
                 yield amount
+        yield from _extract_extra_line_amounts(line, execution=execution, answer=answer)
         for pattern, kind in ((_ID, "行标识"), (_PID, "会话编号"), (_SQL_ID, "语句编号"), (_COST, "代价上界"),
                               (_FILTERED, "过滤行"), (_PLAN_ROWS, "节点产出行"), (_EST_PLAN_ROWS, "估算行")):
             for match in pattern.finditer(line):
@@ -199,13 +262,41 @@ def _supported(claim, observed):
     return False
 
 
-def missing_claims(answer, source, *, execution=False, catalog=()):
+def login_setting_catalog(calls):
+    """允许模型在最终回答中如实提及本轮 login.py 建档测得的配置超时上限(如单句超时 60s)。"""
+    return {
+        amt for script, _, output in calls
+        if script == "gaussdb-login/scripts/login.py"
+        for amt in _extract(output) if amt.kind in _TIME_SETTINGS
+    }
+
+
+def ungrounded_disaster_claims(answer: str, source: str, question: str = "") -> list[str]:
+    """拦截无依据凭空断言外部业务停工/资损既成事实或虚构应用名的句子。"""
+    basis = (question or "") + "\n" + (source or "")
+    basis_lower = basis.lower()
+    generic = {"故障", "问题", "异常", "当前", "本次", "此次", "整个", "全部", "整体", "业务", "系统", "应用", "服务", "核心"}
+    bad: list[str] = []
+    for m in _UNGROUNDED_DISASTER.finditer(answer):
+        phrase = m[1]
+        terms = [t for t in re.findall(r"[\u4e00-\u9fff]{2,4}", phrase) if t not in generic]
+        if not terms or any(t not in basis for t in terms):
+            bad.append(m[0])
+    for m in _UNGROUNDED_APP.finditer(answer.replace("`", "").replace("**", "")):
+        if m[1].lower() not in basis_lower:
+            bad.append(m[0])
+    return bad
+
+
+def missing_claims(answer, source, *, execution=False, catalog=(), question=""):
     facts = set(_extract(source, execution=execution)).union(catalog)
     # 唯一活跃会话正在等待同一个实测阻塞根，此时只能组成一条阻塞链。
     roots = set(re.findall(r"阻塞根会话\s*(\d+)[^。\n]*?挡住\s*1\s*个等待会话", source))
     if len(roots) == 1 and re.search(r"(?<!\d)1\s*/\s*1\s*个?活跃会话在等锁", source):
         facts.add(_amount("阻塞链数", "1"))
-    return [c.text for c in _extract(answer, execution=execution, answer=True) if not _supported(c, facts)]
+    out = [c.text for c in _extract(answer, execution=execution, answer=True) if not _supported(c, facts)]
+    out.extend(ungrounded_disaster_claims(answer, source, question))
+    return out
 
 
 def table_catalog(calls, table):

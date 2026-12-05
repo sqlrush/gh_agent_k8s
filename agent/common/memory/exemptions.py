@@ -126,14 +126,22 @@ def load_shared_exemptions(
             import sys as _sys
             print("warn: 共享豁免文件 %s 解析失败，已跳过(%s)" % (path.name, exc), file=_sys.stderr)
             continue
+        if raw is None:
+            continue
         rows = raw.get("exemptions") if isinstance(raw, Mapping) else raw
         if not isinstance(rows, list):
+            import sys as _sys
+            print("warn: 共享豁免文件 %s 结构无效(期望列表或含 exemptions 列表的映射)，已跳过" % path.name, file=_sys.stderr)
             continue
-        for item in rows:
+        for idx, item in enumerate(rows):
             if not isinstance(item, Mapping):
+                import sys as _sys
+                print("warn: 共享豁免文件 %s 第 %d 条不是键值映射，已跳过" % (path.name, idx + 1), file=_sys.stderr)
                 continue
             ex = Exemption.from_dict(item, default_source=SOURCE_SHARED)
             if ex is None:
+                import sys as _sys
+                print("warn: 共享豁免文件 %s 第 %d 条缺少必填字段 code，已跳过" % (path.name, idx + 1), file=_sys.stderr)
                 continue
             ex = Exemption(
                 code=ex.code, object=ex.object, reason=ex.reason,

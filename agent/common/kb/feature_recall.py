@@ -267,6 +267,28 @@ def _preserve_superseded(meta: Dict[str, Any], prev: Any) -> Dict[str, Any]:
     return meta
 
 
+def _score_feature_case(entry, sections: Dict[str, Any], meta: Dict[str, Any], q_toks: Sequence[str],
+                        dom_ctx: str, onset_ctx: str, sig_terms: Tuple[str, ...], obj_terms: Tuple[str, ...],
+                        env_ctx: kbenv.EnvQueryContext, today: str) -> Optional[float]:
+    body_low = _case_body_text(entry, sections, meta).lower()
+    body_toks = set(kbtext.tokenize(body_low))
+    dom_match = bool(dom_ctx and str(meta.get("dominant_wait_class") or "").strip().upper() == dom_ctx)
+    q_cov = (sum(1 for t in q_toks if t in body_toks) / len(q_toks)) if q_toks else 0.0
+    sig_hits = _count_term_hits(sig_terms, body_low, body_toks)
+    obj_hits = _count_term_hits(obj_terms, body_low, body_toks, min_len=3)
+    if q_toks and q_cov == 0.0:
+        feature_ok = dom_match and (sig_hits >= 2 or obj_hits >= 1)
+    else:
+        feature_ok = (dom_match and (q_cov >= 0.5 or sig_hits >= 1 or obj_hits >= 1)) or (
+            sig_hits >= 2 and (not q_toks or q_cov >= 0.5)
+        )
+    if not feature_ok:
+        return None
+    onset_hit = bool(onset_ctx and str(meta.get("onset_shape") or "").strip().lower() == onset_ctx)
+    base = (0.45 if dom_match else 0.0) + min(0.30, q_cov * 0.30) + min(0.25, sig_hits * 0.10 + obj_hits * 0.08) + (0.05 if onset_hit else 0.0)
+    return round(kbenv.score_hit(min(1.0, base), "case", meta, env_ctx, today=today, include_signal_bonus=False), 3)
+
+
 def merge_feature_precedents(
     *,
     cat: Optional[kbcatalog.Catalog],
@@ -277,30 +299,20 @@ def merge_feature_precedents(
     load_sections: Callable[[str], Mapping[str, Any]],
     make_ref: Callable[..., Any],
 ) -> Tuple[Any, ...]:
-    """按结构化证据特征(主等待类、信号、对象、版本)补充召回相似本地先例。
-
-    关键约束:
-      - 版本不适用条目(含 YAML list 写法)直接排除;
-      - 保留图边 superseded 元数据并接受 ×0.50 惩罚,不复活被取代案例;
-      - 避免与 env_weight._signal_bonus 双重加分(传入 include_signal_bonus=False);
-      - 当用户有词法查询但 q_cov=0 时要求更严格的信号/对象交集,避免通用词误推无关案例。
-    """
-    if cat is None:
-        return existing
-    if not (env_ctx.dominant_wait_class or env_ctx.signals or env_ctx.wait_events or env_ctx.objects):
-        return existing
-
+    """按结构化证据特征(主等待类、信号、对象、版本)补充召回相似本地先例并剔除版本不适用项。"""
     pmeta = env_ctx.profile_meta()
+    kept_existing = tuple(
+        r for r in existing
+        if not (pmeta and kbversions.judge(dict(r.meta or {}), pmeta).state == kbversions.NOT_APPLICABLE)
+    )
+    if cat is None or not (env_ctx.dominant_wait_class or env_ctx.signals or env_ctx.wait_events or env_ctx.objects):
+        return kept_existing
     q_toks = kbtext.query_tokens(q_text or "")
-    dom_ctx = env_ctx.dominant_wait_class.strip().upper()
-    onset_ctx = env_ctx.onset_shape.strip().lower()
-    sig_terms = tuple(dict.fromkeys(
-        s.strip().lower() for s in (env_ctx.signals + env_ctx.wait_events) if s and s.strip()
-    ))
+    dom_ctx, onset_ctx = env_ctx.dominant_wait_class.strip().upper(), env_ctx.onset_shape.strip().lower()
+    sig_terms = tuple(dict.fromkeys(s.strip().lower() for s in (env_ctx.signals + env_ctx.wait_events) if s and s.strip()))
     obj_terms = tuple(dict.fromkeys(o.strip().lower() for o in env_ctx.objects if o and o.strip()))
-    by_id: Dict[str, Any] = {r.id: r for r in existing}
+    by_id: Dict[str, Any] = {r.id: r for r in kept_existing}
     today = datetime.date.today().isoformat()
-
     for entry in cat.of_type("case"):
         if entry.archived:
             continue
@@ -308,47 +320,13 @@ def merge_feature_precedents(
         meta = _preserve_superseded(dict(entry.meta or {}), by_id.get(doc_id))
         if pmeta and kbversions.judge(meta, pmeta).state == kbversions.NOT_APPLICABLE:
             continue
-        sections = dict(load_sections(doc_id) or {})
-        if not sections and isinstance(meta.get("sections"), Mapping):
-            sections = dict(meta["sections"])
-        body_low = _case_body_text(entry, sections, meta).lower()
-        body_toks = set(kbtext.tokenize(body_low))
-        dom_match = bool(dom_ctx and str(meta.get("dominant_wait_class") or "").strip().upper() == dom_ctx)
-        q_cov = (sum(1 for t in q_toks if t in body_toks) / len(q_toks)) if q_toks else 0.0
-        sig_hits = _count_term_hits(sig_terms, body_low, body_toks)
-        obj_hits = _count_term_hits(obj_terms, body_low, body_toks, min_len=3)
-
-        if q_toks and q_cov == 0.0:
-            feature_ok = dom_match and (sig_hits >= 2 or obj_hits >= 1)
-        else:
-            feature_ok = (
-                (dom_match and (q_cov >= 0.5 or sig_hits >= 1 or obj_hits >= 1))
-                or (sig_hits >= 2 and (not q_toks or q_cov >= 0.5))
-            )
-        if not feature_ok:
-            continue
-
-        onset_hit = bool(onset_ctx and str(meta.get("onset_shape") or "").strip().lower() == onset_ctx)
-        base = (
-            (0.45 if dom_match else 0.0)
-            + min(0.30, q_cov * 0.30)
-            + min(0.25, sig_hits * 0.10 + obj_hits * 0.08)
-            + (0.05 if onset_hit else 0.0)
-        )
-        # 特征分已计入 base,关闭 env_weight 二次信号叠加
-        w_score = round(
-            kbenv.score_hit(min(1.0, base), "case", meta, env_ctx, today=today, include_signal_bonus=False),
-            3,
-        )
-        prev = by_id.get(doc_id)
-        if prev is None or w_score > prev.score:
-            by_id[doc_id] = make_ref(
-                id=doc_id, kind="case", title=entry.title, score=w_score,
-                snippet=(entry.summary or "")[:160], source=entry.source, meta=meta, sections=sections,
-            )
-
+        sections = dict(load_sections(doc_id) or meta.get("sections") or {})
+        w_score = _score_feature_case(entry, sections, meta, q_toks, dom_ctx, onset_ctx, sig_terms, obj_terms, env_ctx, today)
+        if w_score is not None and (doc_id not in by_id or w_score > by_id[doc_id].score):
+            by_id[doc_id] = make_ref(id=doc_id, kind="case", title=entry.title, score=w_score,
+                                     snippet=(entry.summary or "")[:160], source=entry.source, meta=meta, sections=sections)
     if not by_id:
-        return existing
+        return kept_existing
     ranked = sorted(by_id.values(), key=lambda r: (kbsup.fully_superseded(r.meta or {}), -r.score, r.id))
     return tuple(ranked[:top_case])
 

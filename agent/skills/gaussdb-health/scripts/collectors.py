@@ -1,22 +1,8 @@
 """The 8 read-only health collectors — port of internal/probe/health/*.go.
 
-Each collector takes (runner, thresholds, top) and returns a DimResult. Collectors
-never raise: on query failure they return degraded(dim, reason) so one missing
-view / permission gap cannot abort the whole check.
-
-**waits / lwlock / bloat / locks 不在这里了。** 它们交给了各自专门的 skill
-自己查、自己判断阈值：
-
-    waits, lwlock -> gaussdb-waitevent（多窗口 DB time 分解 + 等待事件下钻，
-                      两者是同一份报告里锁/轻量锁耗时占比的两个切面，拆不开）
-    bloat         -> gaussdb-vacuum（死元组 / autovacuum 健康度评估）
-    locks         -> gaussdb-lockwait（锁堵塞分析：谁挡了谁、阻塞链的根在哪）
-
-health 通过 aggregate.py 以子进程调用它们、把它们的 findings 并入自己的
-汇总报告，不再自己维护这 4 份 SQL 与阈值判断 —— 两份采集迟早会给出不一致
-的数字，而这种不一致是静默的。详见 aggregate.py 顶部的说明、health.py 里
-的 `_sub_skill_in_scope`（--include/--exclude 仍认这四个老维度名，只是
-改成路由到对应子 skill）。
+Each collector takes (runner, thresholds, top) and returns a DimResult, degrading on error.
+waits/lwlock (-> gaussdb-waitevent), bloat (-> gaussdb-vacuum), and locks (-> gaussdb-lockwait)
+are delegated via aggregate.py so SQL and thresholds stay single-sourced.
 """
 from __future__ import annotations
 
@@ -61,8 +47,6 @@ def _f(x, default: float = 0.0) -> float:
 
 
 # --- overview ----------------------------------------------------------------
-
-
 
 
 def collect_overview(runner, th: Thresholds, _top: int) -> DimResult:
@@ -193,7 +177,6 @@ def _completed_slowsql(runner, th: Thresholds, top: int, fetched) -> DimResult:
 
 
 # --- long & idle transactions ------------------------------------------------
-
 
 
 def _xact_threshold(code: str, sev: Severity, th: Thresholds) -> str:
@@ -359,15 +342,17 @@ def collect_logs(runner, th: Thresholds, _top: int) -> DimResult:
         return degraded(DIM_LOGS, summarize_err(exc))
     timed, req = (as_int(rows[0]["checkpoints_timed"]),
                   as_int(rows[0]["checkpoints_req"]))
-    req_pct = 100.0 * req / (timed + req) if timed + req > 0 else 0.0
+    total_ckpt = timed + req
+    req_pct = 100.0 * req / total_ckpt if total_ckpt > 0 else 0.0
     d.rows.append(["checkpoint timed/req", f"{timed}/{req}"])
     d.rows.append(["checkpoint req 占比", f2(req_pct) + "%"])
     sev = Severity.OK
     thr = th.ckpt_req_notice
-    if req_pct > th.ckpt_req_warn:
-        sev, thr = Severity.WARN, th.ckpt_req_warn
-    elif req_pct > th.ckpt_req_notice:
-        sev = Severity.NOTICE
+    if total_ckpt >= th.ckpt_floor:
+        if req_pct > th.ckpt_req_warn:
+            sev, thr = Severity.WARN, th.ckpt_req_warn
+        elif req_pct > th.ckpt_req_notice:
+            sev = Severity.NOTICE
     if sev != Severity.OK:
         d.findings.append(Finding(DIM_LOGS, "CKPT_PRESSURE", sev, "checkpoint 请求占比",
                                   f2(req_pct) + "%", f">{thr:.0f}%",
@@ -397,7 +382,6 @@ def _wal_slots(runner, th: Thresholds, d: DimResult) -> int:
 
 
 # --- replication / standby ---------------------------------------------------
-
 
 
 def collect_repl(runner, th: Thresholds, _top: int) -> DimResult:
@@ -514,16 +498,6 @@ def _sync_commit_parts(runner, d: DimResult, repl_rows: list) -> tuple:
 
 _SCHEMA_SYS_FILTER = ("('pg_catalog','information_schema','snapshot','dbe_perf',"
                       "'dbe_pldeveloper','cstore','pg_toast')")
-
-
-#_UNUSED_IDX_Q = """
-#SELECT s.schemaname||'.'||s.indexrelname, pg_relation_size(s.indexrelid)
-#FROM pg_stat_user_indexes s
-#JOIN pg_index i ON i.indexrelid = s.indexrelid
-#WHERE s.idx_scan=0 AND pg_relation_size(s.indexrelid) > %s
-#  AND NOT i.indisprimary AND NOT i.indisunique
-#  AND s.schemaname NOT IN """ + _SCHEMA_SYS_FILTER + """
-#ORDER BY pg_relation_size(s.indexrelid) DESC LIMIT %s"""
 
 
 def collect_schema(runner, th: Thresholds, top: int) -> DimResult:
@@ -797,12 +771,7 @@ def collect_storage(runner, th: Thresholds, top: int) -> DimResult:
 
 
 def registry():
-    """Ordered (key, collector_fn) list — order is the report's section order.
-
-    Only the 8 dimensions health still collects itself. waits/lwlock/bloat/locks
-    are gone — see the module docstring for where they went and health.py's
-    `_sub_skill_in_scope` for how --include/--exclude still route those 4 names.
-    """
+    """Ordered (key, collector_fn) list for the direct dimensions."""
     return [
         ("overview", collect_overview),
         ("slowsql", collect_slowsql),

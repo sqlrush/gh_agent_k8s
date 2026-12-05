@@ -74,12 +74,7 @@ class Material:
                 supplements.append(cleaned)
         ids = list(rc.evidence_ids)
         text = " ".join((context, rc.title, rc.impact, rc.db_mechanism, rc.mechanism, *rc.evidence_points))
-        if _lock_rows(rows) and re.search(r"lockwait_timeout|(?:等锁|锁等待)(?:时长)?(?:上限|超时)", text, re.I):
-            for it in self.ledger.items:
-                if (it.source == "env.profile" and it.metric == "lockwait_timeout_seconds" and
-                        it.kind == "measured" and it.confirmed and it.id not in grounding.root_ids(rc)):
-                    ids.append(it.id)
-                    self.change(path + ".evidence_ids", "", it.id, "补列已实测的锁等待配置上限", (it,))
+        _append_timeout_ids(self.ledger, rows, rc, text, path, ids, self.change)
         return replace(rc, title=self.fact(path + ".title", rc.title, rows, evidence),
                        primary_object=obj, evidence_ids=tuple(ids),
                        app_view=self.fact(path + ".app_view", rc.app_view, rows, evidence),
@@ -110,6 +105,9 @@ class Material:
         source = grounding._kb_context(refs, self.ledger, self.catalog)
         target = act.target if _verbatim(act.target, rows) else (root.primary_object if root else "")
         self.change(path + ".target", act.target, target, "使用所选根因的实测对象", rows)
+        if root is not None and grounding.action_scope_error(act, root, self.ledger):
+            self.change(path + ".text", act.text, "", "处置正文缺少可采用的做法", rows)
+            return None
         step = action_step(act.text, rows, source)
         if not step:
             self.change(path + ".text", act.text, "", "处置正文缺少可采用的做法", rows)
@@ -148,6 +146,21 @@ class Material:
                        rollback=self.fact(path + ".rollback", act.rollback, rows, context=source))
 
 
+def _append_timeout_ids(ledger, rows, rc, text, path, ids, change_fn):
+    used = grounding.root_ids(rc) | set(ids)
+    checks = []
+    if _lock_rows(rows) and re.search(r"lockwait_timeout|(?:等锁|锁等待)(?:时长)?(?:上限|超时)", text, re.I):
+        checks.append(("lockwait_timeout_seconds", "补列已实测的锁等待配置上限"))
+    if re.search(r"statement_timeout|(?:单句|语句|查询)(?:执行)?超时", text, re.I):
+        checks.append(("statement_timeout_seconds", "补列已实测的单句超时配置上限"))
+    for metric, reason in checks:
+        for it in ledger.items:
+            if it.source == "env.profile" and it.metric == metric and it.kind == "measured" and it.confirmed and it.id not in used:
+                ids.append(it.id)
+                used.add(it.id)
+                change_fn(path + ".evidence_ids", "", it.id, reason, (it,))
+
+
 def _verbatim(value, rows, context=""):
     if not value:
         return False
@@ -166,10 +179,12 @@ _ZERO_WAITER_GOAL = re.compile(
     r"\s*(?:应当?|预期)?(?:回到|降至|降为|归于)\s*0\s*(?:个|条)?")
 
 
-_ACTION_METHODS = (
-    (r"(?:拆|合)批|批量提交|合并.{0,8}小事务|降低提交频次", "按规范在应用侧合并高频小事务或控制批量提交粒度，降低日志刷盘争用。"),
+_LOCK_ONLY_METHODS = (
     (r"回滚|rollback", "由应用负责人核实事务状态和影响后人工回滚未提交事务。"),
-    (r"提交|commit", "由应用负责人核对业务状态后结束事务，确认应提交或回滚的修改。"),
+    (r"(?<![未没不无])(?<!未及时)(?<!高频)提交(?:或回滚|该事务|持锁事务|当前事务|事务)?(?!频次|频率|记录|日志|耗时|延迟|事务行锁)|\bcommit\b",
+     "由应用负责人核对业务状态后结束事务，确认应提交或回滚的修改。"),
+)
+_ACTION_METHODS = (
     (r"测试库.{0,24}(?:验证|评估).{0,24}索引|验证.{0,12}索引", "在测试库验证目标查询的索引方案，比较执行计划与真实耗时。"),
     (r"建(?:立)?(?:.{0,12})?索引|创建.{0,60}索引|create\s+(?:unique\s+)?index|补(?:建|充)?(?:.{0,8})?索引",
      "评估维护窗口和空间后，在目标表为本次查询建立匹配的索引。"),
@@ -241,6 +256,14 @@ def _guc_action_step(text, source):
     return ""
 
 
+def _batch_commit_step(text, source):
+    if not _selected_step(r"(?:拆|合)批|批量提交|合并.{0,8}小事务|降低提交频次", text):
+        return ""
+    if source and re.search(r"小事务|批量提交|提交频次|刷盘", source):
+        return "按规范在应用侧合并高频小事务或控制批量提交粒度，降低日志刷盘争用。"
+    return "在应用侧合并高频小事务或控制批量提交粒度，降低日志提交争用。"
+
+
 def action_step(text, rows, source):
     """现场事实取原文；另可选择处置方法，避免把选择中附带的现场断言当成证据。"""
     if _verbatim(text, rows, source):
@@ -249,10 +272,12 @@ def action_step(text, rows, source):
         return ""
     if re.search(r"(?:逐一|轮流|依次|逐个)(?:尝试|试)", text):
         return ""
+    lock_candidates = _LOCK_ONLY_METHODS if _lock_rows(rows) else ()
     return (
         _session_action_step(text, rows)
         or _guc_action_step(text, source)
-        or next((step for pattern, step in _ACTION_METHODS if _selected_step(pattern, text)), "")
+        or _batch_commit_step(text, source)
+        or next((step for pattern, step in (*lock_candidates, *_ACTION_METHODS) if _selected_step(pattern, text)), "")
     )
 
 

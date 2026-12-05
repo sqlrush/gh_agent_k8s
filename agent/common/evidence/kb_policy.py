@@ -9,7 +9,7 @@ from ..kb.text import normalize, query_tokens
 from .grounding import entries, item_text
 
 HIGH_SCORE_PRECEDENT = 0.45
-_NEG = r"(?:不应该?|不要|不宜|不可|不能|不得|不必|不建议|禁止|严禁|切勿|避免|无需|拒绝|勿|不)"
+_NEG = r"(?:不应该?|不要|不宜|不可|不能|不得|不必|不建议|禁止|严禁|切勿|避免|无需|无须|拒绝|没有?|未曾|并未|勿|未|不)"
 _SPLIT = re.compile(r"[。，；,;！!？?\n]|但(?:是)?|然而|而是|随后|然后|改为")
 _VERBS = {
     "终止": r"终止|终结|结束|中止|断开|切断|强杀|杀掉|杀死|干掉|踢掉|踢出|掐断|断掉|关闭|关掉|停掉|kill|terminate",
@@ -61,11 +61,26 @@ _SESSION_ARTIFACT = re.compile(r"\s*(?:号?\s*[=:：#]?\s*\d+)?\s*(?:的\s*)?"
                                r"(?:日志|记录|文件|快照|缓存|指标|统计|列表|报告)")
 _APPROVAL_POS = re.compile(r"审批|业务(?:方)?(?:确认|同意|批准|授权|许可)|获准|获批")
 _NO_APPROVAL = re.compile(
-    r"(?:无需|无须|不必|不用|不经|未经|跳过|绕过|免除|免|不等|不待|未获|未取得|正在|等待|尚待|边等|在等)"
-    r"[^，,。；;]{0,6}(?:审批|业务(?:方)?(?:确认|同意|批准|授权|许可)|获准|获批)"
-    r"|审批[（(\s]*(?:前|中|流程中|被拒|(?:尚|仍|还)?(?:未|没)(?:通过|完成|同意|批准|落[地实])|不通过)"
-    r"|(?:事后|后续|先.{0,4}后)(?:补|再走)?(?:审批|确认|报备)"
-    r"|(?:未|不)获(?:准|批)"
+    r"(?:无需|无须|不必|不用|不需要|不经(?:过)?|未经(?:过)?|没有(?:经过)?|没经过|没走|不走|未走|省去|省略|略过|缺乏|缺少|"
+    r"跳过|绕过|免除|免去?|不等|不待|未获(?:得)?|未取得|没拿到|未拿到|正在|等待|尚待|有待|边等|在等)"
+    r"[^，,。；;]{0,8}(?:变更)?(?:审批|工单|流程|业务(?:方)?(?:确认|同意|批准|授权|许可)|获准|获批)"
+    r"|(?:无|待)\s*(?:任何|相关|正式)?(?:变更|业务(?:方)?)?(?:审批|确认|工单|授权|许可)"
+    r"|(?:审批|申请|工单)[（(\s]*(?:前|中|流程中|待批|待审|未决|挂起|被(?:拒|驳回|否决|退回)|未予?(?:通过|批准|同意)|"
+    r"(?:尚|仍|还)?(?:未|没)(?:有)?(?:通过|完成|同意|批准|获批|落[地实]|下来)|不通过|不同意|不批准|驳回|否决)"
+    r"|业务(?:方)?(?:不同意|拒绝|未同意|未批准|驳回|否决|不予批准)"
+    r"|(?:事后|后续|先.{0,6}后)(?:补|再走|再补)?(?:审批|确认|报备|工单)"
+    r"|(?:未|不|没)获(?:准|批)"
+)
+_SUBMIT_APP = re.compile(r"(?:提交|发起|提了|提报|上报)[^，,。；;]{0,8}(?:变更)?(?:审批|申请|工单)")
+_GRANTED_APP = re.compile(
+    r"(?:审批|申请|工单)[^，,。；;]{0,8}(?:已|已经|获)?(?:通过|批准|同意|完成)|获批|获准|"
+    r"业务(?:方)?(?:已|已经)?(?:同意|批准|确认可)"
+)
+_IRRELEVANT_APPROVAL = re.compile(
+    r"(?:监控|报表|导出|查询|备份|巡检|日志|归档|只读|保留(?:该|此|当前|这个|这条|原|持锁)?(?:连接|会话|事务)|不(?:去|予)?(?:断开|终止|结束)|继续(?:等待|保留|观察))"
+    r"[^，,。；;]{0,14}(?:已|已经|经|获)?(?:变更|业务(?:方)?)?(?:审批|确认|同意|批准|授权|许可)(?:通过)?"
+    r"|(?:变更|业务(?:方)?)?(?:审批|确认|同意|批准|授权|许可)"
+    r"[^，,。；;]{0,10}(?:保留(?:该|此|当前|这个|这条|原|持锁)?(?:连接|会话|事务)|不(?:去|予)?(?:断开|终止|结束)|继续(?:等待|保留|观察)|报表导出|导出报表|只导出)"
 )
 _COST_ONLY_CONFIRM = re.compile(
     r"业务(?:方)?确认(?:(?![、，,；;。]|同意|批准|许可|授权|可(?:以)?断开|(?:并且?|且)评估).){0,30}?"
@@ -77,8 +92,12 @@ _APP_FIRST_ACTION = re.compile(
     re.I,
 )
 _FALLBACK_FAILURE = re.compile(
-    r"(?:如果|若|如遇|如|仅当|仅在|只有|当)[^。；;]{0,24}(?:应用(?:侧|端|方)?|连接池)?[^。；;]{0,24}"
-    r"(?:处理不了|无法(?:处理|回收|自愈|恢复|释放)|不能(?:处理|回收)|未响应|无响应|回收失败|失败|超时|无效|未生效|失效|仍未生效)",
+    r"(?:如果|若|如遇|如|仅当|仅在|只有|当)(?:"
+    r"[^，,。；;]{0,20}(?:应用(?:侧|端|方|组|服务|实例)?|连接池|业务侧)[^，,。；;]{0,20}"
+    r"(?:处理不了|无法(?:处理|回收|自愈|恢复|释放|结束|提交|回滚)|不能(?:处理|回收|释放)|未响应|无响应|回收失败|失败|超时|无效|未生效|失效|仍未生效)"
+    r"|(?![^，,。；;]{0,16}(?:数据库|巡检|监控|采集|备份|脚本|报表))[^，,。；;]{0,18}"
+    r"(?:无法(?:回收|释放|归还|自愈|结束事务)|不能(?:回收|释放)|回收(?:失败|超时|无效)|连接池(?:失效|无响应|无法回收))"
+    r")",
     re.I,
 )
 _APP_POOL_VERB = re.compile(r"回收掉?|归还|释放|关闭|清理掉?|清掉", re.I)
@@ -163,10 +182,13 @@ def _ends_session(clause):
 
 
 def has_valid_approval(text: str) -> bool:
-    """确认文本明确要求业务审批/同意，且不含「无需/未经/未获审批」或仅确认回滚代价。"""
+    """确认文本明确要求业务审批/同意，排除否定、驳回、仅提申请、无关审批或仅确认代价。"""
     if not text or _NO_APPROVAL.search(text):
         return False
-    return bool(_APPROVAL_POS.search(_COST_ONLY_CONFIRM.sub("", text)))
+    cleaned = _IRRELEVANT_APPROVAL.sub("", _COST_ONLY_CONFIRM.sub("", text))
+    if _SUBMIT_APP.search(cleaned) and not _GRANTED_APP.search(cleaned):
+        return False
+    return bool(_APPROVAL_POS.search(cleaned))
 
 
 def _strip_approved_fallback(action: str) -> str:
@@ -200,7 +222,7 @@ def _approved_fallback_span(tail: str):
     if _NO_FAILURE.search(tail):
         return None
     fail = _FALLBACK_FAILURE.search(tail)
-    if fail:
+    if fail and not _NO_APPROVAL.search(tail[:fail.start()]):
         after_fail = tail[fail.end():]
         op = _FALLBACK_DB_OP.search(after_fail)
         if op:
@@ -367,6 +389,8 @@ def _mandatory(row):
     strengths = " ".join(str(row.get(k) or "") for k in ("severity", "verification")).strip()
     if re.search(r"强制|必须|严禁|\b(?:error|must|mandatory|critical|high)\b", strengths, re.I):
         return True
+    if re.match(r"^GS-[A-Z]+-\d+", str(row.get("id") or ""), re.I) and not str(row.get("severity") or "").strip():
+        return True
     return bool(re.search(r"必须|严禁|不得|强制|不直接", str(row.get("rule") or row.get("title") or "")))
 
 
@@ -403,7 +427,7 @@ def adoption_errors(ledger, judgment, cat, env_version, today):
             yield "kb_adoption.adopted_rule_ids", "gate4.rule_not_adopted", f"请采用规范 {rid} 或以实测说明不适用"
         body = str(row.get("rule") or row.get("title") or "")
         forbidden = [c for c in _SPLIT.split(body) if _prohibition(c)]
-        if judgment.status == "confirmed" and judgment.actions:
+        if judgment.status == "confirmed":
             for required in _required_operations(body):
                 if not any(_action_matches(required, act.text) for act in judgment.actions):
                     yield "actions", "gate4.rule_not_followed", f"建议缺少规范 {rid} 明确要求的操作：{required}"

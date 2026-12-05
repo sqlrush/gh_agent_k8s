@@ -76,15 +76,33 @@ class CompareReport:
         }
 
 
-def _sum_db_time_ms(series_rows: Sequence[Mapping[str, Any]]) -> Optional[float]:
-    """累计量需要两个有效端点；缺测、计数器重置时不计算差值。"""
+def _sum_db_time_ms(
+    series_rows: Sequence[Mapping[str, Any]],
+    window: Optional[Tuple[int, int]] = None,
+) -> Optional[float]:
+    """累计量需要起止两个有效快照端点；缺测、端点缺失或计数器重置时不计算差值。"""
     if not series_rows:
         return None
     if any("db_time_ms" in r or "db_time_delta_ms" in r for r in series_rows):
         values = [_flt(r, "db_time_ms", "db_time_delta_ms") for r in series_rows]
         return round(sum(values), 2) if all(v is not None and v >= 0 for v in values) else None
+    if window is not None and any("snapshot_id" in r for r in series_rows):
+        points: Dict[int, float] = {}
+        for r in series_rows:
+            val = _flt(r, "db_time")
+            try:
+                snap = int(r["snapshot_id"])
+            except (KeyError, TypeError, ValueError):
+                return None
+            if val is None or val < 0:
+                return None
+            points[snap] = val
+        ordered = [v for _, v in sorted(points.items())]
+        if window[0] not in points or window[1] not in points or any(b < a for a, b in zip(ordered, ordered[1:])):
+            return None
+        return round((points[window[1]] - points[window[0]]) / 1000, 2)
     values = [_flt(r, "db_time") for r in series_rows]
-    if len(values) < 2 or any(v is None for v in values) or any(b < a for a, b in zip(values, values[1:])):
+    if len(values) < 2 or any(v is None or v < 0 for v in values) or any(b < a for a, b in zip(values, values[1:])):
         return None
     return round((values[-1] - values[0]) / 1000, 2)
 
@@ -124,6 +142,53 @@ def _agg_waits(rows: Sequence[Mapping[str, Any]], window: Tuple[int, int]) -> Di
     return totals
 
 
+def _build_compare_evidence(
+    cur_db: Optional[float],
+    base_db: Optional[float],
+    delta_db: Optional[float],
+    ratio_db: Optional[float],
+    w_deltas: Sequence[WaitDelta],
+    sql_deltas: Sequence[tsql.SqlDeltaItem],
+    cfg_diffs: Sequence[Dict[str, Any]],
+) -> Tuple[EvidenceItem, ...]:
+    evs: List[EvidenceItem] = []
+    ratio_txt = ("（%.2fx）" % ratio_db) if ratio_db is not None else ""
+    if delta_db is not None and cur_db is not None and base_db is not None:
+        evs.append(EvidenceItem(
+            id="", source="compare.load", kind="measured", category="time_model",
+            metric="db_time_delta_ms", value=round(delta_db, 1), baseline=round(base_db, 1),
+            summary="数据库总耗时：故障段 %.1fms vs 基线段 %.1fms，变化 %+.1fms%s"
+            % (cur_db, base_db, delta_db, ratio_txt), confirmed=True,
+        ))
+    if w_deltas and w_deltas[0].delta_ms > 0:
+        top_w = w_deltas[0]
+        evs.append(EvidenceItem(
+            id="", source="compare.wait", kind="measured", category="wait",
+            metric=top_w.wait_class, value=round(top_w.cur_ms, 1), baseline=round(top_w.base_ms, 1),
+            summary="最大增量等待类 %s：%.1fms vs 基线 %.1fms（%+.1fms）"
+            % (top_w.wait_class, top_w.cur_ms, top_w.base_ms, top_w.delta_ms), confirmed=True,
+        ))
+    biz_sqls = [s for s in sql_deltas if not s.is_maintenance]
+    if biz_sqls:
+        s0 = biz_sqls[0]
+        evs.append(EvidenceItem(
+            id="", source="compare.sql_delta", kind="measured", category="sql_delta",
+            metric="sql_delta", value=round(s0.delta_db_ms, 1), contribution_pct=s0.delta_share_pct,
+            objects=(s0.sql_id,) if s0.sql_id else (),
+            summary="头号增量 SQL %s：增量占比 %.1f%%（驱动=%s）" % (s0.sql_id or "?", s0.delta_share_pct, s0.driver),
+            confirmed=True,
+        ))
+    if cfg_diffs:
+        names = [str(r.get("param_name") or r.get("name") or r.get("param") or "")
+                 for r in cfg_diffs[:4] if r.get("param_name") or r.get("name") or r.get("param")]
+        evs.append(EvidenceItem(
+            id="", source="compare.config_diff", kind="measured", category="change",
+            metric="config_diff_count", value=len(cfg_diffs), objects=tuple(names),
+            summary="两窗口间参数变化 %d 项：%s" % (len(cfg_diffs), "、".join(names) or "见明细"), confirmed=True,
+        ))
+    return tuple(evs)
+
+
 def compute_compare(
     *,
     cur_window: Tuple[int, int],
@@ -137,14 +202,13 @@ def compute_compare(
     skipped_items: Sequence[str] = (),
 ) -> CompareReport:
     """纯函数计算故障窗口与基线窗口的 4 维差值与证据列表。"""
-    cur_db = _sum_db_time_ms(cur_load_rows)
-    base_db = _sum_db_time_ms(base_load_rows)
+    cur_db = _sum_db_time_ms(cur_load_rows, cur_window)
+    base_db = _sum_db_time_ms(base_load_rows, base_window)
     delta_db = cur_db - base_db if cur_db is not None and base_db is not None else None
     ratio_db = (cur_db / base_db) if cur_db is not None and base_db and base_db > 0 else None
 
     cur_w = _agg_waits(cur_wait_rows, cur_window)
     base_w = _agg_waits(base_wait_rows, base_window)
-    # 只有窗口本身有完整计时记录，缺席的类别才代表该窗口没有这种等待。
     cur_default = 0.0 if any(v is not None for v in cur_w.values()) else None
     base_default = 0.0 if any(v is not None for v in base_w.values()) else None
     w_deltas: List[WaitDelta] = []
@@ -152,68 +216,17 @@ def compute_compare(
         c_ms, b_ms = cur_w.get(cls, cur_default), base_w.get(cls, base_default)
         if c_ms is None or b_ms is None:
             continue
-        d_ms = c_ms - b_ms
-        r_val = (c_ms / b_ms) if b_ms > 0 else None
-        w_deltas.append(WaitDelta(wait_class=cls, cur_ms=c_ms, base_ms=b_ms, delta_ms=d_ms, ratio=r_val))
+        w_deltas.append(WaitDelta(wait_class=cls, cur_ms=c_ms, base_ms=b_ms,
+                                  delta_ms=c_ms - b_ms, ratio=(c_ms / b_ms) if b_ms > 0 else None))
     w_deltas.sort(key=lambda w: w.delta_ms, reverse=True)
 
     sql_deltas = tsql.analyze_sql_deltas(sql_compare_rows, (), ())
     cfg_diffs = tuple(dict(r) for r in config_diff_rows if isinstance(r, Mapping))
-
-    evs: List[EvidenceItem] = []
-    ratio_txt = ("（%.2fx）" % ratio_db) if ratio_db is not None else ""
-    if delta_db is not None:
-        evs.append(EvidenceItem(
-            id="", source="compare.load", kind="measured", category="time_model",
-            metric="db_time_delta_ms", value=round(delta_db, 1), baseline=round(base_db, 1),
-            summary="数据库总耗时：故障段 %.1fms vs 基线段 %.1fms，变化 %+.1fms%s"
-            % (cur_db, base_db, delta_db, ratio_txt),
-            confirmed=True,
-        ))
-    if w_deltas and w_deltas[0].delta_ms > 0:
-        top_w = w_deltas[0]
-        evs.append(EvidenceItem(
-            id="", source="compare.wait", kind="measured", category="wait",
-            metric=top_w.wait_class, value=round(top_w.cur_ms, 1), baseline=round(top_w.base_ms, 1),
-            summary="最大增量等待类 %s：%.1fms vs 基线 %.1fms（%+.1fms）"
-            % (top_w.wait_class, top_w.cur_ms, top_w.base_ms, top_w.delta_ms),
-            confirmed=True,
-        ))
-    biz_sqls = [s for s in sql_deltas if not s.is_maintenance]
-    if biz_sqls:
-        s0 = biz_sqls[0]
-        evs.append(EvidenceItem(
-            id="", source="compare.sql_delta", kind="measured", category="sql_delta",
-            metric="sql_delta", value=round(s0.delta_db_ms, 1), contribution_pct=s0.delta_share_pct,
-            objects=(s0.sql_id,) if s0.sql_id else (),
-            summary="头号增量 SQL %s：增量占比 %.1f%%（驱动=%s）" % (s0.sql_id or "?", s0.delta_share_pct, s0.driver),
-            confirmed=True,
-        ))
-    if cfg_diffs:
-        names = [
-            str(r.get("param_name") or r.get("name") or r.get("param") or "")
-            for r in cfg_diffs[:4]
-            if r.get("param_name") or r.get("name") or r.get("param")
-        ]
-        evs.append(EvidenceItem(
-            id="", source="compare.config_diff", kind="measured", category="change",
-            metric="config_diff_count", value=len(cfg_diffs), objects=tuple(names),
-            summary="两窗口间参数变化 %d 项：%s" % (len(cfg_diffs), "、".join(names) or "见明细"),
-            confirmed=True,
-        ))
-
+    evs = _build_compare_evidence(cur_db, base_db, delta_db, ratio_db, w_deltas, sql_deltas, cfg_diffs)
     return CompareReport(
-        cur_window=cur_window,
-        base_window=base_window,
-        cur_db_time_ms=cur_db,
-        base_db_time_ms=base_db,
-        db_time_delta_ms=delta_db,
-        db_time_ratio=ratio_db,
-        wait_deltas=tuple(w_deltas[:6]),
-        sql_deltas=sql_deltas,
-        config_diffs=cfg_diffs,
-        evidence=tuple(evs),
-        skipped_items=tuple(skipped_items),
+        cur_window=cur_window, base_window=base_window, cur_db_time_ms=cur_db, base_db_time_ms=base_db,
+        db_time_delta_ms=delta_db, db_time_ratio=ratio_db, wait_deltas=tuple(w_deltas[:6]),
+        sql_deltas=sql_deltas, config_diffs=cfg_diffs, evidence=evs, skipped_items=tuple(skipped_items),
     )
 
 

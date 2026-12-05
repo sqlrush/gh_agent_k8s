@@ -14,16 +14,16 @@ sql: |
   SELECT s.snapshot_id,
          to_char(s.start_ts, 'YYYY-MM-DD HH24:MI:SS') AS start_ts,
          to_char(s.end_ts, 'YYYY-MM-DD HH24:MI:SS') AS end_ts,
-         COALESCE(max(CASE WHEN t.snap_stat_name = 'DB_TIME' THEN t.snap_value END), 0)::bigint AS db_time,
-         COALESCE(max(CASE WHEN t.snap_stat_name = 'CPU_TIME' THEN t.snap_value END), 0)::bigint AS cpu_time,
-         COALESCE(max(CASE WHEN t.snap_stat_name = 'DATA_IO_TIME' THEN t.snap_value END), 0)::bigint AS data_io_time,
-         COALESCE(max(CASE WHEN t.snap_stat_name = 'NET_SEND_TIME' THEN t.snap_value END), 0)::bigint AS net_send_time,
-         COALESCE(d.xact_commit, 0)::bigint AS xact_commit,
-         COALESCE(d.xact_rollback, 0)::bigint AS xact_rollback,
-         COALESCE(d.blks_read, 0)::bigint AS blks_read,
-         COALESCE(d.blks_hit, 0)::bigint AS blks_hit,
-         COALESCE(d.temp_bytes, 0)::bigint AS temp_bytes,
-         COALESCE(d.deadlocks, 0)::bigint AS deadlocks
+         max(CASE WHEN t.snap_stat_name = 'DB_TIME' THEN t.snap_value END)::bigint AS db_time,
+         max(CASE WHEN t.snap_stat_name = 'CPU_TIME' THEN t.snap_value END)::bigint AS cpu_time,
+         max(CASE WHEN t.snap_stat_name = 'DATA_IO_TIME' THEN t.snap_value END)::bigint AS data_io_time,
+         max(CASE WHEN t.snap_stat_name = 'NET_SEND_TIME' THEN t.snap_value END)::bigint AS net_send_time,
+         d.xact_commit::bigint AS xact_commit,
+         d.xact_rollback::bigint AS xact_rollback,
+         d.blks_read::bigint AS blks_read,
+         d.blks_hit::bigint AS blks_hit,
+         d.temp_bytes::bigint AS temp_bytes,
+         d.deadlocks::bigint AS deadlocks
     FROM snapshot.snapshot s
     LEFT JOIN snapshot.snap_global_instance_time t
       ON t.snapshot_id = s.snapshot_id AND t.snapshot_id BETWEEN {{begin_snap}} AND {{end_snap}}

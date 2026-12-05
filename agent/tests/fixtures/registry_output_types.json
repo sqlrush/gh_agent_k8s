@@ -52,7 +52,7 @@
     "text"
    ]
   ],
-  "sql_sha256": "c0627906be471b14b5d761103f80f708b1f97ea8f6a014376cc210b26163b514"
+  "sql_sha256": "b7bd247d940c21f65548280924b37bded57ffcdb788004abcfd37306a7723d2d"
  },
  "change.recent_stats": {
   "columns_a": [
@@ -417,7 +417,7 @@
     "text"
    ]
   ],
-  "sql_sha256": "6e60aef7d84c52eeaf41f7b91715abe5c37444a9d9cb445c69984c4880166859"
+  "sql_sha256": "d08dc27b83d9ed188b64fed8a4923cbf52b2ab4a998ac42de836942f0717a355"
  },
  "explain.kernel_funcs": {
   "columns_a": [

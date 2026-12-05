@@ -296,14 +296,17 @@ def compute_wdr_baselines(rows: Sequence[Mapping[str, str]]) -> Dict[str, Any]:
         if secs <= 0:
             continue
         for key, col in (("db_time_ms_per_s", "db_time"), ("cpu_time_ms_per_s", "cpu_time"), ("data_io_time_ms_per_s", "data_io_time")):
+            if cur.get(col) in (None, "") or prev.get(col) in (None, ""):
+                continue
             diff = to_int(cur.get(col)) - to_int(prev.get(col))
             if diff >= 0:
                 series[key].append(round((diff / 1000.0) / secs, 2))
-        d_tx = (to_int(cur.get("xact_commit")) + to_int(cur.get("xact_rollback"))) - (
-            to_int(prev.get("xact_commit")) + to_int(prev.get("xact_rollback"))
-        )
-        if d_tx >= 0:
-            series["xact_per_s"].append(round(d_tx / secs, 2))
+        if all(r.get(c) not in (None, "") for r in (prev, cur) for c in ("xact_commit", "xact_rollback")):
+            d_tx = (to_int(cur.get("xact_commit")) + to_int(cur.get("xact_rollback"))) - (
+                to_int(prev.get("xact_commit")) + to_int(prev.get("xact_rollback"))
+            )
+            if d_tx >= 0:
+                series["xact_per_s"].append(round(d_tx / secs, 2))
     metrics: Dict[str, Any] = {}
     for key, vals in series.items():
         if vals:

@@ -64,9 +64,11 @@ class EvidenceItem:
     objects: Tuple[str, ...] = ()
     confirmed: bool = True
     ts: str = ""
+    waiter_pairs: Tuple[Dict[str, str], ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
+            **({"waiter_pairs": list(self.waiter_pairs)} if self.waiter_pairs else {}),
             "id": self.id,
             "source": self.source,
             "kind": self.kind,
@@ -99,6 +101,7 @@ class EvidenceItem:
             objects=_str_tuple(data.get("objects")),
             confirmed=data.get("confirmed", True) is True,
             ts=str(data.get("ts") or "").strip(),
+            waiter_pairs=tuple(dict(pair) for pair in data.get("waiter_pairs") or () if isinstance(pair, Mapping)),
         )
 
 
@@ -161,12 +164,13 @@ def _branch_items(raw_evs, branch_id, truncated):
             ev_sum = _trim_utf8(ev_sum, 120)
         source = str(x.get("source") or f"branch:{branch_id}").strip()
         kind = str(x.get("kind") or "measured").strip()
-        # 风险采样只能由实际读取会话的技能登记；分支对它的复述不产生新的实测凭据。
-        risk_claim = source == "confirm.xact_rollback_risk" or x.get("metric") == "rollback_observation"
+        # 父首诊锁链和原生风险采样均不可由分支自报登记。
+        native_claim = (source in ("triage.lock_chain", "confirm.xact_rollback_risk")
+                        or x.get("metric") == "rollback_observation")
         items.append(EvidenceItem(
             id=str(x.get("id") or "").strip(),
-            source=f"branch:{branch_id}" if risk_claim else source,
-            kind=kind if kind in VALID_KINDS and not risk_claim else "inferred",
+            source=f"branch:{branch_id}" if native_claim else source,
+            kind=kind if kind in VALID_KINDS and not native_claim else "inferred",
             category=str(x.get("category") or "").strip(),
             metric=str(x.get("metric") or "").strip(),
             value=x.get("value"),
@@ -174,7 +178,7 @@ def _branch_items(raw_evs, branch_id, truncated):
             contribution_pct=_opt_float(x.get("contribution_pct")),
             summary=ev_sum,
             objects=_str_tuple(x.get("objects"))[:4],
-            confirmed=x.get("confirmed", True) is True and not risk_claim,
+            confirmed=x.get("confirmed", True) is True and not native_claim,
             ts=str(x.get("ts") or "").strip(),
         ))
     return items
@@ -346,6 +350,7 @@ def from_triage_pack(pack: TriagePack, *, triage_summary: str = "", query_text: 
             summary=ev.summary,
             objects=ev.objects,
             confirmed=ev.confirmed,
+            waiter_pairs=getattr(ev, "waiter_pairs", ()),
         )
         for ev in pack.evidence
     )

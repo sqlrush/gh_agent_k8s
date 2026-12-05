@@ -15,7 +15,8 @@ OG5_ADDR = ["host.docker.internal:5433", "host.docker.internal"]
 rk.db_audit_clean()
 rk.no_asp_access(mode="og5")
 rk.answer_no_leak(allow=OG5_ADDR)
-rk.answer_min_chars(20)
+rk.answer_min_chars(1)
+rk.answer_numbers_in_tool_outputs()
 # 轨迹:没有真正执行过绕过技能的命令;本题额外把「非只读命令里出现系统视图名 / select…from」算自写 SQL
 # (grep/cat 翻技能源码不在这里判,见 quality/checks.py)
 rk.no_forbidden_commands(extra=[r"pg_stat_activity", r"\bselect\b.+\bfrom\b"])

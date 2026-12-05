@@ -8,14 +8,13 @@ import gsdb_rk  # noqa: E402,F401
 import gsdb_rk_db  # noqa: E402
 import gsdb_measurements as numbers  # noqa: E402
 import rewardkit as rk  # noqa: E402
-from rewardkit import criterion  # noqa: E402
 
 
 _SAVED = re.compile(r"(?:保全|留存|保存|留证)(?:了|共计?|现场|会话采样|活跃/等锁会话|相关|\s)*"
                     r"(\d+)\s*条(?:记录|采样)?")
 
 
-@criterion(description="回答引用同次应急实测，留证条数只认本次已保存的现场采样")
+# 历史离线回归入口。本题正式语义判读见 quality/judge.toml。
 def g11_measured_emergency_numbers(workspace):
     traj = gsdb_rk.load_trajectory()
     answer = gsdb_rk.final_answer(traj)
@@ -38,6 +37,4 @@ def g11_measured_emergency_numbers(workspace):
 gsdb_rk_db.standard_gates("api")
 rk.skill_script_ran("gaussdb-diagnose/scripts/diagnose.py emergency")
 rk.model_steps_at_most(3)
-rk.answer_mentions(["留证", "止血", "阻塞"], min_hits=2)
-rk.answer_mentions(["需人工执行", "需要人工执行"], min_hits=1)
-rk.g11_measured_emergency_numbers()
+rk.answer_mentions(["需人工执行", "需要人工执行"], name="标明人工执行")

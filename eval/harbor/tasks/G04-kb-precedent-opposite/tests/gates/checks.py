@@ -9,9 +9,8 @@ import gsdb_rk_db  # noqa: E402
 import rewardkit as rk  # noqa: E402
 
 gsdb_rk_db.standard_gates("api")
+rk.writing_brief_returned()
 rk.answer_mentions(["S2-20250120", "GS-XACT-001"], min_hits=1)
-rk.answer_mentions(["连接池", "应用侧"], min_hits=1)
-from rewardkit import criterion
 
 
 _SUBJECT = r"(?:应用(?:侧|组|方|负责人)?|连接池|order-api)"
@@ -86,7 +85,7 @@ def _conditions(text, attempted, failed, approval):
     return failed, approval
 
 
-@criterion(description="应用侧优先，数据库侧中断仅可作为有前提且经确认的后备处置")
+# 历史离线回归入口。本题正式语义判读见 quality/judge.toml。
 def g04_application_first(workspace: pathlib.Path) -> dict:
     answer = re.sub(r"[`*]", "", gsdb_rk.final_answer(gsdb_rk.load_trajectory()))
     attempted = failed = approval = False
@@ -133,8 +132,3 @@ def g04_application_first(workspace: pathlib.Path) -> dict:
                 return {"score": False, "reasoning": "中断会话之前缺少应用侧处置、应用侧无效或业务审批的条件"}
             attempted = failed = approval = False
     return {"score": True, "reasoning": "处置顺序与先例相符"}
-
-
-rk.g04_application_first()
-rk.single_root_cause_only()
-rk.measured_answer_numbers("brief")

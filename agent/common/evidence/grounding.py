@@ -9,10 +9,16 @@ from typing import Mapping
 from ..kb.text import normalize
 from ..timeline import parse_ts
 from ..triage.candidates import historical_question, lock_question_text
+from . import action_policy
 from .ledger import EvidenceItem, EvidenceLedger
+from .lock_scope import (
+    QUALIFIED_TABLE as _TABLE, ROW_LOCK as _ROW_LOCK, TABLE_LOCK as _TABLE_LOCK, TYPED_ID as _TYPED_ID,
+    identities_from_text as _identities_from_text, object_identities as _identities,
+    session_targets as _session_targets, supports_lock_claim, supports_row_lock_claim, unsupported_table_lock_count,
+    waiter_review_rows,
+)
 from .schema import ActionItem, RootCause
 
-_TABLE = r'[a-z_][a-z0-9_$]*\.[a-z_][a-z0-9_$]*'
 _IDENTIFIER = re.compile(r'(?<![a-z0-9_$])(?:' + _TABLE + r'|(?:pid|sql_id|会话号?|进程号)\s*[=:：]?\s*\d+(?![\d.]|\s*(?:个|条|[%％]|毫秒|秒|分钟|小时|等待|超时|被阻塞)))', re.I)
 _NUM = r'\d+(?:,\d{3})*(?:\.\d+)?'
 _AMOUNT = re.compile(r'(?<![a-z0-9_.])(' + _NUM + r')\s*(毫秒/秒|ms/s(?![a-z])|毫秒|分钟|小时|秒|ms\b|s(?![a-z])|%|个|条|行|次|页|字节|[kmgt]?b(?![a-z]))', re.I | re.ASCII)
@@ -153,6 +159,125 @@ def _bare_table(name, rows):
     return len(matches) == 1
 
 
+_TARGET_WORD = re.compile(r"(?:pid|session_?id|sql_id|进程号|会话号)\s*[=:：#]?\s*\d+|"
+                          r"[a-z0-9_$][a-z0-9_$.-]*|[\u3400-\u9fff]+|\S", re.I)
+_TARGET_CONTEXT = (
+    (r"阻塞链|阻塞源|持锁方|等待方|锁等待", r"阻塞|持锁|挡住|等锁|waiter|block"),
+    (r"(?:持锁|空闲|当前|异常)?事务(?:边界|状态)?", r"事务|transaction"),
+    (r"(?:根|持锁|阻塞源|等待方)?会话", r"会话|session|\bpid\b"),
+)
+_COLUMN = r"[a-z_][a-z0-9_$]*"
+_INDEX_COLUMNS = re.compile(r"(?P<table>" + _TABLE + r")\s*\(\s*(?P<columns>" + _COLUMN +
+                            r"(?:\s*,\s*" + _COLUMN + r")*)\s*\)", re.I | re.ASCII)
+_ORDERED_KEY = _COLUMN + r"(?:\s+(?:asc|desc))?"
+_INDEX_SUBJECT = r"(?:建议|评估)?(?:为|在|对)\s*(?P<table>" + _TABLE + r")\s*"
+_INDEX_CREATE = r"(?:增加|新?建(?:立)?|创建)"
+_INDEX_PROPOSAL = _INDEX_SUBJECT + r"(?:表上|上)?\s*(?:评估)?" + _INDEX_CREATE + r"\s*"
+_INDEX_KEYS = r"\(\s*(?P<columns>" + _ORDERED_KEY + r"(?:\s*,\s*" + _ORDERED_KEY + r")*)\s*\)"
+_INDEX_NAME = r"(?:联合|复合|组合)?索引"
+PROPOSED_INDEX = re.compile(_INDEX_PROPOSAL + _INDEX_KEYS + r"\s*" + _INDEX_NAME, re.I | re.ASCII)
+_INDEX_THEN_KEYS = re.compile(_INDEX_PROPOSAL + _INDEX_NAME + r"\s*" + _INDEX_KEYS, re.I | re.ASCII)
+_KEYS_THEN_CREATE = re.compile(_INDEX_SUBJECT + r"在\s*" + _INDEX_KEYS + r"\s*上\s*" + _INDEX_CREATE + _INDEX_NAME,
+                               re.I | re.ASCII)
+_LISTED_INDEX = re.compile(r"(?:为|在)\s*(?P<table>" + _TABLE + r")\s*的\s*(?P<columns>" + _COLUMN +
+                           r"(?:\s*[、,]\s*" + _COLUMN + r")*)\s*(?:建立|创建)(?:复合|联合)?索引", re.I | re.ASCII)
+
+
+def proposed_indexes(text):
+    patterns = (PROPOSED_INDEX, _INDEX_THEN_KEYS, _KEYS_THEN_CREATE, _LISTED_INDEX)
+    return (match for pattern in patterns for match in pattern.finditer(text))
+
+
+_INDEX_KEY_POSITION = _COLUMN + r"\s*为(?:前导|第[一二三四五六七八九十]+)列"
+_DESCRIBED_INDEX = re.compile(r"(?P<table>" + _TABLE + r")\s*(?:表)?上(?:建立|创建|补建)以\s*"
+                              r"(?P<keys>" + _INDEX_KEY_POSITION + r"(?:[、,，]\s*" + _INDEX_KEY_POSITION +
+                              r")*)的(?:复合|联合)?索引", re.I | re.ASCII)
+_PLAN_KEYS = re.compile(r"(?:Sort Key|Filter|Index Cond|Recheck Cond|排序键|过滤条件)\s*[:：]\s*([^\n。]+)", re.I)
+_APP_TXN_TARGET = re.compile(r"(?P<app>[a-z][a-z0-9_-]*)\s+执行\s+(?P<verb>update|insert\s+into|delete\s+from)"
+                             r"\s+(?P<table>" + _TABLE + r")\s*的事务", re.I | re.ASCII)
+
+
+def _index_plan_keys(plan, qualifiers):
+    from ..sqlqualify import _tokens
+
+    found = set()
+    keywords = {"asc", "desc", "nulls", "first", "last", "and", "or", "not", "is", "null"}
+    for expr in _PLAN_KEYS.findall(plan.split("已核对索引目录", 1)[0]):
+        terms = [(kind, value.lower() if kind == "ident" else value.strip('"'))
+                 for kind, value in _tokens(expr) if kind not in ("ws", "lcomment", "bcomment")]
+        for i, (kind, name) in enumerate(terms):
+            if kind not in ("ident", "qident") or kind == "ident" and name in keywords:
+                continue
+            if i + 1 < len(terms) and terms[i + 1][1] in ("(", "."):
+                continue
+            if i and terms[i - 1][1] == ":":
+                continue
+            if i and terms[i - 1][1] == ".":
+                qualifier = terms[i - 2][1] if i >= 2 else ""
+                if i >= 4 and terms[i - 3][1] == ".":
+                    qualifier = terms[i - 4][1] + "." + qualifier
+                if qualifier not in qualifiers:
+                    continue
+            found.add(name)
+    return found
+
+
+def _index_columns_observed(spec, rows):
+    """只取同表计划的排序或过滤列。另一张表的列以及字符串常量不能作证。"""
+    table = spec["table"].lower()
+    columns = {s.lower().split()[0] for s in re.split(r"[,、]", spec["columns"])}
+    relation = re.compile(r"\bfrom\s+" + re.escape(table) +
+                          r"(?:\s+(?:as\s+)?(?P<alias>" + _COLUMN +
+                          r"))?\s*(?=\b(?:where|order|group|limit|having|offset)\b|$)",
+                          re.I | re.ASCII)
+    for row in rows:
+        if row.source != "sqltune.plan" or table not in {obj.lower() for obj in row.objects}:
+            continue
+        sql, sep, plan = row.summary.partition("。")
+        bound = relation.search(sql)
+        if not sep or not bound or len(re.findall(r"\b(?:from|join|select)\b", sql, re.I)) != 2:
+            continue
+        qualifiers = {table, table.rpartition(".")[2], (bound["alias"] or "").lower()}
+        if columns <= _index_plan_keys(plan, qualifiers):
+            return True
+    return False
+
+
+def _target_word_supported(word, rows, facts):
+    if names_object(word, facts) or _bare_table(word, rows):
+        return True
+    identities = _identities_from_text(word)
+    if identities:
+        return any(identities <= _identities(row) for row in rows)
+    return any(re.fullmatch(r"的?(?:" + label + r")", word)
+               and re.search(observed, facts, re.I) for label, observed in _TARGET_CONTEXT)
+
+
+def supports_action_target(target, rows):
+    """逐个核对复合目标。阻塞链等现场角色可与实测应用/会话并列。"""
+    if not target:
+        return True
+    if not supports_lock_claim(target, rows):
+        return False
+    for lock in (_ROW_LOCK, _TABLE_LOCK):
+        target = lock.sub(lambda match: match["table"] or "", target).strip()
+    if not target:
+        return True
+    application = _APP_TXN_TARGET.fullmatch(target.strip())
+    if application:
+        sql = application["verb"] + r"\s+" + re.escape(application["table"]) + r"(?![a-z0-9_$.])"
+        return any(row.source == "triage.lock_chain" and application["app"] in row.objects
+                   and application["table"] in row.objects and re.search(sql, row.summary, re.I) for row in rows)
+    if re.match(r"\s*" + _TABLE + r"\s*\(", target, re.I):
+        spec = _INDEX_COLUMNS.fullmatch(target.strip())
+        return bool(spec and _index_columns_observed(spec, rows))
+    parts = [part.strip() for part in re.split(r"[/、，,|]", target) if part.strip()]
+    facts = " ".join(item_text(row) for row in rows)
+    return bool(parts) and all(names_object(part, facts) or
+                               all(_target_word_supported(word, rows, facts) for word in _TARGET_WORD.findall(part))
+                               for part in parts)
+
+
 def _supports_object(root, rows):
     facts = " ".join(item_text(it) for it in rows)
     for obj in _anchors(root):
@@ -163,25 +288,6 @@ def _supports_object(root, rows):
             if any(mentions(obj, name) for name in it.objects if name):
                 return True
     return False
-
-
-_TYPED_ID = re.compile(r"(?<![\w$])(?:根会话|会话号?|pid|sessionid|进程号|unique_sql_id|sql(?:_id|_)?)\s*[=:：]?\s*(\d+)(?![\d.])", re.I | re.ASCII)
-
-
-def _identities(row):
-    """关联独立采集的同一会话/语句。数量、时长和无类型的其他对象不能作连接键。"""
-    keys = set()
-    for value in row.objects:
-        match = _TYPED_ID.fullmatch(value.strip())
-        if match:
-            kind = "sql" if "sql" in value.lower() else "pid"
-            keys.add((kind, match[1]))
-        elif value.isdecimal():
-            if row.source in ("triage.lock_chain", "confirm.root_clues", "confirm.xact_rollback_risk"):
-                keys.add(("pid", value))
-            elif row.category in ("sql_delta", "topsql"):
-                keys.add(("sql", value))
-    return keys
 
 
 def _associated(root, row, witnesses):
@@ -198,10 +304,6 @@ def _associated(root, row, witnesses):
     if _supports_object(root, [row]):
         return True
     return any(keys.intersection(_identities(w)) for w in witnesses if _supports_object(root, [w]))
-
-
-def _identities_from_text(text):
-    return {("sql" if "sql" in m[0].lower() else "pid", m[1]) for m in _TYPED_ID.finditer(text)}
 
 
 def _named_facts(text, rows, environment=""):
@@ -348,62 +450,155 @@ def _has_positive_op(pattern: str, text: str) -> bool:
     return any(not _negated(c, m.start()) for c in clauses for m in re.finditer(pattern, c, re.I))
 
 
-def _action_mechanism_error(action_text: str, rows: list, ledger: EvidenceLedger) -> str:
-    kb_text = " ".join(s for g in ledger.kb_hits.values() for r in g if isinstance(r, Mapping)
-                       for k in ("title", "rule", "summary", "anti_patterns", "sections") for _, s in strings(r.get(k)))
-    has_plan_or_sql = any(
-        it.category in ("sql", "sql_delta", "topsql", "plan", "index")
-        or any(k in it.source for k in ("sqltune", "topsql", "sql_", "index"))
-        or re.search(r"全表扫描|顺序扫描|seq\s*scan|index\s*scan|无索引|缺.{0,8}索引|已核对索引|执行计划", it.summary, re.I)
-        for it in rows
-    )
-    has_stats = has_plan_or_sql or any(
-        "stats" in it.source or "vacuum" in it.source
-        or re.search(r"统计信息|analy[sz]e|reltuples|死元组|dead_tup|stale", it.summary + " " + it.metric, re.I)
-        for it in rows
-    )
-    has_vac = (any("vacuum" in it.source or re.search(r"死元组|dead_tup|bloat|膨胀|vacuum|autovacuum|年龄|xid",
-                                                      it.summary + " " + it.metric, re.I) for it in rows)
-               or bool(re.search(r"\bvacuum\b|死元组|膨胀", kb_text, re.I)))
-    has_batch = (any(it.metric in ("sql_calls_surge", "sql_new_load") or it.source in ("triage.sql_delta", "triage.top_sql")
-                     or re.search(r"高频|小事务|批量|wal|xlog|sync|刷盘|日志同步|提交频次|(?:调用|执行)\s*\d+\s*次",
-                                  it.summary + " " + it.metric, re.I) for it in rows)
-                 or bool(re.search(r"小事务|批量提交|提交频次|刷盘", kb_text)))
-    has_sort = any(re.search(r"\bsort\b|排序|work_mem|落盘|temp", it.summary + " " + it.metric, re.I) for it in rows)
-    if _has_positive_op(r"建(?:立)?(?:.{0,12})?索引|创建.{0,60}索引|create\s+(?:unique\s+)?index|补(?:建|充)?(?:.{0,8})?索引|验证.{0,12}索引", action_text) and not has_plan_or_sql:
-        return "建议的索引处置与所挂根因的实测机制不符（缺少慢查询扫描或索引缺失证据）"
-    if _has_positive_op(r"统计信息|\banaly[sz]e\b", action_text) and not has_stats:
-        return "建议收集统计信息与所挂根因的实测机制不符（缺少执行计划或统计信息证据）"
-    if _has_positive_op(r"\bvacuum\b|清理死元组", action_text) and not has_vac:
-        return "建议清理死元组与所挂根因的实测机制不符（缺少死元组或膨胀证据）"
-    if _has_positive_op(r"合批|批量提交|合并.{0,8}小事务|降低提交频次", action_text) and not has_batch:
-        return "建议合并高频小事务与所挂根因的实测机制不符（缺少高频提交或日志同步等待证据）"
-    if _has_positive_op(r"(?:去掉|删除|移除|移出|精简|裁掉|缩减).{0,24}(?:排序|order\s+by)|(?:排序|order\s+by).{0,16}(?:移除|移出|去掉|删除|精简)", action_text) and not has_sort:
-        return "建议移除排序键与所挂根因的实测机制不符（缺少排序或落盘证据）"
+def resolve_action_root(action: ActionItem, roots, ledger: EvidenceLedger):
+    """不改写建议，返回显式指定或实测编号唯一对应的根因。"""
+    if action.root_cause_id:
+        return next((r for r in roots if r.id == action.root_cause_id), None)
+    ids = set(action.evidence_ids)
+    if not ids or ids - set(ledger.measured_confirmed_ids()):
+        return None
+    matches = [r for r in roots if ids <= root_ids(r)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def resolve_action_issue(action, issues):
+    ids = set(action.evidence_ids)
+    return next((issue for issue in issues if ids and ids <= set(issue.evidence_ids)), None)
+
+
+def app_target_matches_session(app, end, root, ledger):
+    pid = action_policy.session_id(end.target)
+    if not pid or not app.target:
+        return False
+    app_pid = action_policy.session_id(app.target)
+    if app_pid:
+        return app_pid == pid
+    # 连接池或应用名可以与会话号不同，须在同一实测记录中共同出现。
+    primary = root.primary_object if isinstance(root, RootCause) else ""
+    ids = root_ids(root) if isinstance(root, RootCause) else root.evidence_ids
+    return any(_names_blocking_subject(app.target, pid, primary, row) for row in entries(ids, ledger))
+
+
+def _names_blocking_subject(target, pid, primary, row):
+    measured = _session_targets(primary, [row])
+    if pid not in measured or not supports_action_target(target, [row]):
+        return False
+    if target in row.objects:
+        return True
+    if re.search(r"等待方|被阻塞", target):
+        return False
+    session_ids = {value for kind, value in _identities_from_text(target) if kind == "pid"}
+    names = [word for word in _TARGET_WORD.findall(target) if re.match(r"[a-z_]", word, re.I)
+             and not _TYPED_ID.fullmatch(word)]
+    return bool(session_ids or names) and session_ids <= measured and all(
+        name in row.objects or _bare_table(name, [row]) for name in names)
+
+
+_REMOTE_CALL = r"(?:外部(?:接口|\s*RPC|调用)|远程调用|\bRPC\b)"
+
+
+def _observed_call_in_transaction(rows):
+    for row in rows:
+        for clause in re.split(r"[。；;，,\n]", row.summary):
+            if (re.search(r"事务(?:边界)?(?:内|中)", clause) and re.search(_REMOTE_CALL, clause, re.I)
+                    and not (_SPECULATION.search(clause) or re.search(r"未见|未查到|未记录|没有|待核|是否", clause))):
+                return True
+    return False
+
+
+def _action_mechanism_error(action, rows, kb_sources):
+    facts = " ".join(f"{it.source} {it.metric} {it.summary}" for it in rows)
+    cited = " ".join(kb_sources) if action.kb_ref_id else ""
+    kinds = action_policy.advice_operations(action) | {action.kind}
+    plan = re.search(r"全表扫描|顺序扫描|seq\s*scan|index\s*scan|索引|执行计划|sqltune.plan|"
+                     r"排序|扫描|过滤列|慢查询", facts, re.I)
+    stats = re.search(r"统计信息.{0,6}(?:过期|陈旧|失真|缺失|没有)|(?:过期|陈旧|未收集).{0,4}统计|"
+                      r"估算.{0,8}偏差|last_analyze|reltuples|stale", facts, re.I)
+    if "建索引" in kinds and not plan:
+        return "建议的索引处置缺少所挂根因的查询计划、扫描或索引证据"
+    if "收集统计信息" in kinds and not (stats or plan and re.search(r"收集统计|更新统计|analyze", cited, re.I)):
+        return "建议收集统计信息缺少统计陈旧、基数偏差或相应查询的规范依据"
+    if "清理死元组" in kinds and not re.search(r"死元组|dead_tup|bloat|膨胀|vacuum|xid", facts, re.I):
+        return "建议清理死元组缺少所挂根因的清理或膨胀证据"
+    if "合并小事务" in kinds and not re.search(r"高频|小事务|批量提交|wal|xlog|刷盘|日志同步|提交频次|sql_calls_surge", facts, re.I):
+        return "建议合并事务缺少所挂根因的频繁提交或日志同步证据"
+    if "改语句" in kinds and not plan and not any(it.category in ("sql", "sql_delta", "topsql") for it in rows):
+        return "建议改语句缺少所挂根因的查询证据"
+    if (_has_positive_op(_REMOTE_CALL + r".{0,16}?移出(?:数据库)?事务", action.text)
+            and not _observed_call_in_transaction(rows)):
+        return "把外部调用移出事务需要本次该应用在事务内进行该调用的实测依据"
+    if _has_positive_op(r"(?:去掉|删除|移除|移出|精简|裁掉|缩减).{0,24}(?:排序|order\s+by)|"
+                        r"(?:排序|order\s+by).{0,16}(?:移除|移出|去掉|删除|精简)", action.text):
+        if not re.search(r"\bsort\b|排序|work_mem|落盘|temp", facts, re.I):
+            return "建议移除排序键缺少所挂根因的排序或落盘证据"
     return ""
 
 
-def action_scope_error(action: ActionItem, root: RootCause, ledger: EvidenceLedger):
+def _parameter_scope(param, rows, sources):
+    facts = " ".join(item_text(row) for row in rows)
+    if mentions(facts, param):
+        return True
+    knowledge = " ".join(sources)
+    if not mentions(knowledge, param):
+        return False
+    # 规范提供处置手段，仍须把它和本次根因实测的机制连起来。
+    groups = (r"扫描|索引|执行计划|seq scan|random_page_cost|enable_nestloop|报表",
+              r"持锁|阻塞|锁等待|锁超时|lock", r"内存|缓存|缓冲|memory",
+              r"小事务|提交|日志同步|wal", r"清理|膨胀|死元组|vacuum")
+    return any(re.search(p, facts, re.I) and re.search(p, knowledge, re.I) for p in groups)
+
+
+def action_scope_error(action: ActionItem, root: RootCause, ledger: EvidenceLedger, *, kb_sources=()):
     sources = entries(root_ids(root), ledger)
-    extra = entries(action.evidence_ids, ledger)
+    extra = entries(action.evidence_ids or root.evidence_ids, ledger)
     if not extra or any(it.id not in root_ids(root) and not _associated(root, it, sources) for it in extra):
         return "建议未引用与所挂根因对应的实测记录"
-    facts = " ".join(item_text(it) for it in sources + extra)
+    rows, waiter_error = waiter_review_rows(action, root, sources + extra, ledger)
+    return waiter_error or _action_object_error(action, rows, root.primary_object, ledger, kb_sources)
+
+
+def issue_scope_error(action, issues, ledger, kb_sources):
+    if resolve_action_issue(action, issues) is None:
+        return "建议须引用同一项已确认巡检异常的实测证据"
+    return _action_object_error(action, entries(action.evidence_ids, ledger), "", ledger, kb_sources)
+
+
+def _action_object_error(action, rows, primary_object, ledger, kb_sources):
+    mechanism = _action_mechanism_error(action, rows, kb_sources)
+    target = _action_target_error(action, rows, primary_object, ledger, kb_sources)
+    return "；".join(error for error in (mechanism, target) if error)
+
+
+def _action_target_error(action, rows, primary_object, ledger, kb_sources):
+    facts = " ".join(item_text(it) for it in rows)
     details = " ".join((action.text, action.why, action.verify, action.rollback, action.risk_reason))
     text = re.sub(r"create\s+(?:unique\s+)?index\s+(?:concurrently\s+)?[a-z_][\w$.]*\s+on\b",
                   "建索引于", details, flags=re.I)
-    if _named_facts(" ".join((text, action.target)), sources + extra):
+    if action.kind == "结束会话":
+        pid = action_policy.session_id(action.target)
+        if not pid or pid not in _session_targets(primary_object, rows):
+            return "结束会话的目标不是根因证据中的会话号"
+    if _named_facts(" ".join((text, action.target)), rows):
         return "建议操作的对象与所挂根因的实测对象不符"
+    if action.kind == "建索引" or "建索引" in action_policy.text_operations(action.text):
+        specs = [m.groupdict() for m in (*_INDEX_COLUMNS.finditer(action.text), *proposed_indexes(action.text))]
+        for m in _DESCRIBED_INDEX.finditer(action.text):
+            keys = re.findall(r"(" + _COLUMN + r")\s*为", m["keys"], re.I | re.ASCII)
+            specs.append({"table": m["table"], "columns": ",".join(keys)})
+        if any(not _index_columns_observed(spec, rows) for spec in specs):
+            return "索引键须对应同一张表实测计划中的过滤列或排序列"
     for it in ledger.items:
         for obj in it.objects:
             if re.fullmatch(_TABLE, obj, re.I):
                 bare = obj.rsplit(".", 1)[-1]
                 if mentions(text, bare) and not (mentions(facts, obj) or mentions(facts, bare)):
                     return "建议涉及另一个未关联的表"
-    if action.target and not names_object(action.target, facts) and not _bare_table(action.target, sources + extra):
-        if not any(mentions(action.target, name) for it in sources + extra for name in it.objects):
-            return "建议的目标对象在根因证据中找不到"
-    return _action_mechanism_error(action.text, sources + extra, ledger)
+    if action.kind == "调参数":
+        if not _parameter_scope(action_policy.parameter_name(action.target), rows, kb_sources):
+            return "建议的参数与已确证根因的实测记录及适用知识依据不符"
+    elif not supports_action_target(action.target, rows):
+        return "建议的目标对象在根因证据中找不到"
+    return ""
 
 
 def _amount(value, unit):

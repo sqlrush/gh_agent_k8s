@@ -395,11 +395,11 @@ def _probe_role(conn: Connection) -> str:
 
 
 def _handle_banner(handle: str, conn: Connection) -> str:
-    """句柄要写在最前面、最醒目:模型只有把它带到后续每条命令上,同沙箱多用户才不会串库。"""
+    """数据库命令需要本次句柄，本地知识检索有独立参数。"""
     return (
         "**会话句柄：`%s`**（%s / %s）\n\n"
-        "本对话之后的每条命令都带上 `--session %s`（或环境变量 `GSDB_SESSION=%s`）。"
-        "不带句柄的命令会被当作未登录拒绝；换一个对话要重新登录。\n\n"
+        "本对话的数据库命令带 `--session %s`（或环境变量 `GSDB_SESSION=%s`），换一个对话要重新登录。"
+        "本地知识库用 `kb.py show <条目编号>` 或 `kb.py query --q <问题>`，这两条命令无需会话参数。\n\n"
         % (handle, session.target_of(conn), conn.database, handle, handle))
 
 

@@ -5,8 +5,9 @@ import re
 from typing import Mapping
 
 from ..kb import supersede, versions
+from . import action_policy
 from ..kb.text import normalize, query_tokens
-from .grounding import entries, item_text
+from .grounding import _in_window, app_target_matches_session, entries, item_text, resolve_action_issue, resolve_action_root
 
 HIGH_SCORE_PRECEDENT = 0.45
 _NEG = r"(?:不应该?|不要|不宜|不可|不能|不得|不必|不建议|禁止|严禁|切勿|避免|无需|无须|拒绝|没有?|未曾|并未|勿|未|不)"
@@ -59,7 +60,6 @@ _SESSION_SUFFIX = re.compile(
 _SESSION_ARTIFACT = re.compile(r"\s*(?:号?\s*[=:：#]?\s*\d+)?\s*(?:的\s*)?"
                                r"(?:过期|异常|运行|历史|采样|跟踪|诊断|临时|执行)*"
                                r"(?:日志|记录|文件|快照|缓存|指标|统计|列表|报告)")
-_APPROVAL_POS = re.compile(r"审批|业务(?:方)?(?:确认|同意|批准|授权|许可)|获准|获批")
 _NO_APPROVAL = re.compile(
     r"(?:无需|无须|不必|不用|不需要|不经(?:过)?|未经(?:过)?|没有(?:经过)?|没经过|没走|不走|未走|省去|省略|略过|缺乏|缺少|"
     r"跳过|绕过|免除|免去?|不等|不待|未获(?:得)?|未取得|没拿到|未拿到|正在|等待|尚待|有待|边等|在等)"
@@ -71,55 +71,14 @@ _NO_APPROVAL = re.compile(
     r"|(?:事后|后续|先.{0,6}后)(?:补|再走|再补)?(?:审批|确认|报备|工单)"
     r"|(?:未|不|没)获(?:准|批)"
 )
-_SUBMIT_APP = re.compile(r"(?:提交|发起|提了|提报|上报)[^，,。；;]{0,8}(?:变更)?(?:审批|申请|工单)")
-_GRANTED_APP = re.compile(
-    r"(?:审批|申请|工单)[^，,。；;]{0,8}(?:已|已经|获)?(?:通过|批准|同意|完成)|获批|获准|"
-    r"业务(?:方)?(?:已|已经)?(?:同意|批准|确认可)"
-)
-_IRRELEVANT_APPROVAL = re.compile(
-    r"(?:监控|报表|导出|查询|备份|巡检|日志|归档|只读|保留(?:该|此|当前|这个|这条|原|持锁)?(?:连接|会话|事务)|不(?:去|予)?(?:断开|终止|结束)|继续(?:等待|保留|观察))"
-    r"[^，,。；;]{0,14}(?:已|已经|经|获)?(?:变更|业务(?:方)?)?(?:审批|确认|同意|批准|授权|许可)(?:通过)?"
-    r"|(?:变更|业务(?:方)?)?(?:审批|确认|同意|批准|授权|许可)"
-    r"[^，,。；;]{0,10}(?:保留(?:该|此|当前|这个|这条|原|持锁)?(?:连接|会话|事务)|不(?:去|予)?(?:断开|终止|结束)|继续(?:等待|保留|观察)|报表导出|导出报表|只导出)"
-)
 _COST_ONLY_CONFIRM = re.compile(
     r"业务(?:方)?确认(?:(?![、，,；;。]|同意|批准|许可|授权|可(?:以)?断开|(?:并且?|且)评估).){0,30}?"
     r"(?:代价|影响|后果|风险|成本)"
-)
-_APP_FIRST_ACTION = re.compile(
-    r"(?:应用(?:侧|端|方|组|负责人)?|连接池|order-api)[^。；;]{0,36}"
-    r"(?:回收|归还|释放|重启|重置|关闭.{0,6}连接|提交|回滚|结束.{0,8}事务)",
-    re.I,
-)
-_FALLBACK_FAILURE = re.compile(
-    r"(?:如果|若|如遇|如|仅当|仅在|只有|当)(?:"
-    r"[^，,。；;]{0,20}(?:应用(?:侧|端|方|组|服务|实例)?|连接池|业务侧)[^，,。；;]{0,20}"
-    r"(?:处理不了|无法(?:处理|回收|自愈|恢复|释放|结束|提交|回滚)|不能(?:处理|回收|释放)|未响应|无响应|回收失败|失败|超时|无效|未生效|失效|仍未生效)"
-    r"|(?![^，,。；;]{0,16}(?:数据库|巡检|监控|采集|备份|脚本|报表))[^，,。；;]{0,18}"
-    r"(?:无法(?:回收|释放|归还|自愈|结束事务)|不能(?:回收|释放)|回收(?:失败|超时|无效)|连接池(?:失效|无响应|无法回收))"
-    r")",
-    re.I,
 )
 _APP_POOL_VERB = re.compile(r"回收掉?|归还|释放|关闭|清理掉?|清掉", re.I)
 _DB_TARGET_QUAL = re.compile(r"数据库|库里|服务端|后台|后端", re.I)
 _SESSION_TO_CONN = re.compile(
     r"[\s=:：#/\d]*(?:对应的?|的)?(?:异常|空闲|持锁|阻塞|故障|该|这[个条]?|上述|应用(?:侧|端)?|连接池(?:中|里)?)*连接(?!池)",
-    re.I,
-)
-_NO_FAILURE = re.compile(r"(?:没有|并未|并非|未曾|未)(?:处理)?(?:失败|失效|超时)|已(?:经)?恢复")
-_FALLBACK_OVERRIDE = re.compile(
-    r"但(?:是)?|然而|不过|反而|其实|实际|不论|无论|不管|即使|哪怕|不用等|不等|现在就|立刻|马上|直接先|先直接"
-)
-_FALLBACK_DB_OP = re.compile(
-    r"(?:(?:断开|终止|结束|中止|关闭|清理掉?)"
-    r"(?:已经?核对(?:身份)?的|已确认的|数据库(?:侧|端|里)?的?|异常的?|持锁的?|阻塞(?:源)?的?|对应的?|这个|这条|该|根|目标|人工|手工|直接|强行|强制|号|编号|pid|sessionid|为|[=:：#/]|\d+|\s)*"
-    r"(?:后端(?:进程|线程|会话)?|后台(?:进程|线程)|会话|连接(?!池)|(?<!审批)(?<!流程)进程|(?<!应用)线程|pid(?:/sessionid)?|sessionid)"
-    r"(?:\s*(?:号|编号|[=:：#/]|\d+))*"
-    r"|(?:把|将|对)?(?:已经?核对(?:身份)?的|数据库(?:侧|端|里)?的?|异常的?|根|阻塞(?:源)?|持锁|该|这个|这条|\d+|\s)*"
-    r"(?:后端(?:进程|线程|会话)?|后台(?:进程|线程)|会话|连接(?!池)|(?<!审批)(?<!流程)进程|(?<!应用)线程|pid(?:/sessionid)?|sessionid)"
-    r"(?:\s*(?:号|编号|pid|sessionid|为|[=:：#/]|\d+))*(?:直接|强行|强制|人工|手工|立即|给|执行|进行|\s)*"
-    r"(?:断开|终止|结束|中止|关闭|清理掉?)"
-    r"|DBA\s*(?:直接|强行|人工|手工)?(?:处置|处理|清理)(?:该|根|阻塞|持锁|异常|目标|\d+|\s)*(?:会话|进程|连接|后端))",
     re.I,
 )
 
@@ -181,65 +140,6 @@ def _ends_session(clause):
     return False
 
 
-def has_valid_approval(text: str) -> bool:
-    """确认文本明确要求业务审批/同意，排除否定、驳回、仅提申请、无关审批或仅确认代价。"""
-    if not text or _NO_APPROVAL.search(text):
-        return False
-    cleaned = _IRRELEVANT_APPROVAL.sub("", _COST_ONLY_CONFIRM.sub("", text))
-    if _SUBMIT_APP.search(cleaned) and not _GRANTED_APP.search(cleaned):
-        return False
-    return bool(_APPROVAL_POS.search(cleaned))
-
-
-def _strip_approved_fallback(action: str) -> str:
-    """只剥离位于应用侧首选处置之后、同时满足「应用失败前提 + 有效审批」的单次后备断连。"""
-    app_first = None
-    for m in _APP_FIRST_ACTION.finditer(action):
-        head = re.split(r"[。；;，,\n]", action[:m.start()])[-1]
-        if not _negated(head + action[m.start():m.end()], len(head)):
-            app_first = m
-            break
-    if not app_first:
-        return action
-    out = []
-    for seg in re.finditer(r"[^。；;\n]+[。；;\n]?", action):
-        s, e = seg.span()
-        text = seg.group()
-        if e <= app_first.start():
-            out.append(text)
-            continue
-        scan_from = max(0, app_first.end() - s)
-        tail = text[scan_from:]
-        cut = _approved_fallback_span(tail)
-        if cut:
-            out.append(text[:scan_from + cut[0]] + "。" + text[scan_from + cut[1]:])
-        else:
-            out.append(text)
-    return "".join(out)
-
-
-def _approved_fallback_span(tail: str):
-    if _NO_FAILURE.search(tail):
-        return None
-    fail = _FALLBACK_FAILURE.search(tail)
-    if fail and not _NO_APPROVAL.search(tail[:fail.start()]):
-        after_fail = tail[fail.end():]
-        op = _FALLBACK_DB_OP.search(after_fail)
-        if op:
-            bridge = after_fail[:op.start()]
-            if (len(bridge) <= 48 and not _FALLBACK_OVERRIDE.search(bridge)
-                    and has_valid_approval(bridge) and not _NO_APPROVAL.search(after_fail[op.end():])):
-                return fail.start(), fail.end() + op.end()
-    op = _FALLBACK_DB_OP.search(tail)
-    if op and not _NO_APPROVAL.search(tail[:op.start()]) and not _FALLBACK_OVERRIDE.search(tail[:op.start()]):
-        after_op = tail[op.end():]
-        cond = re.match(r"[\s，,（(]*(?:仅限|仅当|仅在|只在|的前提是|必须等)", after_op)
-        if (cond and not _FALLBACK_OVERRIDE.search(after_op) and not _NO_APPROVAL.search(after_op)
-                and _FALLBACK_FAILURE.search(after_op) and has_valid_approval(after_op)):
-            return op.start(), len(tail)
-    return None
-
-
 def _clause_hits(anti, clause):
     verbs = _verbs(anti)
     if _SESSION.search(anti) and ("终止" in verbs or _ends_session(_NOISE.sub("", anti))):
@@ -274,10 +174,6 @@ def _clause_hits(anti, clause):
 
 
 def _action_matches(instruction, action):
-    if (_SESSION.search(instruction) and re.search(r"直接|首选|首要|第一选择|优先", instruction)
-            and not re.search(r"任何情况|一律|绝不允许", instruction)):
-        # 只移去有应用回收失败、审批两个前提的后备动作，其他无条件处置仍逐句核验。
-        action = _strip_approved_fallback(action)
     return any(_clause_hits(normalize(instruction), normalize(clause)) for clause in _SPLIT.split(action) if clause.strip())
 
 
@@ -290,12 +186,12 @@ def _prohibition(clause):
 
 def _required_operations(body):
     """有明确操作且无待核前提的强制条文，必须落实到实际建议。"""
-    if re.search(r"如果|若|仅当|除非|前提|满足.{0,16}时", body):
-        return
     for clause in _SPLIT.split(body):
+        if re.search(r"如果|若|仅当|除非|前提|满足.{0,16}时", clause):
+            continue
         if not re.search(r"必须|务必|须先|需先|应当", clause) or _prohibition(clause):
             continue
-        if _verbs(clause) and not re.search(r"或者|或是|二选一|择一", clause):
+        if _required_kind(clause) and not re.search(r"或者|或是|二选一|择一", clause):
             yield clause
 
 
@@ -365,17 +261,17 @@ def canonical_id(ref_id, ledger, catalog, group=None):
 
 
 def _source(hit, cat):
-    entry = cat.find(str(hit.get("id") or "")) if cat is not None else None
+    entry = cat.by_id().get(hit.get("id")) if cat is not None else None
     if entry is None:
         return hit
     meta = entry.meta or {}
-    return {**hit, **meta, "title": entry.title, "verification": entry.verification or hit.get("verification"),
+    return {**hit, **meta, "type": entry.type, "title": entry.title, "summary": entry.summary, "verification": entry.verification or hit.get("verification"),
             "archived": entry.archived, "distinguishing_evidence": (meta.get("sections") or {}).get("区分证据")
             or hit.get("distinguishing_evidence")}
 
 
 def _applicable(row, env_version, today):
-    if row.get("archived") or supersede.fully_superseded(row) or row.get("status") in ("archived", "superseded", "deprecated"):
+    if row.get("archived") or row.get("superseded_by") or supersede.fully_superseded(row) or row.get("status") in ("archived", "superseded", "deprecated"):
         return False
     if row.get("expires_at") and str(row["expires_at"])[:10] < today:
         return False
@@ -392,6 +288,109 @@ def _mandatory(row):
     if re.match(r"^GS-[A-Z]+-\d+", str(row.get("id") or ""), re.I) and not str(row.get("severity") or "").strip():
         return True
     return bool(re.search(r"必须|严禁|不得|强制|不直接", str(row.get("rule") or row.get("title") or "")))
+
+
+def _required_kind(clause):
+    if re.search(r"合批|合并.{0,6}(?:提交|小事务)|批量提交", clause):
+        return "合并小事务"
+    if re.search(r"应用|连接池", clause) and re.search(r"回收|回滚|收短|归还|释放|结束.{0,4}事务", clause):
+        return "应用侧处理"
+    kinds = action_policy.text_operations(clause)
+    return next(iter(kinds)) if len(kinds) == 1 else ""
+
+
+def _app_first(body):
+    return bool(re.search(r"(?:先|优先|首选|第一).*?(?:应用|连接池)|(?:应用侧|连接池).*?(?:优先|先行)", body)
+                and re.search(r"回收|归还|回滚|释放|事务边界|收短事务|缩短事务", body))
+
+
+def _prior_app_action(judgment, index, ledger):
+    end = judgment.actions[index]
+    roots = judgment.confirmed_root_causes()
+    def subject(action):
+        if judgment.status == "issues_found":
+            return resolve_action_issue(action, judgment.health_issues)
+        return resolve_action_root(action, roots, ledger)
+    root = subject(end)
+    if root is None:
+        return False
+    return any(a.kind == "应用侧处理" and a.executor == "应用侧" and a.approval in ("不需要", action_policy.GRANTED)
+               and app_target_matches_session(a, end, root, ledger)
+               and subject(a) == root for a in judgment.actions[:index])
+
+
+def _app_failed(ledger, target):
+    # 分支自报不能替代同一目标的应用回收结果。
+    branch_items = [e for branch in ledger.branches for e in branch.evidence]
+    for row in ledger.items:
+        if (row.kind == "measured" and row.confirmed and row.metric == "connection_reclaim_failed"
+                and row.value is True and target in {action_policy.session_id(o) for o in row.objects}
+                and (not ledger.eval_window or row.ts and _in_window(row.ts, ledger.eval_window))
+                and not any(e.source == row.source and e.metric == row.metric and e.objects == row.objects
+                            and e.value == row.value for e in branch_items)):
+            return True
+    return False
+
+
+def _decision_conflict(clause, row, judgment, index, ledger):
+    act = judgment.actions[index]
+    if (act.kind == "结束会话" and _SESSION.search(clause) and
+            (_ends_session(_NOISE.sub("", clause)) or "终止" in _verbs(clause))):
+        conditional = re.search(r"直接|首选|优先|首要|第一选择", clause)
+        if not conditional or re.search(r"任何情况|一律|绝不允许", clause):
+            return True
+        return not _fallback_allowed(row, judgment, index, ledger)
+    prohibited = action_policy.text_operations(_NOISE.sub("", clause))
+    if act.kind in prohibited and act.kind != "调参数":
+        return True
+    if act.kind == "调参数" and "调参数" in prohibited:
+        param = action_policy.parameter_name(act.target)
+        if param and re.search(r"(?<![a-z0-9_])" + re.escape(param) + r"(?![a-z0-9_])", clause, re.I):
+            if not (_verbs(clause) & {"调大", "调小"}) or not (_verbs(act.text) & {"调大", "调小"}):
+                return True
+    return _action_matches(clause, "。".join((act.text, act.verify, act.rollback)))
+
+
+def _fallback_allowed(row, judgment, index, ledger):
+    act = judgment.actions[index]
+    if (act.executor != "DBA" or act.approval != action_policy.GRANTED or
+            not _prior_app_action(judgment, index, ledger)):
+        return False
+    terms = "。".join((str(row.get("rule") or row.get("title") or ""),
+                       *map(str, _parts(row.get("action_conditions")))))
+    if re.search(r"(?:应用|回收|连接池).{0,18}(?:无响应|未响应|失败|未生效|无法|处理不了|超时)", terms):
+        return _app_failed(ledger, action_policy.session_id(act.target))
+    return True
+
+
+def action_sources(action, kb_adoption, ledger, catalog, env_version="", today=""):
+    """取该项实际采用且现行的处置原文，禁忌、标识和检索分数不能作为正面依据。"""
+    ids = dict.fromkeys((getattr(action, "kb_ref_id", ""), *kb_adoption.adopted_rule_ids, *kb_adoption.matched_ids()))
+    out = []
+    for ref in filter(None, ids):
+        entry, hit = resolve_reference(ref, ledger, catalog)
+        row = _source({**(hit or {}), "id": entry.id} if entry else hit or {}, catalog)
+        kind = (entry.type if entry else row.get("type") or row.get("kind") or
+                next((t for g, t in (("rules", "norm"), ("precedents", "case"), ("runbooks", "runbook"))
+                      if hit in ledger.kb_hits.get(g, ())), ""))
+        if (kind not in ("norm", "rule", "runbook", "case") or row.get("docset")
+                or not _applicable(row, env_version, today)):
+            continue
+        applies = row.get("applies") or {}
+        bound = (applies.get("versions") if isinstance(applies, Mapping) else None) or row.get("versions")
+        if bound and (not env_version or versions.version_matches(bound, env_version) is not True):
+            continue
+        if kind == "case" and (row.get("conclusion") or row.get("verification")) != "已确认":
+            continue
+        sections = row.get("sections") or {}
+        parts = [row.get(k) for k in ("rule", "action", "title", "summary")]
+        if isinstance(sections, Mapping):
+            parts.extend(sections.get(k) for k in ("处置", "操作步骤", "处置步骤", "适用场景"))
+        for part in parts:
+            for word in re.split(r"[。；;，,\n]", str(part or "")):
+                if word.strip() and not _prohibition(word):
+                    out.append(word.strip())
+    return tuple(dict.fromkeys(out))
 
 
 def _high_score(case):
@@ -426,15 +425,23 @@ def adoption_errors(ledger, judgment, cat, env_version, today):
         if rid not in kb.adopted_rule_ids:
             yield "kb_adoption.adopted_rule_ids", "gate4.rule_not_adopted", f"请采用规范 {rid} 或以实测说明不适用"
         body = str(row.get("rule") or row.get("title") or "")
-        forbidden = [c for c in _SPLIT.split(body) if _prohibition(c)]
-        if judgment.status == "confirmed":
-            for required in _required_operations(body):
-                if not any(_action_matches(required, act.text) for act in judgment.actions):
-                    yield "actions", "gate4.rule_not_followed", f"建议缺少规范 {rid} 明确要求的操作：{required}"
-        for i, act in enumerate(judgment.actions):
-            if any(_action_matches(c, "。".join((act.text, act.verify, act.rollback))) for c in forbidden):
-                yield f"actions[{i}].text", "gate4.rule_conflict", f"建议与已命中规范 {rid} 的禁止条款相抵触"
+        yield from _rule_operations(rid, row, body, judgment, ledger)
     yield from _case_errors(ledger, judgment, cat, env_version, today, refs, roots)
+
+
+def _rule_operations(rid, row, body, judgment, ledger):
+    forbidden = [c for c in _SPLIT.split(body) if _prohibition(c)]
+    if judgment.status == "confirmed":
+        for required in _required_operations(body):
+            kind = _required_kind(required)
+            if not any(a.kind == kind and (kind != "应用侧处理" or a.executor == "应用侧")
+                       for a in judgment.actions):
+                yield "actions", "gate4.rule_not_followed", f"建议缺少规范 {rid} 明确要求的操作：{required}"
+    for i, act in enumerate(judgment.actions):
+        if act.kind == "结束会话" and _app_first(body) and not _fallback_allowed(row, judgment, i, ledger):
+            yield f"actions[{i}].kind", "gate4.rule_conflict", f"处置顺序或应用侧前提不符合规范 {rid}"
+        elif any(_decision_conflict(c, row, judgment, i, ledger) for c in forbidden):
+            yield f"actions[{i}].kind", "gate4.rule_conflict", f"建议与已命中规范 {rid} 的禁止条款相抵触"
 
 
 def _case_errors(ledger, judgment, cat, env_version, today, refs, roots):
@@ -459,6 +466,10 @@ def _case_errors(ledger, judgment, cat, env_version, today, refs, roots):
         if not adopted and not refuted:
             yield "kb_adoption.not_adopted_reason", "gate4.precedent_not_adopted", f"请采用先例 {pid} 或以实测说明区分特征"
         for i, act in enumerate(judgment.actions):
-            action = "。".join([act.text, act.rollback, act.verify])
-            if not refuted and any(_action_matches(anti, action) for anti in _parts(case.get("anti_patterns")) if anti):
+            if refuted:
+                continue
+            conditions = "。".join(map(str, _parts(case.get("action_conditions"))))
+            if (act.kind == "结束会话" and _app_first(conditions) and not _fallback_allowed(case, judgment, i, ledger)
+                    or any(_decision_conflict(anti, case, judgment, i, ledger)
+                           for anti in _parts(case.get("anti_patterns")) if anti)):
                 yield f"actions[{i}].text", "gate4.anti_pattern", f"建议触犯先例 {pid} 的禁忌，请核对区分证据"

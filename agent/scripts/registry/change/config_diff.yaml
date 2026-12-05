@@ -20,5 +20,7 @@ sql: |
     FULL OUTER JOIN (SELECT snap_node_name, snap_name, snap_setting, snap_unit, snap_context FROM snapshot.snap_global_config_settings WHERE snapshot_id = {{end_snap}}) e
       ON b.snap_name = e.snap_name AND b.snap_node_name IS NOT DISTINCT FROM e.snap_node_name
    WHERE b.snap_setting IS DISTINCT FROM e.snap_setting
+     AND EXISTS (SELECT 1 FROM snapshot.snap_global_config_settings WHERE snapshot_id = {{begin_snap}})
+     AND EXISTS (SELECT 1 FROM snapshot.snap_global_config_settings WHERE snapshot_id = {{end_snap}})
    ORDER BY param_name
    LIMIT 200;

@@ -24,6 +24,10 @@
    [
     "mtime",
     "text"
+   ],
+   [
+    "is_primary",
+    "int4"
    ]
   ],
   "columns_b": [
@@ -50,9 +54,13 @@
    [
     "mtime",
     "text"
+   ],
+   [
+    "is_primary",
+    "int4"
    ]
   ],
-  "sql_sha256": "b7bd247d940c21f65548280924b37bded57ffcdb788004abcfd37306a7723d2d"
+  "sql_sha256": "56b862b6a87bcbd30d7c715d94814e3ad0235827b3511f209a4301f8dc78a310"
  },
  "change.recent_stats": {
   "columns_a": [
@@ -417,7 +425,7 @@
     "text"
    ]
   ],
-  "sql_sha256": "d08dc27b83d9ed188b64fed8a4923cbf52b2ab4a998ac42de836942f0717a355"
+  "sql_sha256": "8c813e5a8706bfc7ddcbcfeba89bca869ee1ddf53084ea1caea28393e1a6ac2f"
  },
  "explain.kernel_funcs": {
   "columns_a": [

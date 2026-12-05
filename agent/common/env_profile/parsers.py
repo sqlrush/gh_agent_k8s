@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..config import Connection
 from ..grmp.safe_call import SafeResult
+from .expectations import parse_memory_mb, sampled_timeouts
 from .schema import (
     VERIFIED_ON_NOTE,
     AccountPrivs,
@@ -232,6 +233,21 @@ def parse_os_runtime(res: SafeResult) -> Dict[str, Any]:
     return out
 
 
+def parse_top_tables(tables_res: SafeResult) -> Tuple[Dict[str, Any], ...]:
+    """解析本次业务库的大表目录，保留表选项及规划器行数的采样范围。"""
+    tables_list: List[Dict[str, Any]] = []
+    for r in (tables_res.rows if tables_res.ok else ()):
+        entry: Dict[str, Any] = {
+            "schema": str(r.get("schema_name") or ""), "table": str(r.get("table_name") or ""),
+            "total_bytes": to_int(r.get("total_bytes")), "n_live_tup": to_int(r.get("n_live_tup")),
+            "n_dead_tup": to_int(r.get("n_dead_tup")), "reloptions": str(r.get("reloptions") or ""),
+        }
+        if "est_rows" in r and r.get("est_rows") not in (None, ""):
+            entry["est_rows"] = to_int(r.get("est_rows"))
+        tables_list.append(entry)
+    return tuple(tables_list)
+
+
 def parse_config_layer(
     conn: Connection,
     os_res: SafeResult,
@@ -252,17 +268,7 @@ def parse_config_layer(
                 if r.get("bytes") not in (None, ""):
                     db_size = to_int(r.get("bytes"))
                 break
-    tables_list: List[Dict[str, Any]] = []
-    for r in (tables_res.rows if tables_res.ok else ()):
-        entry: Dict[str, Any] = {
-            "schema": str(r.get("schema_name") or ""), "table": str(r.get("table_name") or ""),
-            "total_bytes": to_int(r.get("total_bytes")), "n_live_tup": to_int(r.get("n_live_tup")),
-            "n_dead_tup": to_int(r.get("n_dead_tup")), "reloptions": str(r.get("reloptions") or ""),
-        }
-        if "est_rows" in r and r.get("est_rows") not in (None, ""):
-            entry["est_rows"] = to_int(r.get("est_rows"))
-        tables_list.append(entry)
-    tables = tuple(tables_list)
+    tables = parse_top_tables(tables_res)
     apps = tuple(
         {
             "datname": str(r.get("datname") or ""), "usename": str(r.get("usename") or ""),
@@ -374,36 +380,40 @@ def build_summary_line(
     return env_core
 
 
+def _instance_summary(profile: EnvProfile) -> str:
+    extra_bits: List[str] = []
+    os_rt = profile.config_layer.os_runtime
+    cpus = os_rt.get("num_cpus")
+    mem_b = os_rt.get("physical_memory_bytes")
+    if cpus and mem_b:
+        extra_bits.append("%dC/%.0fGB" % (int(cpus), float(mem_b) / (1024 ** 3)))
+    elif cpus:
+        extra_bits.append("%dC" % int(cpus))
+    snaps = to_int(profile.monitor_layer.wdr.get("total_snaps", 0))
+    wdr_status = str(profile.monitor_layer.wdr.get("status") or "")
+    if snaps > 0:
+        extra_bits.append("WDR %d 快照" % snaps)
+    elif wdr_status == "unknown":
+        extra_bits.append("WDR 状态未知（采集降级）")
+    elif profile.monitor_layer.wdr:
+        extra_bits.append("WDR 未开启或无快照")
+    suffix = ("（%s）" % "，".join(extra_bits)) if extra_bits else ""
+    return "- **实例画像**：%s%s" % (profile.summary_line, suffix)
+
+
 def format_login_summary(profile: EnvProfile, *, from_cache: bool = False) -> str:
     """生成给登录输出用的 3~5 行精简环境档案摘要。"""
     source_tag = "复用缓存（指纹未变）" if from_cache else "实时建档"
     lines = ["\n## 环境档案摘要（%s）\n" % source_tag]
     if profile.summary_line:
-        extra_bits: List[str] = []
-        os_rt = profile.config_layer.os_runtime
-        cpus = os_rt.get("num_cpus")
-        mem_b = os_rt.get("physical_memory_bytes")
-        if cpus and mem_b:
-            extra_bits.append("%dC/%.0fGB" % (int(cpus), float(mem_b) / (1024 ** 3)))
-        elif cpus:
-            extra_bits.append("%dC" % int(cpus))
-        snaps = to_int(profile.monitor_layer.wdr.get("total_snaps", 0))
-        wdr_status = str(profile.monitor_layer.wdr.get("status") or "")
-        if snaps > 0:
-            extra_bits.append("WDR %d 快照" % snaps)
-        elif wdr_status == "unknown":
-            extra_bits.append("WDR 状态未知（采集降级）")
-        elif profile.monitor_layer.wdr:
-            extra_bits.append("WDR 未开启或无快照")
-        suffix = ("（%s）" % "，".join(extra_bits)) if extra_bits else ""
-        lines.append("- **实例画像**：%s%s" % (profile.summary_line, suffix))
+        lines.append(_instance_summary(profile))
     privs = profile.version_layer.privs
     if privs.rolname:
         lines.append("- **账号权限**：%s" % privs.brief_label())
     exp = profile.expectations
     beh_parts: List[str] = []
-    if exp.sort_spill_threshold_mb is not None:
-        mb = exp.sort_spill_threshold_mb
+    mb = parse_memory_mb(profile.param_layer.get("work_mem"), default_unit="kB")
+    if mb is not None:
         if mb < 1.0:
             mem_txt = "%.0fKB" % (mb * 1024.0)
         elif mb == int(mb):
@@ -412,7 +422,7 @@ def format_login_summary(profile: EnvProfile, *, from_cache: bool = False) -> st
             mem_txt = "%.2fMB" % mb
         qmem = profile.param_layer.get("query_mem")
         qnote = ("（受 query_mem=%s 联动限制）" % qmem) if (qmem and qmem not in ("0", "0kB", "0MB")) else ""
-        beh_parts.append("排序落盘线 work_mem≈%s%s" % (mem_txt, qnote))
+        beh_parts.append("建档连接的排序落盘线 work_mem≈%s%s" % (mem_txt, qnote))
     if exp.conn_queue_threshold is not None:
         beh_parts.append("连接上限 %d" % exp.conn_queue_threshold)
     if exp.like_prefix_btree_usable is not None:
@@ -420,8 +430,9 @@ def format_login_summary(profile: EnvProfile, *, from_cache: bool = False) -> st
             "前缀 LIKE 普通索引%s（lc_collate=%s）"
             % ("可用" if exp.like_prefix_btree_usable else "默认不可用", exp.lc_collate or "未知")
         )
-    if exp.lock_wait_behavior:
-        beh_parts.append(exp.lock_wait_behavior)
+    timeouts = sampled_timeouts(profile.param_layer)
+    if timeouts:
+        beh_parts.append(timeouts)
     if beh_parts:
         lines.append("- **行为预期**：%s" % "；".join(beh_parts))
     if profile.monitor_layer.skipped_items:

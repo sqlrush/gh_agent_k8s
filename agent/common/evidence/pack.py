@@ -18,7 +18,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .. import config as gconfig
-from .corrections import Correction
+from .corrections import Correction, matches_target, measured_targets
+from .grounding import entries, root_ids
 from .ledger import EvidenceLedger
 from .schema import FollowupItem, StructuredJudgment
 
@@ -85,7 +86,7 @@ class ConclusionPack:
             recheck_targets=targets,
             degraded=bool(data.get("degraded", False)),
             degrade_reason=str(data.get("degrade_reason") or "").strip(),
-            corrections=tuple(Correction.from_dict(x) for x in data.get("corrections", ()) if isinstance(x, Mapping)),
+            corrections=tuple(Correction.from_dict(x) for x in (data.get("corrections") or ()) if isinstance(x, Mapping)),
         )
 
 
@@ -93,25 +94,13 @@ def _derive_recheck_targets(
     ledger: EvidenceLedger,
     judgment: Optional[StructuredJudgment],
 ) -> Tuple[FollowupItem, ...]:
-    if judgment is not None and judgment.followups:
-        return judgment.followups[:3]
-    out: List[FollowupItem] = []
-    for it in ledger.items:
-        if not it.confirmed or it.kind != "measured":
-            continue
-        if it.category == "lockwait" and it.objects:
-            out.append(FollowupItem(
-                kind="lockwait", target=it.objects[0],
-                baseline_metric=it.metric or "waiters", baseline_value=it.value,
-            ))
-        elif it.category in ("topsql", "sql_delta") and it.objects:
-            out.append(FollowupItem(
-                kind="topsql", target=it.objects[0],
-                baseline_metric=it.metric or "db_time", baseline_value=it.value,
-            ))
-        if len(out) >= 2:
-            break
-    return tuple(out)
+    ids = ({eid for root in judgment.confirmed_root_causes() for eid in root_ids(root)}
+           if judgment and judgment.status == "confirmed" else set(ledger.measured_confirmed_ids()))
+    measured = measured_targets(entries((it.id for it in ledger.items if it.id in ids), ledger))
+    if judgment and judgment.followups:
+        chosen = [target for target in judgment.followups if any(matches_target(target, actual) for actual in measured)]
+        return tuple(chosen[:3])
+    return tuple(measured[:2])
 
 
 def build_pack(
@@ -217,6 +206,8 @@ def render_trace(pack: ConclusionPack) -> str:
         lines.append("")
         lines.append("### 复查锚点")
         for rt in pack.recheck_targets:
-            lines.append("- [%s] 目标=%s（原基线 %s=%s）" % (rt.kind, rt.target, rt.baseline_metric, rt.baseline_value))
+            baseline = ("（原基线 %s=%s）" % (rt.baseline_metric, rt.baseline_value)
+                        if rt.baseline_metric and rt.baseline_value is not None else "")
+            lines.append("- [%s] 目标=%s%s" % (rt.kind, rt.target, baseline))
 
     return "\n".join(lines).rstrip() + "\n"

@@ -54,6 +54,22 @@ def test_recognition(text, expect):
         assert n == en and ew in why
 
 
+@pytest.mark.parametrize(("text", "parameters"), [
+    ("该会话执行 update app.orders set status='LOCKED' 后仍未提交", []),
+    ("执行 UPDATE ONLY app.orders AS t SET random_page_cost=1 WHERE id=42 后回滚", []),
+    ('原语句 UPDATE "Sales"."Order" o SET "work_mem"=8，复查持锁事务', []),
+    ("原语句 INSERT INTO t VALUES (1) ON CONFLICT(id) DO UPDATE SET work_mem=8", []),
+    ("UPDATE t SET status='示例 SET random_page_cost = 1' 后观察", []),
+    ("UPDATE app.orders SET status='LOCKED' 后执行 SET status=active", ["status"]),
+    ("UPDATE app.orders SET random_page_cost=3 后请调大 shared_buffers", ["shared_buffers"]),
+    ("SET LOCAL random_page_cost=2 后记录原语句 UPDATE t SET status=1", ["random_page_cost"]),
+    ("原语句 UPDATE app.orders\nSET work_mem=1；另行 SET SESSION work_mem TO '4MB'", ["work_mem"]),
+    ("UPDATE t SET status=set_config('random_page_cost','2',false)", ["random_page_cost"]),
+])
+def test_column_assignment_preserves_separate_parameter_advice(text, parameters):
+    assert [name for name, _ in gp.recommendations(text)] == parameters
+
+
 def test_red_lines_name_exactly_the_typical_parameters():
     text = (_ROOT / "common" / "red_lines.md").read_text(encoding="utf-8")
     clause = text[text.index("站在应用 DBA / 运维 DBA 的角度"):]

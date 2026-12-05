@@ -22,6 +22,7 @@ from pathlib import Path
 
 HANDLE = re.compile(r"会话句柄：`([a-z0-9]{8,16})`")
 SNAPSHOT_WINDOW = re.compile(r"建议窗口：`--begin ([0-9]+) --end ([0-9]+)`")
+ROOT_SESSION = re.compile(r"\[(E\d+)\] 阻塞根会话 ([0-9]+)\(")
 
 
 def commands(path: Path) -> list[str]:
@@ -70,17 +71,16 @@ def bindings(output):
         match = re.search(pattern, output)
         if match:
             found[key] = match[1]
+    root = ROOT_SESSION.search(output)
+    if root:
+        found["lock_eid"], found["root_session"] = root.groups()
     window = SNAPSHOT_WINDOW.search(output)
     if window:
         found["begin_snap"], found["end_snap"] = window.groups()
     return found
 
 
-def main(argv: list[str]) -> int:
-    solve, answer, instruction, out = (Path(a) for a in argv[1:5])
-    t_start = time.time()
-    steps = [{"step_id": 1, "source": "user", "timestamp": t_start,
-              "message": instruction.read_text(encoding="utf-8").strip()}]
+def run_commands(solve: Path, steps: list[dict]) -> list[str]:
     values = {}
     errors = []
     expected = 0
@@ -88,7 +88,7 @@ def main(argv: list[str]) -> int:
         if cmd.startswith("EXPECT_EXIT "):
             expected = int(cmd.split()[1])
             continue
-        missing_args = set(re.findall(r"\{(session|ledger|lock_eid|share_eid|plan_eid|begin_snap|end_snap)\}", cmd)) - values.keys()
+        missing_args = set(re.findall(r"\{(session|ledger|lock_eid|root_session|share_eid|plan_eid|begin_snap|end_snap)\}", cmd)) - values.keys()
         if missing_args:
             errors.append("前序实测未提供 " + "、".join(sorted(missing_args)))
             break
@@ -126,6 +126,15 @@ def main(argv: list[str]) -> int:
         print("[%d] %s → %d 字节" % (i, cmd[:120], len(output.encode("utf-8"))))
         if errors:
             break
+    return errors
+
+
+def main(argv: list[str]) -> int:
+    solve, answer, instruction, out = (Path(a) for a in argv[1:5])
+    t_start = time.time()
+    steps = [{"step_id": 1, "source": "user", "timestamp": t_start,
+              "message": instruction.read_text(encoding="utf-8").strip()}]
+    errors = run_commands(solve, steps)
     outputs = "\n".join(r["content"] for st in steps for r in (st.get("observation") or {}).get("results", []))
 
     missing = []

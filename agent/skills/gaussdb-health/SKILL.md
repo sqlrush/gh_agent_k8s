@@ -53,6 +53,7 @@ metadata:
 
    `## Slow SQL` 与 `## Window Top SQL` **只列业务 SQL**（内核与数据字典、会话设置与事务控制、运维管理、中间件自身的语句都已排除），标题行写着「已排除 N 条非业务 SQL」，转告这一句即可，不要列出或复述系统 SQL。
    `## Slow SQL` 的表只有**已完成**的执行；**还在跑的长 SQL** 由 `SLOWSQL_RUNNING` 报（标题里「执行中超过 5m0s 的 SQL …」，证据带 pid 与 SQL 摘要）。用户问「为什么卡」时先看这一条；标题里「另有 N 条…在等锁」的不是 SQL 慢，是被锁挡住，去锁阻塞那几条找根。
+   发现空闲事务时，先看报告末尾的「空闲事务的实测与处置」。报告给出会话、从进入该状态算起的时长、最后语句的可见范围和同期锁采集情况。具体行、锁模式、持锁经过及此前卡顿的原因，都要核对对应对象和故障时段的锁样本。若现场只见一条截断的更新，只说明冲突操作可能等待。登录画像中的超时参数只在建档连接上采得，业务会话需另有实测才能确定生效值。
    选项：`--include/--exclude <dims>` 裁剪维度。本地维度名：`overview,slowsql,xact,conn,logs,wal,repl,schema,storage,concurrency`；另外 `locks`、`waits`、`lwlock`、`bloat` 这四个名字继续有效，只是不再对应本地 collector，而是路由到子 skill（`locks`→`gaussdb-lockwait`，`waits`/`lwlock`→`gaussdb-waitevent`，`bloat`→`gaussdb-vacuum`）——已有的命令行不受影响。`--top N` 调列表条数；`--format json` 取结构化（额外带 `sub_skills`、`uncovered_capabilities` 两个字段）。**不要**为某一维度单独多跑命令；也不要看到 `--include locks` 就自己再单独跑一遍 lockwait——health 已经替你跑过了。
 
    **时段体检（用户说了时间：「最近 30 分钟」「昨天 10 点到 11 点」「10:46 到 11:07」）：**
@@ -71,7 +72,7 @@ metadata:
      （提交、回滚、死锁）、`## Window IO / Temp / Checkpoint`、`## Window Waits`（各等待类**占总等待**，
      不是占 DB time —— 等待统计含后台线程，两者口径不同，**不要自己去除**）、`## Window Top SQL`。
    - **锁阻塞从落表的采样回看**：终点在过去时 `## Transaction Locks & Blocking Chains` 由 `gaussdb-lockwait --from/--to`
-     读落表的活跃会话采样（gs_asp），填出阻塞链、根会话与约等了多久（「采到次数 × 约 10 秒」的估算，照脚本的「约」说）。
+     读取已落表的活跃会话采样，报告采到的阻塞关系、样本次数和时间范围。只有取到该等待的起止记录，才能报告等待时长。
      最近还没落表的那段看不到：标题里写明是哪一段，报告顶部附「## 限制说明」，照原样转述；采样没开、过了保留期、
      都还没落表时这一维标「回看不了」并写明原因。要看全部阻塞对，单独跑同一时段的 lockwait。
      **这一维的处置不给 kill / terminate 语句**：写「现在还堵着就先跑此刻的锁等待分析」和「改应用的事务边界（开事务不提交）」；
@@ -264,6 +265,7 @@ metadata:
 - **只通过本技能脚本取数**：`{baseDir}/scripts/health.py` 走只读会话、自动解密 `{baseDir}/../common/credentials/` 凭据，**你自己不要**直接写 Python/psql/gsql 连库、不要读取或解密 `{baseDir}/../common/credentials/`。脚本未覆盖的能力，如实说明「当前无此能力」并停止。
 <!-- RED-LINES:END -->
 - **绝不执行变更**：健康检查是只读诊断，任何 kill / VACUUM / DDL / DML 都只作为建议交由用户人工执行。
+- 健康报告给出的空闲会话标识用于核对归属。先请应用侧确认这笔业务事务，决定提交或回滚，再复查。只有应用侧无法处理、核实目标仍在阻塞、评估回滚影响并取得本次明确授权后，才可说明由 DBA 人工中断。通用处置示例中的会话号不能代替这些前提。间歇性卡顿要用故障发生时段的阻塞关系解释。
 
 <!-- KB-CONTRACT:BEGIN — 本块由 kb contract 管理,块内修改会被覆盖 -->
 ## 本行知识库(先查后答,引用必带出处)

@@ -50,7 +50,7 @@ def test_window_share_requires_both_measured_values_from_a_valid_window():
     assert (model.db_time_ms, model.lock_wait_ms, model.dominant_pct) == (20, 5, 25)
     crossed = time_model.analyze_time_model([dict(stat_name="DB_TIME", delta_us=20000),
                                              dict(stat_name="CPU_TIME", delta_us=-1)], wait)
-    assert crossed.crosses_restart and crossed.dominant_pct is None
+    assert crossed.counters_decreased and not crossed.crosses_restart and crossed.dominant_pct is None
 
 
 @pytest.mark.parametrize("readings,ms", [([], None), ([0], None), ([1000, None, 3000], None),
@@ -69,6 +69,28 @@ def test_missing_sql_counters_are_not_zero_growth():
     facts = item.to_dict()
     assert facts["driver"] == "cumulative" and facts["delta_share_pct"] is None
     assert facts["top_list_share_pct"] == 100 and facts["delta_db_ms"] is None
+
+
+def test_zero_baseline_calls_preserve_a_new_sql_without_an_average():
+    item, = sql_delta.analyze_sql_deltas([dict(sql_id=17, cur_calls=3, base_calls=0,
+        cur_db_ms=15, base_db_ms=0, delta_db_ms=15, cur_avg_ms=5, base_avg_ms=None, is_new_sql=1)])
+    assert item.is_new_sql and item.driver == "new_sql"
+    assert item.base_avg_ms is None and item.avg_time_ratio is None
+    assert (item.cur_calls, item.cur_db_ms, item.delta_db_ms) == (3, 15, 15)
+
+
+def test_incomplete_sql_baseline_keeps_current_observations_outside_the_delta_ranking():
+    rows = [dict(sql_id=17, cur_calls=3, cur_db_ms=1500, base_calls=None, base_db_ms=None, delta_db_ms=None),
+            dict(sql_id=18, cur_calls=4, cur_db_ms=15, base_calls=2, base_db_ms=10, delta_db_ms=5)]
+    report = compare.compute_compare(cur_window=(10, 12), base_window=(1, 3), cur_load_rows=(),
+        base_load_rows=(), cur_wait_rows=(), base_wait_rows=(), sql_compare_rows=rows, config_diff_rows=())
+    measured, partial = report.sql_deltas
+    assert measured.sql_id == "18" and measured.delta_share_pct == 100
+    assert (partial.sql_id, partial.cur_db_ms, partial.cur_avg_ms) == ("17", 1500, 500)
+    assert partial.driver == "baseline_unobserved"
+    assert all(partial.to_dict()[key] is None for key in ("delta_share_pct", "top_list_share_pct", "is_new_sql", "delta_db_ms"))
+    assert [(e.source, e.value) for e in report.evidence] == [("compare.sql_delta", 5), ("compare.sql_window_current", 1500)]
+    assert "故障窗口实测 3 次、累计 1500.0ms" in compare.render_compare_markdown(report)
 
 
 def test_risk_reports_only_observed_amounts():
@@ -91,7 +113,7 @@ def test_qualified_backup_action_preserves_unconditional_prohibitions():
     from common.evidence import kb_policy
     rule = "禁止首选直接断开数据库会话"
     prescribed = "联系应用侧回收异常连接池；仅在应用侧确认无法回收且阻塞持续时，才由 DBA 经审批断开 pid/sessionid 42"
-    assert not kb_policy._action_matches(rule, prescribed)
+    assert kb_policy._action_matches(rule, prescribed)
     assert kb_policy._action_matches(rule, prescribed + "。现在直接终止阻塞会话。")
     assert kb_policy._action_matches(rule, "直接断开数据库会话后再通知应用侧回收连接池。")
     assert kb_policy._action_matches("任何情况均禁止直接断开数据库会话", prescribed)
@@ -236,6 +258,19 @@ def test_render_deadline_can_be_shortened_but_never_extended():
     assert is_past_render_deadline(ledger, now=108, deadline_s=8)
 
 
+@pytest.mark.parametrize("flag,expected", [("1", "主键索引"), (0, "非主键索引"), (None, "索引，主键属性未知")])
+def test_recent_ddl_uses_catalog_primary_flag_and_keeps_old_index_rows(flag, expected):
+    row = dict(object_type="i", schema_name="app", object_name="looks_like_pkey", mtime="2026-12-05 17:00:00")
+    if flag is not None:
+        row["is_primary"] = flag
+    name = "change.recent_ddl"
+    report = changes.build_changes_report({name: changes.SafeResult(script=name, ok=True, rows=(row,))})
+    assert report.to_dict()["ddl_items"] == [row]
+    for detail in (False, True):
+        assert f"`app.looks_like_pkey` (i，{expected})" in changes.render_changes_markdown(report, detail=detail)
+    assert f"i，{expected}" in report.timeline[0].summary
+
+
 def test_change_report_distinguishes_owner_unknown_and_measured_zero():
     report = changes.ChangesReport(
         hours=24, ddl_items=({"object_name": "orders", "creator": "owner"},),
@@ -280,4 +315,5 @@ def test_change_timestamps_separate_coincidence_from_the_operation(change_time, 
         output = changes.render_changes_markdown(report, detail=detail)
         assert ('记录落在同一秒' in output) is coincident
         assert ('操作原因须以审计或变更记录核实' in output) is coincident
+        assert '哪一种更可能，需要同对象的审计或变更记录' in output
         assert ('启动后首次统计' in output) is False

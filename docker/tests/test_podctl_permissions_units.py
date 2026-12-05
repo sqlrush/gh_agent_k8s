@@ -1,6 +1,8 @@
 """容器工具权限与路径收紧规则的单元测试。"""
 from __future__ import annotations
 
+import json
+import os
 import pathlib
 import re
 import subprocess
@@ -122,6 +124,16 @@ def test_config_beside_installed_skills_allows_read_only_discovery_and_image_exe
 
 
 @pytest.mark.parametrize("root", ["$GSDB_SKILLS_DIR", "/data/config/opencode/skills", str(podctl.toolscope.IMAGE_SKILLS)])
+def test_only_a_single_installed_diagnosis_render_gets_a_completion_receipt(root):
+    scope = podctl.toolscope.Scope({})
+    script = root + "/gaussdb-diagnose/scripts/diagnose.py"
+    for suffix in ("render --help", "--session handle render --help", "--session=handle render --help"):
+        assert scope.shell(f"python3 {script} {suffix}", classify=True) == "diagnose-render"
+    for command in (f"python3 {script} trace", f"python3 {script} render --help | wc -l", "echo GSDB_RENDER_FINAL"):
+        assert scope.shell(command, classify=True) == ""
+
+
+@pytest.mark.parametrize("root", ["$GSDB_SKILLS_DIR", "/data/config/opencode/skills", str(podctl.toolscope.IMAGE_SKILLS)])
 def test_diagnose_triage_accepts_the_documented_literal_question(root):
     script = root + "/gaussdb-diagnose/scripts/diagnose.py"
     block = " <<'QUESTION'\n查询 a > 5 的原因\nQUESTION"
@@ -130,6 +142,7 @@ def test_diagnose_triage_accepts_the_documented_literal_question(root):
     for active in (header, header.replace("triage --session fixture", "--session fixture triage")):
         assert _eval_glob_rules(podctl.opencode_permissions({})["bash"], active + block) == "allow"
         assert scope.shell(active + block).endswith(block)
+        assert scope.shell(active + block, classify=True) == "diagnose-triage"
     for other in (header.replace(" --query-stdin", ""), header.replace(" triage ", " render ")):
         with pytest.raises(podctl.toolscope.ScopeError):
             scope.shell(other + block)
@@ -171,3 +184,34 @@ def test_readonly_env_script_locks_skill_and_rootspec_vars():
     assert "readonly-env.sh" in (_ROOT / "docker" / "poolrun.py").read_text(encoding="utf-8")
     assert "readonly-env.sh" in (_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
     assert "readonly-env.sh" in (_ROOT / "eval" / "harbor" / "env" / "Dockerfile").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("upstream", "model", "name", "proxy", "expected"), [
+    ("https://api.deepseek.com/v1", "deepseek-flash", None, None, "deepseek"),
+    ("https://api.deepseek.com:443/v1", "deepseek-v4-flash", None, None, "deepseek"),
+    ("https://api.deepseek.com/v1", "deepseek-flash", "company", None, "company"),
+    ("https://custom.invalid/v1", "deepseek-flash", None, None, "model-service"),
+    ("https://api.deepseek.com/v1", "other", None, None, "model-service"),
+    ("http://api.deepseek.com/v1", "deepseek-flash", None, None, "model-service"),
+    ("https://api.deepseek.com/v1", "deepseek-flash", None, "http://127.0.0.1:1/v1", "model-service"),
+    ("https://api.deepseek.com/v1", "deepseek-flash", "deepseek", "http://127.0.0.1:1/v1", "deepseek"),
+])
+def test_model_broker_publishes_only_the_known_upstream_identity(upstream, model, name, proxy, expected):
+    env = {"PATH": os.defpath, "MODEL_ID": model, "MODEL_BASE_URL": upstream, "MODEL_API_KEY": "offline-fixture"}
+    if name:
+        env["MODEL_PROVIDER_NAME"] = name
+    if proxy:
+        env["MODEL_PROXY_URL"] = proxy
+    child = """
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import podctl
+assert 'MODEL_BASE_URL' not in os.environ and 'MODEL_API_KEY' not in os.environ
+print(json.dumps(podctl.render_opencode_config(os.environ)['model']))
+"""
+    docker = _ROOT / "docker"
+    process = subprocess.run([sys.executable, str(docker / "modelbroker.py"), "--harbor-job",
+                              sys.executable, "-c", child, str(docker)],
+                             env=env, text=True, capture_output=True, timeout=8)
+    assert process.returncode == 0, process.stderr
+    assert json.loads(process.stdout) == f"{expected}/{model}"

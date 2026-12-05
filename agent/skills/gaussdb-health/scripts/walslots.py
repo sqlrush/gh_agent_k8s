@@ -124,13 +124,13 @@ def _position(c: SlotCheck) -> str:
 
 
 def _finding(c: SlotCheck, th: Thresholds) -> Optional[Finding]:
-    """保留位置有效的槽:未活跃的不看落后量就报(消费端没了,落后量现在小也会一直涨);活跃的按落后量分档。"""
+    """保留位置有效的槽按本次连接状态、WAL 位置差判级。"""
     if not c.active:
         return Finding(
             DIM_LOGS, "WAL_SLOT_INACTIVE", Severity.WARN, "复制槽 %s" % c.name,
             "未活跃，落后 " + _size(c.lag or 0), "应为活跃",
-            "pg_replication_slots.active=false,%s —— 消费端已不在,但槽仍钉住 WAL 回收,"
-            "从 restart_lsn 到现在的 WAL 都不能回收,会一直堆积直到填满磁盘。%s%s"
+            "pg_replication_slots.active=false，本次采样时没有活跃的消费连接。%s。"
+            "如果写入继续且槽的保留位置没有推进，保留的 WAL 会继续增加。%s%s"
             % (_position(c), _DISPOSAL_INACTIVE, slot_owner(c.name)))
     sev, thr = None, 0
     if (c.lag or 0) > th.slot_lag_warn:

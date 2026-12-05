@@ -6,6 +6,8 @@
 #   知识库导入环境的题(task.toml 里 [metadata] role = "kb-import")自动用 gsdb-eval-kbimport:<版本>,其余用 gsdb-eval-runtime
 #   KEEP=1 bin/oracle_check.sh …                       跑完不拆环境(排查夹具用,之后自己 docker compose -p … down -v)
 #   ENV_ONLY=1 bin/oracle_check.sh … v1.5.4            只起环境、跑 eval-init,看能不能起来
+#   EVAL_ORACLE_PROJECT_PREFIX=v160-r4                 指定本批一次性项目的名字前缀
+#   EVAL_ORACLE_RECORD_DIR=/path/to/trial              在本题独立目录留存容器镜像与原始逐项评分
 #
 # 每道题的标准解放在 tasks/<题>/oracle/:
 #   solve.sh    智能体该执行的技能命令,一行一条({session} 会换成登录得到的会话句柄)
@@ -36,9 +38,21 @@ if grep -q "service: main-og5" "$TD/environment/docker-compose.yaml" && [ -r "$C
 fi
 
 if [ "${EVAL_SKIP_LIB_SYNC:-0}" != 1 ]; then "$ROOT/bin/sync_lib.sh" >/dev/null; fi
-PROJECT="v160-oracle-$(echo "$TASK" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-')-$$"
+PREFIX=${EVAL_ORACLE_PROJECT_PREFIX:-v160-oracle}
+[[ "$PREFIX" =~ ^v160-[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "自检项目名前缀无效" >&2; exit 2; }
+PROJECT="$PREFIX-$(echo "$TASK" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-')-$$"
+RECORD_DIR=${EVAL_ORACLE_RECORD_DIR:-}
+[ -z "$RECORD_DIR" ] || mkdir -p "$RECORD_DIR"
 WORK=$(mktemp -d)
+record_images() {
+  while IFS= read -r cid; do
+    [ -z "$cid" ] || docker inspect --format '{{.Id}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}} {{.Config.Image}} {{.Image}} {{.Created}}' "$cid" || return 1
+  done < <(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")
+}
 cleanup() {
+  if [ -n "$RECORD_DIR" ]; then
+    record_images > "$RECORD_DIR/images.txt" || echo "记录本题容器镜像失败" >&2
+  fi
   if [ "${KEEP:-0}" != 1 ]; then
     if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")" ] ||
        [ -n "$(docker network ls -q --filter "label=com.docker.compose.project=$PROJECT")" ] ||
@@ -68,7 +82,7 @@ fi
 start=$(date +%s)
 "${DC[@]}" up -d --wait >/dev/null
 echo "环境起来了($(( $(date +%s) - start )) 秒,$EVAL_IMAGE,测试库 gsdb-eval-og:$EVAL_OG_VERSION,白名单 $EVAL_WL)"
-EXEC_ENV=(-e OG5_PASSWORD -e OG5_HOST=host.docker.internal -e OG5_PORT=5433 -e EVAL_DB_PASSWORD)
+EXEC_ENV=(-e OG5_PASSWORD -e OG5_HOST=host.docker.internal -e OG5_PORT=5433 -e EVAL_DB_PASSWORD -e EVAL_NO_JUDGE)
 "${DC[@]}" exec -T "${EXEC_ENV[@]}" main /opt/eval/eval-init.sh
 [ "${ENV_ONLY:-0}" = 1 ] && { echo "只检查环境:通过"; exit 0; }
 
@@ -96,10 +110,12 @@ _OG_TAG=""
 if [ "$solve_rc" -ne 0 ]; then exit "$solve_rc"; fi
 
 # 只跑程序化部分:把 gates/ 与 quality/ 的 checks.py(和 reward.toml)连同公共件放进一个临时目录,不带评委 toml
+verify_rc=0
 "${DC[@]}" exec -T "${EXEC_ENV[@]}" main bash -c '
 set -e
 V=/tmp/vt; rm -rf $V; mkdir -p $V/gates $V/quality
 cp /oracle/tests/*.py /oracle/tests/*.sql $V/ 2>/dev/null || true
+install -m 0444 /oracle/tests/gsdb_health_thresholds.md "$V/gsdb_health_thresholds.md"
 cp /oracle/tests/gates/checks.py /oracle/tests/gates/reward.toml $V/gates/
 cp /oracle/tests/quality/checks.py $V/quality/
 /opt/rk/bin/python -m rewardkit $V --workspace /data/workspace --output /logs/verifier/reward.json >/dev/null 2>/tmp/rk.err \
@@ -119,4 +135,10 @@ def walk(n, p):
 for k, v in d.items(): walk(v, k + \"/\")
 print(\"题目自检:\" + (\"通过(门槛与程序检查全过)\" if bad == 0 else \"有 %d 项没过\" % bad))
 raise SystemExit(1 if bad else 0)
-"'
+"' || verify_rc=$?
+if [ -n "$RECORD_DIR" ]; then
+  if ! "${DC[@]}" cp main:/logs/verifier/reward-details.json "$RECORD_DIR/reward-details.json" >/dev/null; then
+    [ "$verify_rc" -ne 0 ] || verify_rc=2
+  fi
+fi
+exit "$verify_rc"

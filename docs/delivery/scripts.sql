@@ -222,26 +222,6 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
        round(EXTRACT(EPOCH FROM (end_ts-start_ts))/60)::bigint AS dur_min
 FROM snapshot.snapshot ORDER BY snapshot_id DESC LIMIT {{limit}};
 ', '[{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
-INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'wdr.top_sql', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'WITH b AS (SELECT snap_unique_sql_id AS sid, max(snap_query) AS query,
-                  sum(snap_n_calls) AS calls, sum(snap_total_elapse_time) AS elapsed, sum(snap_cpu_time) AS cpu,
-                  sum(COALESCE(snap_sort_spill_size,0)+COALESCE(snap_hash_spill_size,0)) AS spill,
-                  sum(snap_n_blocks_fetched-snap_n_blocks_hit) AS phys
-             FROM snapshot.snap_summary_statement WHERE snapshot_id={{b}} GROUP BY snap_unique_sql_id),
-     e AS (SELECT snap_unique_sql_id AS sid, max(snap_query) AS query,
-                  sum(snap_n_calls) AS calls, sum(snap_total_elapse_time) AS elapsed, sum(snap_cpu_time) AS cpu,
-                  sum(COALESCE(snap_sort_spill_size,0)+COALESCE(snap_hash_spill_size,0)) AS spill,
-                  sum(snap_n_blocks_fetched-snap_n_blocks_hit) AS phys
-             FROM snapshot.snap_summary_statement WHERE snapshot_id={{e}} GROUP BY snap_unique_sql_id)
-SELECT e.sid, e.query,
-       (e.calls   - COALESCE(b.calls,   0)) AS calls,
-       (e.elapsed - COALESCE(b.elapsed, 0)) AS elapsed_us,
-       (e.cpu     - COALESCE(b.cpu,     0)) AS cpu_us,
-       (e.spill   - COALESCE(b.spill,   0)) AS spill_kb,
-       (e.phys    - COALESCE(b.phys,    0)) AS phys_blocks
-FROM e LEFT JOIN b USING (sid)
-WHERE (e.elapsed - COALESCE(b.elapsed, 0)) > 0
-ORDER BY elapsed_us DESC LIMIT {{top}};
-', '[{"key":"b","value":"","type":"INTEGER","autoAcquire":false},{"key":"e","value":"","type":"INTEGER","autoAcquire":false},{"key":"top","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'wdr.waits', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'WITH b AS (SELECT snap_type AS wait_class, snap_event AS event, sum(snap_wait) AS waits, sum(snap_total_wait_time) AS wt
              FROM snapshot.snap_global_wait_events WHERE snapshot_id={{b}} GROUP BY snap_type, snap_event),
      e AS (SELECT snap_type AS wait_class, snap_event AS event, sum(snap_wait) AS waits, sum(snap_total_wait_time) AS wt
@@ -589,23 +569,6 @@ WHERE name IN (
   ''enable_dynamic_workload'', ''query_max_mem'', ''query_mem'')
 ORDER BY name;
 ', '[]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
-INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'topsql.snap_statement', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT
-  snap_unique_sql_id::text AS unique_sql_id,
-  LEFT(REGEXP_REPLACE(COALESCE(NULLIF(REGEXP_REPLACE(max(snap_query), ''^(\s*(--[^\n]*(\n|$)|/\*([^*]|\*+[^*/])*\*+/))+\s*'', ''''), ''''), max(snap_query)),
-                     ''\s+'', '' '', ''g''), 80) AS query,
-  sum(snap_n_calls) AS calls,
-  ROUND(sum(snap_total_elapse_time)/1000000::numeric, 2) AS total_sec,
-  ROUND((sum(snap_total_elapse_time)/NULLIF(sum(snap_n_calls),0))/1000::numeric, 2) AS avg_ms,
-  sum(snap_n_returned_rows) AS rows,
-  ROUND(sum(snap_cpu_time)/1000000::numeric, 2) AS cpu_sec,
-  ROUND(sum(snap_data_io_time)/1000000::numeric, 2) AS io_sec
-FROM snapshot.snap_summary_statement
-WHERE snapshot_id = {{snap}}
-GROUP BY snap_unique_sql_id
-HAVING sum(snap_n_calls) > 0
-ORDER BY sum(snap_total_elapse_time) DESC
-LIMIT {{limit}};
-', '[{"key":"snap","value":"","type":"INTEGER","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'health.overview', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT
   CASE WHEN sum(blks_hit)+sum(blks_read)=0 THEN 100
        ELSE round(100.0*sum(blks_hit)/(sum(blks_hit)+sum(blks_read)),2) END AS cache_hit_pct,
@@ -824,35 +787,6 @@ WHERE (total_elapse_time/NULLIF(n_calls,0))/1000 > {{threshold_ms}}
 ORDER BY total_elapse_time/NULLIF(n_calls,0) DESC
 LIMIT {{limit}};
 ', '[{"key":"threshold_ms","value":"","type":"INTEGER","autoAcquire":false},{"key":"begin_time","value":"","type":"DATETIME","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
-INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'topsql.top_sql', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT
-  unique_sql_id::text,
-  LEFT(REGEXP_REPLACE(COALESCE(NULLIF(REGEXP_REPLACE(query, ''^(\s*(--[^\n]*(\n|$)|/\*([^*]|\*+[^*/])*\*+/))+\s*'', ''''), ''''), query),
-                     ''\s+'', '' '', ''g''), 80) AS query,
-  n_calls AS calls,
-  ROUND(total_elapse_time/1000000::numeric, 2) AS total_sec,
-  ROUND((total_elapse_time/NULLIF(n_calls,0))/1000::numeric, 2) AS avg_ms,
-  n_returned_rows AS rows,
-  ROUND(cpu_time/1000000::numeric, 2) AS cpu_sec,
-  ROUND(data_io_time/1000000::numeric, 2) AS io_sec,
-  n_tuples_written AS rows_written,
-  user_name
-FROM (SELECT unique_sql_id,
-             max(query)             AS query,
-             sum(n_calls)           AS n_calls,
-             sum(total_elapse_time) AS total_elapse_time,
-             sum(n_returned_rows)   AS n_returned_rows,
-             sum(n_blocks_hit)      AS n_blocks_hit,
-             sum(n_blocks_fetched)  AS n_blocks_fetched,
-             sum(cpu_time)          AS cpu_time,
-             sum(data_io_time)      AS data_io_time,
-             sum(n_tuples_inserted + n_tuples_updated + n_tuples_deleted) AS n_tuples_written,
-             CASE WHEN count(DISTINCT user_name) = 1 THEN max(user_name) END AS user_name
-        FROM dbe_perf.statement
-       GROUP BY unique_sql_id) s
-WHERE n_calls > 0
-ORDER BY {{order}}
-LIMIT {{limit}};
-', '[{"key":"order","value":"","type":"STRING","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'memanalyze.sql_mem_history', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT unique_query_id AS queryid,
        user_name,
        start_time,
@@ -1597,17 +1531,9 @@ ORDER BY 1;
 ', '[]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'diag.sql_plan_drift', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'WITH samples AS (
   SELECT unique_query_id, db_time, cpu_time, lock_wait_time, start_time, query,
-         md5(regexp_replace(
-               regexp_replace(
-                 regexp_replace(
-                   regexp_replace(
-                     regexp_replace(
-                       regexp_replace(nullif(trim(query_plan), ''''), ''''''(''''''''|[^''''])*'''''', ''?'', ''g''),
-                       ''\((cost|actual)[^)]*\)'', '''', ''g''),
-                     ''"([0-9]+)"'', ''"id_\1"'', ''g''),
-                   ''([[:alnum:]_])-([[:alnum:]_])'', ''\1_\2'', ''g''),
-                 ''([[:alnum:]_])-([[:alnum:]_])'', ''\1_\2'', ''g''),
-               ''\m[0-9]+(\.[0-9]+)?\M'', ''#'', ''g'')) AS plan_sig
+         md5(regexp_replace(nullif(trim(query_plan), ''''),
+             ''("(?:[^"]|"")*")|''''(?:[^'''']|'''''''')*''''|\((?:cost|actual)[^)]*\)|[-+]?\m[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?\M'',
+             ''\1'', ''g'')) AS plan_sig
     FROM dbe_perf.statement_history
    WHERE start_time >= ''{{begin_time}}''::timestamptz
      AND start_time <= ''{{end_time}}''::timestamptz
@@ -1641,55 +1567,57 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
   FULL OUTER JOIN (SELECT snap_node_name, snap_name, snap_setting, snap_unit, snap_context FROM snapshot.snap_global_config_settings WHERE snapshot_id = {{end_snap}}) e
     ON b.snap_name = e.snap_name AND b.snap_node_name IS NOT DISTINCT FROM e.snap_node_name
  WHERE b.snap_setting IS DISTINCT FROM e.snap_setting
+   AND EXISTS (SELECT 1 FROM snapshot.snap_global_config_settings WHERE snapshot_id = {{begin_snap}})
+   AND EXISTS (SELECT 1 FROM snapshot.snap_global_config_settings WHERE snapshot_id = {{end_snap}})
  ORDER BY param_name
  LIMIT 200;
 ', '[{"key":"begin_snap","value":"","type":"INTEGER","autoAcquire":false},{"key":"end_snap","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'diag.sql_baseline_compare', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'WITH cur AS (
-    SELECT e.snap_unique_sql_id AS sql_id,
-           max(e.snap_user_name)::text AS user_name,
-           GREATEST(sum(e.snap_n_calls) - COALESCE(sum(b.snap_n_calls), 0), 0)::bigint AS calls,
-           GREATEST(sum(e.snap_db_time) - COALESCE(sum(b.snap_db_time), 0), 0)::bigint AS db_us,
-           GREATEST(sum(e.snap_cpu_time) - COALESCE(sum(b.snap_cpu_time), 0), 0)::bigint AS cpu_us,
-           GREATEST(sum(e.snap_data_io_time) - COALESCE(sum(b.snap_data_io_time), 0), 0)::bigint AS io_us,
-           substr(max(e.snap_query), 1, 120) AS query_sample
-      FROM snapshot.snap_summary_statement e
-      LEFT JOIN snapshot.snap_summary_statement b
-        ON b.snapshot_id = {{cur_b}}
-       AND b.snap_unique_sql_id = e.snap_unique_sql_id
-       AND b.snap_user_name IS NOT DISTINCT FROM e.snap_user_name
-       AND b.snap_node_name IS NOT DISTINCT FROM e.snap_node_name
-     WHERE e.snapshot_id = {{cur_e}}
-     GROUP BY e.snap_unique_sql_id
-), base AS (
-    SELECT e.snap_unique_sql_id AS sql_id,
-           GREATEST(sum(e.snap_n_calls) - COALESCE(sum(b.snap_n_calls), 0), 0)::bigint AS calls,
-           GREATEST(sum(e.snap_db_time) - COALESCE(sum(b.snap_db_time), 0), 0)::bigint AS db_us
-      FROM snapshot.snap_summary_statement e
-      LEFT JOIN snapshot.snap_summary_statement b
-        ON b.snapshot_id = {{base_b}}
-       AND b.snap_unique_sql_id = e.snap_unique_sql_id
-       AND b.snap_user_name IS NOT DISTINCT FROM e.snap_user_name
-       AND b.snap_node_name IS NOT DISTINCT FROM e.snap_node_name
-     WHERE e.snapshot_id = {{base_e}}
-     GROUP BY e.snap_unique_sql_id
+    SELECT w.win, s.snap_unique_sql_id AS sql_id, s.snap_user_name AS user_name,
+           s.snap_node_name AS node_name,
+           count(CASE WHEN s.snapshot_id = w.b THEN 1 END) = 1 AND
+           count(CASE WHEN s.snapshot_id = w.e THEN 1 END) = 1 AS complete,
+           max(CASE WHEN s.snapshot_id = w.e THEN s.snap_n_calls END) -
+             max(CASE WHEN s.snapshot_id = w.b THEN s.snap_n_calls END) AS calls,
+           max(CASE WHEN s.snapshot_id = w.e THEN s.snap_db_time END) -
+             max(CASE WHEN s.snapshot_id = w.b THEN s.snap_db_time END) AS db_us,
+           max(CASE WHEN s.snapshot_id = w.e THEN s.snap_cpu_time END) -
+             max(CASE WHEN s.snapshot_id = w.b THEN s.snap_cpu_time END) AS cpu_us,
+           max(CASE WHEN s.snapshot_id = w.e THEN s.snap_data_io_time END) -
+             max(CASE WHEN s.snapshot_id = w.b THEN s.snap_data_io_time END) AS io_us,
+           substr(max(CASE WHEN s.snapshot_id = w.e THEN s.snap_query END), 1, 120) AS query_sample
+      FROM (VALUES (1, {{cur_b}}, {{cur_e}}), (2, {{base_b}}, {{base_e}})) w(win,b,e)
+      JOIN snapshot.snap_summary_statement s ON s.snapshot_id IN (w.b,w.e)
+     WHERE s.snapshot_id IN ({{cur_b}}, {{cur_e}}, {{base_b}}, {{base_e}})
+     GROUP BY w.win, w.b, w.e, s.snap_unique_sql_id, s.snap_user_name, s.snap_node_name
+), totals AS (
+    SELECT COALESCE(c.sql_id,b.sql_id) AS sql_id, max(c.user_name)::text AS user_name,
+           sum(c.calls)::bigint AS cur_calls, sum(c.db_us)::bigint AS cur_us,
+           bool_and(c.sql_id IS NULL OR (c.complete AND COALESCE(c.calls >= 0 AND c.db_us >= 0, false))) AS cur_valid,
+           bool_and(c.sql_id IS NOT NULL AND b.sql_id IS NOT NULL AND b.complete AND
+                    COALESCE(b.calls >= 0 AND b.db_us >= 0 AND (b.calls > 0 OR b.db_us = 0), false)) AS base_valid,
+           sum(b.calls)::bigint AS base_calls, sum(b.db_us)::bigint AS base_us,
+           CASE WHEN bool_and(c.sql_id IS NULL OR COALESCE(c.cpu_us >= 0, false)) THEN sum(c.cpu_us) END AS cpu_us,
+           CASE WHEN bool_and(c.sql_id IS NULL OR COALESCE(c.io_us >= 0, false)) THEN sum(c.io_us) END AS io_us,
+           max(c.query_sample) AS query_sample
+      FROM (SELECT * FROM cur WHERE win = 1) c
+      FULL OUTER JOIN (SELECT * FROM cur WHERE win = 2) b
+        ON c.sql_id = b.sql_id AND c.user_name IS NOT DISTINCT FROM b.user_name
+       AND c.node_name IS NOT DISTINCT FROM b.node_name
+     GROUP BY COALESCE(c.sql_id,b.sql_id)
 )
-SELECT c.sql_id,
-       c.user_name,
-       c.calls AS cur_calls,
-       COALESCE(b.calls, 0) AS base_calls,
-       round(c.db_us / 1000.0, 2) AS cur_db_ms,
-       round(COALESCE(b.db_us, 0) / 1000.0, 2) AS base_db_ms,
-       round((c.db_us - COALESCE(b.db_us, 0)) / 1000.0, 2) AS delta_db_ms,
-       round(c.db_us / 1000.0 / NULLIF(c.calls, 0), 2) AS cur_avg_ms,
-       round(COALESCE(b.db_us, 0) / 1000.0 / NULLIF(b.calls, 0), 2) AS base_avg_ms,
-       round(c.cpu_us / 1000.0, 2) AS cur_cpu_ms,
-       round(c.io_us / 1000.0, 2) AS cur_io_ms,
-       CASE WHEN COALESCE(b.calls, 0) = 0 THEN 1 ELSE 0 END AS is_new_sql,
-       c.query_sample
-  FROM cur c
-  LEFT JOIN base b ON b.sql_id = c.sql_id
- WHERE c.db_us > 0
- ORDER BY delta_db_ms DESC
+SELECT sql_id, user_name, cur_calls,
+       CASE WHEN base_valid THEN base_calls END AS base_calls,
+       round(cur_us / 1000.0, 2) AS cur_db_ms,
+       CASE WHEN base_valid THEN round(base_us / 1000.0, 2) END AS base_db_ms,
+       CASE WHEN base_valid THEN round((cur_us - base_us) / 1000.0, 2) END AS delta_db_ms,
+       round(cur_us / 1000.0 / NULLIF(cur_calls,0), 2) AS cur_avg_ms,
+       CASE WHEN base_valid THEN round(base_us / 1000.0 / NULLIF(base_calls,0), 2) END AS base_avg_ms,
+       round(cpu_us / 1000.0, 2) AS cur_cpu_ms, round(io_us / 1000.0, 2) AS cur_io_ms,
+       CASE WHEN base_valid THEN CASE WHEN base_calls = 0 THEN 1 ELSE 0 END END AS is_new_sql,
+       query_sample
+  FROM totals WHERE cur_valid AND cur_us > 0 AND cur_calls > 0
+ ORDER BY delta_db_ms DESC NULLS LAST, cur_db_ms DESC, sql_id
  LIMIT {{limit}};
 ', '[{"key":"cur_b","value":"","type":"INTEGER","autoAcquire":false},{"key":"cur_e","value":"","type":"INTEGER","autoAcquire":false},{"key":"base_b","value":"","type":"INTEGER","autoAcquire":false},{"key":"base_e","value":"","type":"INTEGER","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'change.recent_ddl', 'appbusiness', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT o.object_type::text AS object_type,
@@ -1697,9 +1625,11 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
        COALESCE(c.relname::text, p.proname::text, pkg.pkgname::text, o.object_oid::text) AS object_name,
        COALESCE(r.rolname::text, ''-'') AS creator,
        COALESCE(to_char(o.ctime, ''YYYY-MM-DD HH24:MI:SS''), '''') AS ctime,
-       COALESCE(to_char(o.mtime, ''YYYY-MM-DD HH24:MI:SS''), '''') AS mtime
+       COALESCE(to_char(o.mtime, ''YYYY-MM-DD HH24:MI:SS''), '''') AS mtime,
+       CASE WHEN ix.indisprimary THEN 1 WHEN NOT ix.indisprimary THEN 0 END AS is_primary
   FROM pg_catalog.pg_object o
   LEFT JOIN pg_class c ON c.oid = o.object_oid AND o.object_type NOT IN (''P'', ''S'', ''B'')
+  LEFT JOIN pg_catalog.pg_index ix ON o.object_type = ''i'' AND ix.indexrelid = c.oid
   LEFT JOIN pg_namespace n1 ON n1.oid = c.relnamespace
   LEFT JOIN pg_proc p ON p.oid = o.object_oid AND o.object_type = ''P''
   LEFT JOIN pg_namespace n2 ON n2.oid = p.pronamespace
@@ -1707,38 +1637,53 @@ INSERT INTO grmp.script_config (id, script_type, script_name, database_type, ref
   LEFT JOIN pg_namespace n3 ON n3.oid = pkg.pkgnamespace
   LEFT JOIN pg_roles r ON r.oid = o.creator
  WHERE (o.ctime >= clock_timestamp() - (interval ''1 hour'' * {{hours}}) OR o.mtime >= clock_timestamp() - (interval ''1 hour'' * {{hours}}))
-   AND COALESCE(n1.nspname::text, n2.nspname::text, n3.nspname::text, ''<unknown>'') NOT IN (''pg_catalog'',''information_schema'',''dbe_perf'',''snapshot'',''sys'',''pkg_service'',''cstore'',''db4ai'',''dbe_pldebugger'',''dbe_pldeveloper'',''pkg_util'',''blockchain'',''sqladvisor'',''dbe_sql_util'')
+   AND COALESCE(n1.nspname::text, n2.nspname::text, n3.nspname::text, ''<unknown>'') NOT IN (''pg_catalog'',''information_schema'',''dbe_perf'',''snapshot'',''sys'',''pkg_service'',''cstore'',''db4ai'',''dbe_pldebugger'',''dbe_pldeveloper'',''pkg_util'',''blockchain'',''sqladvisor'',''dbe_sql_util'',''dolphin_catalog'',''performance_schema'')
    AND COALESCE(n1.nspname::text, n2.nspname::text, n3.nspname::text, ''<unknown>'') NOT LIKE ''pg_toast%''
+   AND NOT EXISTS (
+         SELECT 1 FROM pg_depend dep
+          WHERE dep.objid = o.object_oid AND dep.deptype = ''e''
+            AND dep.classid = CASE WHEN o.object_type = ''P'' THEN ''pg_catalog.pg_proc''::regclass
+                                   WHEN o.object_type IN (''S'',''B'') THEN ''pg_catalog.gs_package''::regclass
+                                   ELSE ''pg_catalog.pg_class''::regclass END
+            AND dep.refclassid = ''pg_catalog.pg_extension''::regclass)
  ORDER BY GREATEST(COALESCE(o.mtime, o.ctime), COALESCE(o.ctime, o.mtime)) DESC
  LIMIT {{limit}};
 ', '[{"key":"dbName","value":"","type":"String","autoAcquire":false},{"key":"hours","value":"","type":"INTEGER","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
 INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'env.top_tables', 'appbusiness', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'WITH base AS (
-    SELECT c.oid,
+    SELECT c.oid, c.parttype,
            n.nspname::text AS schema_name,
            c.relname::text AS table_name,
            c.reltuples::bigint AS est_rows,
            CASE WHEN c.parttype IN (''p'', ''s'')
-                THEN COALESCE((
+                THEN GREATEST(c.relpages, COALESCE((
                   SELECT sum(p.relpages) FROM pg_partition p
                    WHERE p.parentid = c.oid
                       OR p.parentid IN (SELECT p1.oid FROM pg_partition p1 WHERE p1.parentid = c.oid)
-                ), 0)::bigint
+                ), 0))::bigint
                 ELSE c.relpages::bigint END AS relpages,
            (COALESCE(st.n_live_tup, 0) + COALESCE(st.n_dead_tup, 0) + COALESCE(st.n_tup_ins, 0))::bigint AS stat_tups,
-           CASE WHEN c.parttype IN (''p'', ''s'') THEN pg_total_relation_size(c.oid)::bigint ELSE 0::bigint END AS part_bytes,
            COALESCE(array_to_string(c.reloptions, '',''), '''') AS reloptions
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
       LEFT JOIN pg_stat_user_tables st ON st.relid = c.oid
      WHERE c.relkind IN (''r'', ''p'')
-       AND n.nspname NOT IN (''pg_catalog'',''information_schema'',''dbe_perf'',''snapshot'',''sys'',''pkg_service'',''cstore'',''db4ai'',''dbe_pldebugger'',''dbe_pldeveloper'',''pkg_util'',''blockchain'',''sqladvisor'',''dbe_sql_util'')
+       AND n.nspname NOT IN (''pg_catalog'',''information_schema'',''dbe_perf'',''snapshot'',''sys'',''pkg_service'',''cstore'',''db4ai'',''dbe_pldebugger'',''dbe_pldeveloper'',''pkg_util'',''blockchain'',''sqladvisor'',''dbe_sql_util'',''dolphin_catalog'',''performance_schema'')
        AND n.nspname NOT LIKE ''pg_toast%''
+       AND NOT EXISTS (
+           SELECT 1 FROM pg_depend dep WHERE dep.classid = ''pg_catalog.pg_class''::regclass
+             AND dep.objid = c.oid AND dep.deptype = ''e'' AND dep.refclassid = ''pg_catalog.pg_extension''::regclass)
+),
+candidates AS (
+    (SELECT oid FROM base
+      ORDER BY GREATEST(relpages * 8192, COALESCE(est_rows, 0) * 128, stat_tups * 128) DESC, oid DESC
+      LIMIT GREATEST({{limit}} * 3, 50))
+    UNION
+    (SELECT oid FROM base WHERE parttype IN (''p'', ''s'') AND relpages = 0
+      ORDER BY GREATEST(COALESCE(est_rows, 0), stat_tups) DESC, oid DESC
+      LIMIT GREATEST({{limit}} * 3, 50))
 ),
 cand AS (
-    SELECT oid, schema_name, table_name, est_rows, relpages, reloptions
-      FROM base
-     ORDER BY GREATEST(relpages * 8192, COALESCE(est_rows, 0) * 128, stat_tups * 128, part_bytes) DESC
-     LIMIT GREATEST({{limit}} * 3, 50)
+    SELECT base.* FROM candidates JOIN base ON base.oid = candidates.oid
 )
 SELECT cand.schema_name,
        cand.table_name,
@@ -1866,3 +1811,109 @@ SELECT version()::text AS version,
        ))::text AS guc_md5,
        COALESCE((SELECT val FROM stat_part), '''')::text AS stats_reset;
 ', '[]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'wdr.top_sql', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'WITH endpoints AS (
+  SELECT snap_unique_sql_id AS sid, snap_node_name, snap_user_name,
+         count(CASE WHEN snapshot_id={{b}} THEN 1 END) AS nb,
+         count(CASE WHEN snapshot_id={{e}} THEN 1 END) AS ne,
+         max(CASE WHEN snapshot_id={{e}} THEN snap_query END) AS query,
+         max(CASE WHEN snapshot_id={{e}} THEN snap_total_elapse_time END) AS end_elapsed,
+         max(CASE WHEN snapshot_id={{e}} THEN snap_n_calls END) -
+           max(CASE WHEN snapshot_id={{b}} THEN snap_n_calls END) AS calls,
+         max(CASE WHEN snapshot_id={{e}} THEN snap_total_elapse_time END) -
+           max(CASE WHEN snapshot_id={{b}} THEN snap_total_elapse_time END) AS elapsed,
+         max(CASE WHEN snapshot_id={{e}} THEN snap_cpu_time END) -
+           max(CASE WHEN snapshot_id={{b}} THEN snap_cpu_time END) AS cpu,
+         max(CASE WHEN snapshot_id={{e}} THEN snap_sort_spill_size END) -
+           max(CASE WHEN snapshot_id={{b}} THEN snap_sort_spill_size END) AS sort_kb,
+         max(CASE WHEN snapshot_id={{e}} THEN snap_hash_spill_size END) -
+           max(CASE WHEN snapshot_id={{b}} THEN snap_hash_spill_size END) AS hash_kb,
+         max(CASE WHEN snapshot_id={{e}} THEN snap_n_blocks_fetched END) -
+           max(CASE WHEN snapshot_id={{b}} THEN snap_n_blocks_fetched END) AS fetched,
+         max(CASE WHEN snapshot_id={{e}} THEN snap_n_blocks_hit END) -
+           max(CASE WHEN snapshot_id={{b}} THEN snap_n_blocks_hit END) AS hit
+    FROM snapshot.snap_summary_statement
+   WHERE snapshot_id IN ({{b}}, {{e}})
+   GROUP BY snap_unique_sql_id, snap_node_name, snap_user_name
+), checked AS (
+  SELECT *, nb=1 AND ne=1 AND snap_node_name IS NOT NULL AND snap_user_name IS NOT NULL AS paired,
+         coalesce(calls<0,false) OR coalesce(elapsed<0,false) OR coalesce(cpu<0,false)
+         OR coalesce(sort_kb<0,false) OR coalesce(hash_kb<0,false)
+         OR coalesce(fetched<0,false) OR coalesce(hit<0,false) AS decreased
+    FROM endpoints
+), totals AS (
+  SELECT sid, max(query) AS query,
+         count(CASE WHEN nb>0 THEN 1 END) AS begin_groups,
+         count(CASE WHEN ne>0 THEN 1 END) AS end_groups,
+         count(CASE WHEN paired THEN 1 END) AS paired_groups,
+         bool_and(paired) AS complete, bool_or(decreased) AS decreased,
+         CASE WHEN bool_and(ne=0 OR (ne=1 AND end_elapsed IS NOT NULL)) THEN sum(end_elapsed) END AS end_elapsed_us,
+         CASE WHEN bool_and(paired AND NOT decreased AND calls IS NOT NULL) THEN sum(calls) END AS calls,
+         CASE WHEN bool_and(paired AND NOT decreased AND elapsed IS NOT NULL) THEN sum(elapsed) END AS elapsed_us,
+         CASE WHEN bool_and(paired AND NOT decreased AND cpu IS NOT NULL) THEN sum(cpu) END AS cpu_us,
+         CASE WHEN bool_and(paired AND NOT decreased AND sort_kb IS NOT NULL AND hash_kb IS NOT NULL)
+              THEN sum(sort_kb + hash_kb) END AS spill_kb,
+         CASE WHEN bool_and(paired AND NOT decreased AND coalesce(fetched>=hit,false))
+              THEN sum(fetched - hit) END AS phys_blocks
+    FROM checked GROUP BY sid
+), ranked AS (
+  SELECT *, CASE WHEN begin_groups=0 THEN ''end_only'' WHEN NOT complete THEN ''partial_endpoints''
+                 WHEN decreased THEN ''counter_decreased'' WHEN elapsed_us IS NULL THEN ''missing_elapsed''
+                 ELSE ''measured'' END AS window_status,
+         row_number() OVER (PARTITION BY (elapsed_us IS NULL) ORDER BY elapsed_us DESC NULLS LAST, sid) AS position
+    FROM totals WHERE end_groups>0 AND (elapsed_us IS NULL OR elapsed_us>0)
+)
+SELECT sid, query, calls, elapsed_us, cpu_us, spill_kb, phys_blocks, window_status,
+       begin_groups, end_groups, paired_groups, end_elapsed_us
+  FROM ranked WHERE position<={{top}}
+ ORDER BY elapsed_us DESC NULLS LAST, sid;
+', '[{"key":"b","value":"","type":"INTEGER","autoAcquire":false},{"key":"e","value":"","type":"INTEGER","autoAcquire":false},{"key":"top","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'topsql.top_sql', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT
+  unique_sql_id::text,
+  LEFT(REGEXP_REPLACE(COALESCE(NULLIF(REGEXP_REPLACE(query, ''^(\s*(--[^\n]*(\n|$)|/\*([^*]|\*+[^*/])*\*+/))+\s*'', ''''), ''''), query),
+                     ''\s+'', '' '', ''g''), 80) AS query,
+  n_calls AS calls,
+  ROUND(total_elapse_time/1000000::numeric, 2) AS total_sec,
+  ROUND((total_elapse_time/NULLIF(n_calls,0))/1000::numeric, 2) AS avg_ms,
+  n_returned_rows AS rows,
+  ROUND(cpu_time/1000000::numeric, 2) AS cpu_sec,
+  ROUND(data_io_time/1000000::numeric, 2) AS io_sec,
+  n_tuples_written AS rows_written,
+  user_name, participant_counters
+FROM (SELECT unique_sql_id,
+             max(query)             AS query,
+             sum(n_calls)           AS n_calls,
+             sum(total_elapse_time) AS total_elapse_time,
+             sum(n_returned_rows)   AS n_returned_rows,
+             sum(n_blocks_hit)      AS n_blocks_hit,
+             sum(n_blocks_fetched)  AS n_blocks_fetched,
+             sum(cpu_time)          AS cpu_time,
+             sum(data_io_time)      AS data_io_time,
+             sum(n_tuples_inserted + n_tuples_updated + n_tuples_deleted) AS n_tuples_written,
+             CASE WHEN count(DISTINCT user_name) = 1 THEN max(user_name) END AS user_name,
+             json_agg(json_build_array(node_name, user_name, n_calls, total_elapse_time,
+                                       n_returned_rows, cpu_time, data_io_time))::text AS participant_counters
+        FROM dbe_perf.statement
+       GROUP BY unique_sql_id) s
+WHERE n_calls > 0
+ORDER BY {{order}}
+LIMIT {{limit}};
+', '[{"key":"order","value":"","type":"STRING","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());
+INSERT INTO grmp.script_config (id, script_type, script_name, database_type, refered_appbusiness, kernel_version, region, deployment_form, execute_node_type, cluster_deployment_mode, script_content, parameter_config, scene, is_valid, create_user, create_time, last_modify_user, last_modify_time, is_asyn, "extend", compliance_mode, uuid) VALUES (grmp.script_config_seq.nextval, 'SQL', 'topsql.snap_statement', 'postgres', 1, 'ALL', NULL, NULL, NULL, 'centralization', 'SELECT
+  snap_unique_sql_id::text AS unique_sql_id,
+  LEFT(REGEXP_REPLACE(COALESCE(NULLIF(REGEXP_REPLACE(max(snap_query), ''^(\s*(--[^\n]*(\n|$)|/\*([^*]|\*+[^*/])*\*+/))+\s*'', ''''), ''''), max(snap_query)),
+                     ''\s+'', '' '', ''g''), 80) AS query,
+  sum(snap_n_calls) AS calls,
+  ROUND(sum(snap_total_elapse_time)/1000000::numeric, 2) AS total_sec,
+  ROUND((sum(snap_total_elapse_time)/NULLIF(sum(snap_n_calls),0))/1000::numeric, 2) AS avg_ms,
+  sum(snap_n_returned_rows) AS rows,
+  ROUND(sum(snap_cpu_time)/1000000::numeric, 2) AS cpu_sec,
+  ROUND(sum(snap_data_io_time)/1000000::numeric, 2) AS io_sec,
+  json_agg(json_build_array(snap_node_name, snap_user_name, snap_n_calls, snap_total_elapse_time,
+                            snap_n_returned_rows, snap_cpu_time, snap_data_io_time))::text AS participant_counters
+FROM snapshot.snap_summary_statement
+WHERE snapshot_id = {{snap}}
+GROUP BY snap_unique_sql_id
+HAVING sum(snap_n_calls) > 0
+ORDER BY sum(snap_total_elapse_time) DESC
+LIMIT {{limit}};
+', '[{"key":"snap","value":"","type":"INTEGER","autoAcquire":false},{"key":"limit","value":"","type":"INTEGER","autoAcquire":false}]', 'AGENT', 1, '999999999', now(), '999999999', NULL, 0, NULL, 'ALL', uuid());

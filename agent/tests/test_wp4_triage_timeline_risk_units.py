@@ -20,30 +20,12 @@ from common import timeline as tl  # noqa: E402
 from common.env_profile.schema import EnvFingerprint, EnvProfile, KbContext, MonitorLayer, VersionLayer  # noqa: E402
 from common.grmp.errors import QueryError  # noqa: E402
 from common.triage import (  # noqa: E402
-    DispatchBranch,
-    MAX_SUMMARY_BYTES,
-    STOP_BUDGET,
-    STOP_DB_NORMAL,
-    STOP_EXPLAINED,
-    STOP_HEALTH_NO_DRILLDOWN,
-    STOP_NONE,
-    STOP_TIME_BUDGET,
-    TIER_STANDARD,
-    analyze_lock_chain,
-    analyze_sql_deltas,
-    analyze_time_model,
-    build_dispatch_plan,
-    classify_sql_driver,
-    collect_changes,
-    collect_triage,
-    detect_onset_shape,
-    evaluate_stop_rules,
-    fanout_max,
-    infer_candidate_branches,
-    is_maintenance_sql,
-    render_changes_markdown,
-    render_triage_summary,
-    triage_concurrency,
+    DispatchBranch, MAX_SUMMARY_BYTES, TIER_STANDARD,
+    STOP_BUDGET, STOP_DB_NORMAL, STOP_EXPLAINED, STOP_HEALTH_NO_DRILLDOWN, STOP_NONE, STOP_TIME_BUDGET,
+    analyze_lock_chain, analyze_sql_deltas, analyze_time_model, classify_sql_driver, is_maintenance_sql,
+    build_dispatch_plan, fanout_max, infer_candidate_branches, triage_concurrency,
+    collect_changes, collect_triage, detect_onset_shape, evaluate_stop_rules,
+    render_changes_markdown, render_triage_summary,
 )
 
 
@@ -286,7 +268,7 @@ def test_time_model_ignores_700_srt_rows_and_status_waits():
 
 def test_time_model_flags_negative_delta_as_crosses_restart():
     tm = analyze_time_model([{"stat_name": "DB_TIME", "delta_us": "-5000"}])
-    assert tm.crosses_restart is True
+    assert tm.counters_decreased is True and tm.crosses_restart is False
 
 
 def test_detect_onset_shape_sudden_jump():

@@ -96,9 +96,9 @@ COMMON = {
         "schema_infer.py", "search_path.py", "sqlpair.py",
         "spillnote.py", "sqlnotfound.py", "sqlqualify.py", "sqlrefs.py", "sysdict.py", "sysobjects.py",
         "syssql.py", "timeline.py", "timewin.py", "windata.py",
-        "triage/__init__.py", "triage/budget.py", "triage/candidates.py", "triage/changes.py", "triage/compare.py", "triage/dispatch.py",
+        "triage/__init__.py", "triage/assessment.py", "triage/budget.py", "triage/candidates.py", "triage/changes.py", "triage/compare.py", "triage/dispatch.py",
         "triage/pack.py", "triage/sql_delta.py", "triage/summary.py", "triage/time_model.py",
-        "evidence/__init__.py", "evidence/gate.py", "evidence/grounding.py", "evidence/kb_policy.py", "evidence/ledger.py", "evidence/pack.py",
+        "evidence/__init__.py", "evidence/action_policy.py", "evidence/deferred.py", "evidence/gate.py", "evidence/grounding.py", "evidence/kb_policy.py", "evidence/ledger.py", "evidence/lock_scope.py", "evidence/pack.py",
         "evidence/peer_review.py", "evidence/renderer.py", "evidence/schema.py", "evidence/corrections.py", "evidence/submission.py",
         "memory/__init__.py", "memory/exemptions.py", "memory/store.py",
         # 交互耗时报告(v1.4.14):运维在终端里运行,不是技能(模型看不到)
@@ -186,6 +186,7 @@ ENV = {
     "GSDB_PLATFORM_ACCOUNTS": (("diag",), "否", "云平台运维账号(逗号分隔),它们执行的 SQL 不进业务 Top SQL / 慢 SQL;默认已含 rdsAdmin、rdsBackup、rdsMetric、rdsRepl、rdsProxy,这里填的是额外再加的"),
     "GSDB_FANOUT_MAX": (("diag",), "否", "主诊并行子代理分支数上限(默认 3, 0 表示关闭并行退回单支串行)"),
     "GSDB_TRIAGE_CONCURRENCY": (("diag",), "否", "首诊包内部并发采集线程数(默认 3, 范围 1-6;中间件限流时可调低)"),
+    "GSDB_RENDER_CALL": (("diag",), "运行时注入", "关联本次主诊工具调用与结论包。运行时为每次调用临时提供，普通命令行可省略"),
     "KB_CLIP_ORIGINS": (("kbimport",), "否", "允许剪藏的网站来源(逗号分隔);空 = 网页剪藏关闭"),
     "KB_CLIP_RECEIVER": (("kbimport",), "否", "设为 1 表示本环境有剪藏接收服务(容器部署由平台设置)"),
 }

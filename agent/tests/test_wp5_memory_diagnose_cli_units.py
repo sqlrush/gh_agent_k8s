@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import concurrent.futures
+from dataclasses import replace
 import importlib.util
+import io
 import json
 import pathlib
 import stat
@@ -10,6 +12,7 @@ import sys
 import time
 from typing import Any, Dict, List, Optional
 
+import pytest
 import yaml
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -22,6 +25,7 @@ from common.evidence import (  # noqa: E402
     build_pack,
     load_latest,
     load_ledger,
+    prepare_submission,
     render_judgment,
     save_ledger,
     save_pack,
@@ -288,6 +292,69 @@ def test_diagnose_cli_render_retry_and_d3_degrade_and_trace(tmp_path, monkeypatc
     assert "排查过程回放" in trace_out and "已降级" in trace_out
 
 
+@pytest.mark.parametrize("render_args,call", [(["--judgment=-"], "unit-render"), ([], "")])
+def test_degraded_stdin_reply_matches_its_stored_conclusion_and_tool_call(tmp_path, monkeypatch, capsys, render_args, call):
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path))
+    monkeypatch.setenv("GSDB_RENDER_CALL", call)
+    ledger = _make_ledger(started_at=time.time() - 60)
+    path = save_ledger(ledger)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"status":"confirmed","actions":[]}'))
+    assert _load_diagnose_module().main(["render", "--ledger", str(path), *render_args]) == 0
+    out, err = capsys.readouterr()
+    saved = load_latest(ledger.instance_key)
+    human, marker, receipt = out.partition("GSDB_RENDER_FINAL ")
+    assert saved.degraded and human.rstrip() == saved.rendered_markdown.rstrip()
+    assert "本次采证已收口" in err
+    if call:
+        assert marker and len(receipt.splitlines()) == 1
+        assert json.loads(receipt) == {
+            "call": call, "ledger_id": ledger.ledger_id, "pack_id": saved.pack_id, "markdown": saved.rendered_markdown}
+    else:
+        assert not marker
+
+
+def test_retry_explains_how_to_resubmit_using_original_evidence(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path))
+    path = save_ledger(_make_ledger())
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(_valid_confirmed_dict(actions=[]))))
+    assert _load_diagnose_module().main(["render", "--ledger", str(path), "--judgment=-"]) == 2
+    captured = capsys.readouterr()
+    assert "gate3.empty_text" in captured.err and "原候选" in captured.err
+    assert "处置单独成句" in captured.err and "无需查阅脚本源码" in captured.err
+    assert "GSDB_RENDER_" not in captured.out
+
+
+@pytest.mark.parametrize("call", ["writer-call", ""])
+def test_successful_render_identifies_only_the_current_writing_material(tmp_path, monkeypatch, capsys, call):
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path))
+    monkeypatch.setenv("GSDB_RENDER_CALL", call)
+    ledger = _make_ledger()
+    path = save_ledger(ledger)
+    action = {"kind": "应用侧处理", "root_cause_id": "RC1", "target": "pid=1001", "executor": "应用侧",
+              "approval": "不需要", "text": "回收持锁连接", "evidence_ids": ["E2"]}
+    judgment = _valid_confirmed_dict(actions=[action])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(judgment)))
+    assert _load_diagnose_module().main(["render", "--ledger", str(path), "--judgment=-"]) == 0
+    out = capsys.readouterr().out
+    full, marker, payload = out.partition("GSDB_RENDER_WRITING ")
+    stored = load_latest(ledger.instance_key)
+    assert not stored.degraded and stored.rendered_markdown == full
+    assert "正文禁提" in full and "GSDB_RENDER_FINAL " not in out
+    if call:
+        assert marker and len(payload.splitlines()) == 1
+        receipt = json.loads(payload)
+        assert (receipt["call"], receipt["ledger_id"], receipt["pack_id"]) == (call, ledger.ledger_id, stored.pack_id)
+        remaining = full
+        for block in receipt["sections"]:
+            assert block and block in remaining
+            remaining = remaining.split(block, 1)[1]
+        writer = "\n".join(receipt["sections"])
+        assert "pid=1001" in writer and "回收持锁连接" in writer
+        assert "### 正文禁提" not in writer and "以下提交原文未作为写作依据" not in writer
+    else:
+        assert not marker
+
+
 def test_diagnose_cli_render_past_45s_deadline_degrades_immediately(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("GSDB_HOME", str(tmp_path))
     cli_mod = _load_diagnose_module()
@@ -330,7 +397,10 @@ def test_diagnose_cli_merge_branches_confirm_recheck_and_emergency(tmp_path, mon
     assert len(cf_out["risks"]) == 2 and len(cf_out["added_evidence"]) == 3
 
     good_file = tmp_path / "good.json"
-    good_file.write_text(json.dumps(_valid_confirmed_dict()), encoding="utf-8")
+    data = _valid_confirmed_dict()
+    assert "gate3.action_approval" in {v.rule for v in validate(ledger, StructuredJudgment.from_dict(data)).violations}
+    data["actions"][0].update(kind="结束会话", executor="DBA", approval="需要且已取得")
+    good_file.write_text(json.dumps(data), encoding="utf-8")
     assert cli_mod.main(["render", "--ledger", str(lpath), "--judgment", str(good_file)]) == 0
     capsys.readouterr()
 
@@ -404,7 +474,13 @@ def test_gate3_p2_obs_switch_allowed_and_env_fact_in_p1_blocked():
     ok_p2 = _valid_confirmed_dict(actions=[
         {"priority": "P2", "owner": "ops", "text": "当前缺慢语句采集数据，需运维开启 track_stmt_stat_level 才能监控后续慢 SQL"},
     ])
-    assert validate(_make_ledger(), StructuredJudgment.from_dict(ok_p2)).ok
+    assert not validate(_make_ledger(), StructuredJudgment.from_dict(ok_p2)).ok
+    measured = EvidenceItem("E6", "慢语句巡检", "pid=1001 的慢语句未采集，需监控后续慢 SQL",
+                            objects=("pid=1001", "track_stmt_stat_level"))
+    ok_p2["actions"][0].update(root_cause_id="RC1", kind="加监控", evidence_ids=["E2", "E6"],
+                               why="补足排队写入的慢语句采样", verify="复查慢语句采集",
+                               risk_reason="增加采样开销")
+    assert validate(_make_ledger(extra_items=(measured,)), StructuredJudgment.from_dict(ok_p2)).ok
 
     bad_env_fact = _valid_confirmed_dict(actions=[
         {"priority": "P1", "owner": "ops", "text": "当前环境为集中式主备架构", "evidence_ids": ["E1"]},
@@ -431,6 +507,11 @@ def test_gate3_d6_norm_and_runbook_allowed_and_unknown_env_version_blocked():
                           "confirm_check": {k: ["E3"] for k in data["root_cause"]["confirm_check"]}}
     data["actions"][0].update(root_cause_id="RC1", why="对照报表计划", verify="复查报表耗时",
                               risk_reason="会影响同一会话的其他计划")
+    assert not validate(_make_ledger(), StructuredJudgment.from_dict(data), env_profile={"version": "505.2"}, catalog=cat).ok
+    data["actions"][0].update(kind="调参数", target="enable_hashjoin", executor="DBA", approval="需要且已取得")
+    assert "gate3.guc_d6_param_unrelated" in {
+        v.rule for v in validate(_make_ledger(), StructuredJudgment.from_dict(data), env_profile={"version": "505.2"}, catalog=cat).violations}
+    cat = _make_catalog([replace(rb, summary="针对全表扫描的夜间报表，在会话级评估调整 enable_hashjoin")])
     assert validate(_make_ledger(), StructuredJudgment.from_dict(data), env_profile={"version": "505.2"}, catalog=cat).ok
     res_no_ver = validate(_make_ledger(), StructuredJudgment.from_dict(data), env_profile=None, catalog=cat)
     assert any(v.rule == "gate3.guc_d6_version_unknown" for v in res_no_ver.violations)
@@ -496,6 +577,9 @@ def test_triage_judgment_template_passes_gate_on_first_try(tmp_path, monkeypatch
     tpl["actions"][0]["text"] = "请应用侧排查并重启 order-api 异常连接，需人工执行"
     tpl["root_causes"][0]["impact"] = "后续写入等待"
     tpl["actions"][0].update(why="释放事务持有的锁", verify="复查等锁写入", risk_reason="事务将回滚")
+    assert not prepare_submission(load_ledger(payload["ledger_file"]), tpl).result.ok
+    tpl["actions"][0].update(text="请应用侧回收 order-api 的异常持锁连接", kind="应用侧处理",
+                             executor="应用侧", approval="不需要")
     jfile = tmp_path / "j.json"
     jfile.write_text(json.dumps(tpl, ensure_ascii=False), encoding="utf-8")
     assert cli_mod.main(["render", "--ledger", payload["ledger_file"], "--judgment", str(jfile)]) == 0

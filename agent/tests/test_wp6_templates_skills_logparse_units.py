@@ -20,6 +20,7 @@ from common.evidence import (  # noqa: E402
     EvidenceLedger,
     StructuredJudgment,
     build_critic_checklist,
+    load_latest,
     load_ledger,
     needs_peer_review,
     save_ledger,
@@ -131,8 +132,7 @@ def test_compare_compute_and_collect_and_cli(tmp_path, monkeypatch, capsys):
 
 # ================================================================ 3. common/evidence/peer_review.py
 
-def test_peer_review_triggers_on_high_risk_p0_and_passes_after_reviewed(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv("GSDB_HOME", str(tmp_path))
+def _high_risk_lock_case():
     led = EvidenceLedger(
         ledger_id="L-PR", instance_key="inst__db", env_summary="505.2", started_at=time.time(),
         items=(
@@ -140,7 +140,6 @@ def test_peer_review_triggers_on_high_risk_p0_and_passes_after_reviewed(tmp_path
             EvidenceItem(id="E2", source="triage", kind="measured", summary="pid=1001 持有 80 写锁，阻塞写入", objects=("pid=1001",), confirmed=True),
         ),
     )
-    lpath = save_ledger(led)
     jdict = {
         "status": "confirmed",
         "root_cause": {
@@ -158,6 +157,13 @@ def test_peer_review_triggers_on_high_risk_p0_and_passes_after_reviewed(tmp_path
             "risk": {"level": "高", "rollback_cost": "大规模回滚", "peer_review_required": True},
         }],
     }
+    return led, jdict
+
+
+def test_peer_review_triggers_on_high_risk_p0_and_passes_after_reviewed(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path))
+    led, jdict = _high_risk_lock_case()
+    lpath = save_ledger(led)
     judgment = StructuredJudgment.from_dict(jdict)
     assert needs_peer_review(judgment) is True
     cl = build_critic_checklist(led, judgment)
@@ -166,12 +172,24 @@ def test_peer_review_triggers_on_high_risk_p0_and_passes_after_reviewed(tmp_path
     diag_cli = _load_module("skills/gaussdb-diagnose/scripts/diagnose.py", "wp6_diagnose_pr")
     jf = tmp_path / "j.json"
     jf.write_text(json.dumps(jdict), encoding="utf-8")
-    # 未复核触发 exit 3 输出检查单
-    assert diag_cli.main(["render", "--ledger", str(lpath), "--judgment", str(jf)]) == 3
-    assert "同行复核检查单" in capsys.readouterr().err
-    # 带 --peer-reviewed 放行输出写作素材 exit 0
-    assert diag_cli.main(["render", "--ledger", str(lpath), "--judgment", str(jf), "--peer-reviewed"]) == 0
+    render = ["render", "--ledger", str(lpath), "--judgment", str(jf)]
+    for flags in ([], ["--peer-reviewed"]):
+        assert diag_cli.main(render + flags) == 2
+        assert "gate3.action_approval" in capsys.readouterr().err
+        assert load_latest(led.instance_key) is None
+
+    jdict["actions"][0].update(kind="结束会话", executor="DBA", approval="需要且已取得")
+    jf.write_text(json.dumps(jdict), encoding="utf-8")
+    assert diag_cli.main(render) == 3
+    review = capsys.readouterr().err
+    assert "同行复核检查单" in review and "pid=1001" in review
+    assert load_latest(led.instance_key) is None
+    assert diag_cli.main(render + ["--peer-reviewed"]) == 0
     assert "已确证核心根因" in capsys.readouterr().out
+    pack = load_latest(led.instance_key)
+    assert pack and not pack.degraded
+    action, = pack.judgment.actions
+    assert (action.kind, action.target, action.executor, action.approval) == ("结束会话", "pid=1001", "DBA", "需要且已取得")
 
 
 # ================================================================ 4. gaussdb-logparse

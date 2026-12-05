@@ -10,9 +10,15 @@ from common.evidence import EvidenceItem, EvidenceLedger, StructuredJudgment, pr
 from common.evidence import kb_policy
 
 
-def decide(text, *, rule=None, conditions=(), case=None, refutation=None):
+def decide(text, *, rule=None, conditions=(), case=None, refutation=None, fields=None):
     item = EvidenceItem("E1", "triage.lock_chain", "app.orders 的空闲事务持锁阻塞 3 个等待会话",
                         objects=("app.orders",), category="lockwait", metric="waiters", value=3, ts="10:02")
+    if fields and fields["kind"] == "调参数":
+        item = EvidenceItem("E1", "triage.sql_delta", "app.orders 报表查询全表扫描耗时 3 秒",
+                            objects=("app.orders",), category="sql", metric="elapsed_s", value=3, ts="10:02")
+    elif fields:
+        item = EvidenceItem("E1", "triage.lock_chain", "会话 731 持锁阻塞 app.orders 的 3 个等待会话",
+                            objects=("pid=731", "app.orders"), category="lockwait", metric="waiters", value=3, ts="10:02")
     adoption = {"precedent_matched": bool(case), "precedent_note": "已核对区分条件"}
     hits = {"precedents": [case] if case else [], "runbooks": [rule] if rule else []}
     items = [item]
@@ -28,18 +34,22 @@ def decide(text, *, rule=None, conditions=(), case=None, refutation=None):
     action = {"priority": "P1", "root_cause_id": "RC1", "target": "app.orders", "evidence_ids": ["E1"],
               "text": text, "kb_ref_id": rule["id"] if rule else "", "kb_conditions": conditions,
               "manual": True, "why": "解除持锁阻塞", "verify": "复查等待队列", "risk_reason": "会影响事务"}
+    action.update(fields or {})
+    root = {"title": "app.orders 的空闲事务持锁阻塞", "primary_object": "app.orders", "app_view": "更新排队",
+            "db_mechanism": "事务持锁，更新等待", "evidence_ids": ["E1"], "confirm_check": checks}
+    if fields and fields["kind"] == "调参数":
+        root.update(title="app.orders 报表全表扫描", app_view="查询变慢", db_mechanism="查询全表扫描")
+        action.update(why="复核扫描代价", verify="复查报表耗时", risk_reason="会影响执行计划选择")
     judgment = StructuredJudgment.from_dict({
         "status": "confirmed", "kb_adoption": adoption, "actions": [action],
-        "root_cause": {"title": "app.orders 的空闲事务持锁阻塞", "primary_object": "app.orders",
-                       "app_view": "更新排队", "db_mechanism": "事务持锁，更新等待",
-                       "evidence_ids": ["E1"], "confirm_check": checks},
+        "root_cause": root,
     })
     profile = {"version": "505.2.1"}
     audit = validate(ledger, judgment, env_profile=profile)
     submission = prepare_submission(ledger, judgment, env_profile=profile)
     assert submission.result.ok == audit.ok, submission.result.violations
     if rule and audit.ok:
-        assert submission.judgment.actions[0].kb_conditions == tuple(rule["action_conditions"])
+        assert submission.judgment.actions[0].kb_conditions == tuple(conditions)
     return audit
 
 
@@ -93,7 +103,9 @@ RUNBOOK = {"id": "RB-GUC-012", "type": "runbook", "title": "评估调整 random_
     (["夜间批量窗口", "无需变更审批"], "调整 random_page_cost", False),
 ])
 def test_required_conditions_keep_their_direction_in_text_and_structured_fields(conditions, prose, allowed):
-    result = decide(prose, rule=RUNBOOK, conditions=conditions)
+    assert not decide(prose, rule=RUNBOOK, conditions=conditions).ok
+    fields = dict(kind="调参数", target="random_page_cost", executor="DBA", approval="需要且已取得")
+    result = decide(prose, rule=RUNBOOK, conditions=conditions, fields=fields)
     assert result.ok == allowed, result.violations
     if not allowed:
         assert "gate3.guc_d6_conditions_missing" in {v.rule for v in result.violations}
@@ -151,6 +163,9 @@ def test_precedent_requires_a_measured_difference_on_the_cited_object():
         ("会话状态 state=active，正在执行", "同一对象的会话正在执行", True),
     ]:
         result = decide(action, case=CASE, refutation=(observed, reason))
+        assert not result.ok and "gate3.action_approval" in {v.rule for v in result.violations}
+        fields = dict(kind="结束会话", target="pid=731", executor="DBA", approval="需要且已取得")
+        result = decide(action, case=CASE, refutation=(observed, reason), fields=fields)
         assert result.ok == allowed, result.violations
         if not allowed:
             assert "gate4.anti_pattern" in {v.rule for v in result.violations}

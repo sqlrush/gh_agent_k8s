@@ -2,7 +2,7 @@
 
 严格遵循实测约束:
   · openGauss 7.0 instance_time 含 26 行(含 SRT1_Q..SRT14_HARD_PARSE 细分项),绝不将 SRT* 重复累加进 DB_TIME;
-  · 任一增量出现负值即显式标记 crosses_restart=True,绝不静默归零;
+  · 任一增量出现负值即标记计数倒退，实例重启由独立的启动时刻核实;
   · 等待事件排除 STATUS/NONE 空闲等待,与 waitevent.events / wdr.waits 保持同一口径。
 """
 from __future__ import annotations
@@ -46,6 +46,7 @@ class TimeModelSummary:
     realtime_waiting_sessions: Optional[int] = None
     realtime_max_wait_s: Optional[float] = None
     realtime_lock_root: str = ""
+    counters_decreased: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -66,6 +67,7 @@ class TimeModelSummary:
             "current_db_ms_per_s": self.current_db_ms_per_s,
             "db_normal_signal": self.db_normal_signal,
             "crosses_restart": self.crosses_restart,
+            "counters_decreased": self.counters_decreased,
             "ignored_srt_rows": self.ignored_srt_rows,
             "source_kind": self.source_kind,
             "realtime_active_sessions": self.realtime_active_sessions,
@@ -83,24 +85,24 @@ def _num(val: Any) -> float:
 
 
 def _series_deltas(rows: Sequence[Mapping[str, Any]], value_key: str) -> Tuple[List[Tuple[str, float]], bool]:
-    """将累计 WDR 序列转为相邻快照增量;遇到下降记 crosses_restart=True。"""
+    """将累计计数转为相邻快照增量，并标记是否有计数倒退。"""
     pts: List[Tuple[str, float]] = []
-    restarted = False
+    decreased = False
     prev_val: Optional[float] = None
     for row in rows:
         ts = str(row.get("end_ts") or row.get("start_ts") or "").strip()
         try:
             cur = float(row[value_key])
         except (KeyError, TypeError, ValueError):
-            return [], restarted
+            return [], decreased
         if prev_val is not None:
             delta = cur - prev_val
             if delta < 0:
-                restarted = True
+                decreased = True
             else:
                 pts.append((ts, delta))
         prev_val = cur
-    return ([] if restarted else pts), restarted
+    return ([] if decreased else pts), decreased
 
 
 def detect_onset_shape(points: Sequence[Tuple[str, float]]) -> Tuple[str, str, float]:
@@ -155,7 +157,7 @@ def detect_onset_shape(points: Sequence[Tuple[str, float]]) -> Tuple[str, str, f
 
 def _parse_instance_time(rows: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, float], bool, int]:
     stats_ms: Dict[str, float] = {}
-    restarted = False
+    decreased = False
     srt_ignored = 0
     for row in rows:
         name = str(row.get("stat_name") or row.get("snap_stat_name") or "").strip().upper()
@@ -171,16 +173,16 @@ def _parse_instance_time(rows: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, f
         except (TypeError, ValueError):
             continue
         if raw_us < 0:
-            restarted = True
+            decreased = True
             continue
         stats_ms[name] = round(raw_us / 1000.0, 2)
-    return stats_ms, restarted, srt_ignored
+    return stats_ms, decreased, srt_ignored
 
 
 def _parse_wait_events(rows: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, float], Tuple[Dict[str, Any], ...], bool]:
     by_class: Dict[str, float] = {}
     events: List[Dict[str, Any]] = []
-    restarted = False
+    decreased = False
     for row in rows:
         wc = str(row.get("wait_class") or row.get("wait_type") or "").strip().upper()
         if wc in _IGNORED_WAIT_CLASSES:
@@ -190,19 +192,41 @@ def _parse_wait_events(rows: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, flo
         except (TypeError, ValueError):
             continue
         if raw_us < 0:
-            restarted = True
+            decreased = True
             continue
         ms = round(raw_us / 1000.0, 2)
         by_class[wc] = round(by_class.get(wc, 0.0) + ms, 2)
         ev = str(row.get("event") or wc).strip()
+        raw_count = row.get("waits") if "waits" in row else row.get("wait_cnt")
         events.append({
             "wait_class": wc,
             "event": ev,
             "wait_ms": ms,
-            "waits": int(_num(row.get("waits") if "waits" in row else row.get("wait_cnt"))),
+            "waits": int(_num(raw_count)) if raw_count not in (None, "") else None,
         })
     events.sort(key=lambda e: (-e["wait_ms"], e["event"]))
-    return by_class, tuple(events[:5]), restarted
+    return by_class, tuple(events[:5]), decreased
+
+
+def _dominant_wait(stats_ms, waits_ms, counters_decreased):
+    buckets = {
+        "LOCK_EVENT": waits_ms.get("LOCK_EVENT"),
+        "LWLOCK_EVENT": waits_ms.get("LWLOCK_EVENT"),
+        "IO_EVENT": stats_ms.get("DATA_IO_TIME"),
+        "CPU": stats_ms.get("CPU_TIME"),
+        "NETWORK": stats_ms.get("NET_SEND_TIME"),
+    }
+    if "IO_EVENT" in waits_ms:
+        buckets["IO_EVENT"] = max(buckets["IO_EVENT"] or 0.0, waits_ms["IO_EVENT"])
+    observed = {key: value for key, value in buckets.items() if value is not None and value > 0}
+    if not observed:
+        return "OTHER", None
+    dominant = max(observed, key=observed.get)
+    duration = observed[dominant]
+    db_ms = stats_ms.get("DB_TIME")
+    # 时间项可能重叠。用实测分母计算占比，分子须在分母内。
+    share = round(100 * duration / db_ms, 1) if db_ms and duration <= db_ms and not counters_decreased else None
+    return dominant, share
 
 
 def analyze_time_model(
@@ -214,33 +238,17 @@ def analyze_time_model(
     baseline_db_ms_per_s: Optional[float] = None,
 ) -> TimeModelSummary:
     """综合 instance_time、wait_events 与 WDR 序列输出时间模型摘要与发作形状。"""
-    stats_ms, rst_it, srt_ignored = _parse_instance_time(instance_time_rows)
-    waits_ms, top_events, rst_ev = _parse_wait_events(wait_event_rows)
-
-    onset_shape, onset_ts, peak_ratio = "unknown", "", 0.0
-    rst_wdr = False
-    if wdr_load_rows:
-        pts, rst_wdr = _series_deltas(wdr_load_rows, "db_time")
-        onset_shape, onset_ts, peak_ratio = detect_onset_shape(pts)
+    stats_ms, instance_decreased, srt_ignored = _parse_instance_time(instance_time_rows)
+    waits_ms, top_events, waits_decreased = _parse_wait_events(wait_event_rows)
+    points, wdr_decreased = _series_deltas(wdr_load_rows, "db_time") if wdr_load_rows else ([], False)
+    onset_shape, onset_ts, peak_ratio = detect_onset_shape(points)
+    counters_decreased = instance_decreased or waits_decreased or wdr_decreased
+    dom_class, dom_pct = _dominant_wait(stats_ms, waits_ms, counters_decreased)
 
     db_ms = stats_ms.get("DB_TIME")
-    cpu_ms = stats_ms.get("CPU_TIME")
-    io_ms = stats_ms.get("DATA_IO_TIME")
-    net_ms = stats_ms.get("NET_SEND_TIME")
     lock_ms = waits_ms.get("LOCK_EVENT")
-    lwlock_ms = waits_ms.get("LWLOCK_EVENT")
-    wait_io_ms = waits_ms.get("IO_EVENT")
-    buckets = {"LOCK_EVENT": lock_ms, "LWLOCK_EVENT": lwlock_ms, "IO_EVENT": io_ms,
-               "CPU": cpu_ms, "NETWORK": net_ms}
-    if wait_io_ms is not None:
-        buckets["IO_EVENT"] = max(io_ms or 0.0, wait_io_ms)
-    observed = {k: v for k, v in buckets.items() if v is not None and v > 0}
-    dom_class = max(observed, key=observed.get) if observed else "OTHER"
-    dom_val = observed.get(dom_class)
-    # 时间项可能重叠。只有分母实测、分子在该分母内才报告占数据库总耗时的比例。
-    dom_pct = round(100 * dom_val / db_ms, 1) if dom_val is not None and db_ms and dom_val <= db_ms and not (rst_it or rst_ev or rst_wdr) else None
     cur_rate = round(db_ms / window_seconds, 2) if db_ms is not None and window_seconds > 0 else None
-    db_normal = cur_rate is not None and not (rst_it or rst_ev or rst_wdr) and (
+    db_normal = cur_rate is not None and not counters_decreased and (
         cur_rate < _LOW_LOAD_DB_MS_PER_S or
         (baseline_db_ms_per_s is not None and baseline_db_ms_per_s > 0
          and cur_rate < baseline_db_ms_per_s * _SIGNIFICANT_INCREASE_RATIO)
@@ -248,12 +256,12 @@ def analyze_time_model(
 
     return TimeModelSummary(
         db_time_ms=db_ms,
-        cpu_time_ms=cpu_ms,
-        io_time_ms=io_ms,
-        net_time_ms=net_ms,
+        cpu_time_ms=stats_ms.get("CPU_TIME"),
+        io_time_ms=stats_ms.get("DATA_IO_TIME"),
+        net_time_ms=stats_ms.get("NET_SEND_TIME"),
         lock_wait_ms=lock_ms,
-        lwlock_wait_ms=lwlock_ms,
-        wait_io_ms=wait_io_ms,
+        lwlock_wait_ms=waits_ms.get("LWLOCK_EVENT"),
+        wait_io_ms=waits_ms.get("IO_EVENT"),
         dominant_wait_class=dom_class,
         dominant_pct=dom_pct,
         top_events=top_events,
@@ -263,7 +271,7 @@ def analyze_time_model(
         baseline_db_ms_per_s=baseline_db_ms_per_s,
         current_db_ms_per_s=cur_rate,
         db_normal_signal=db_normal,
-        crosses_restart=(rst_it or rst_ev or rst_wdr),
+        counters_decreased=counters_decreased,
         ignored_srt_rows=srt_ignored,
     )
 

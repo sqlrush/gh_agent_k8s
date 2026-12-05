@@ -18,13 +18,13 @@ import datetime as _dt
 import pathlib
 import re
 from dataclasses import dataclass, replace
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .. import guc_policy
 from ..kb import catalog as kbcatalog
 from ..kb import supersede as kbsup
 from ..kb import versions as kbversions
-from . import grounding, kb_policy
+from . import action_policy, grounding, kb_policy
 from .ledger import EvidenceItem, EvidenceLedger
 from .schema import (
     VALID_PRIORITIES,
@@ -55,10 +55,6 @@ _SYS_SQL_RE = re.compile(
 _NON_ACTION_FACT_RE = re.compile(
     r"^(?:当前(?:环境|实例|版本|主备|备机)|实例(?:为|采用|运行在)|系统版本(?:为|是))",
 )
-
-# D6 动作里表达适用条件的标记词(用于条目未声明结构化 action_conditions 时的兜底核对)
-_CONDITION_MARKER_RE = re.compile(r"仅当|前提|适用(?:于|条件)|需先|满足.{1,20}时|变更窗口|业务低峰|停机窗口")
-
 
 @dataclass(frozen=True)
 class GateViolation:
@@ -341,107 +337,68 @@ def _check_gate2_confirm_four(
 
 # ---------------------------------------------------------------- 门 3: P 级硬规则 + D6 参数四条件
 
-_PROHIBIT_PARAM_RE = re.compile(r"(?:不要|禁止|严禁|切勿|勿|不建议|不以|不得|不能)[^。；;\n]{0,20}", re.I)
+def _entry_mentions_param(param, entry, hit):
+    row = entry.meta if entry else hit or {}
+    parts = [entry.title, entry.summary] if entry else []
+    parts.extend(row.get(key) for key in ("title", "summary", "rule", "action"))
+    sections = row.get("sections") or {}
+    if isinstance(sections, Mapping):
+        parts.extend(v for k, v in sections.items() if k in ("处置", "操作步骤", "处置步骤", "适用场景", "摘要"))
+    return any(name == param for part in parts if part
+               for name, _ in guc_policy.recommendations(str(part)))
 
 
-def _strip_anti_patterns(obj: Mapping[str, Any]) -> Dict[str, Any]:
-    cleaned: Dict[str, Any] = {}
-    for k, v in obj.items():
-        if str(k).lower() == "anti_patterns":
-            continue
-        if str(k).lower() == "sections" and isinstance(v, Mapping):
-            cleaned[k] = {sk: sv for sk, sv in v.items() if "禁忌" not in str(sk)}
-        else:
-            cleaned[k] = v
-    return cleaned
+_CONDITION_SPLIT = re.compile(r"[，,。；;！？!?\n]|并且|而且|同时|且")
+_CONDITION_FILLER = re.compile(r"仅限|仅在|仅当|只有|必须|需要|需在|临时执行|方可执行|通过后|通过|完成|之后|"
+                               r"临时|执行|原文|应当|需先|先经|经由|(?<!未)经|的")
+_CLOCK = re.compile(r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)")
+_WINDOW = re.compile(r"窗口|低峰|停机|夜间|夜班|时段|作业期间|批次期间|[0-2]?\d:[0-5]\d")
+_CLOCK_RANGE = re.compile(f"({_CLOCK.pattern})\\s*(?:至|到|[-~—–～])\\s*({_CLOCK.pattern})")
+_WINDOW_WAIVER = re.compile(r"(?:无需|无须|不用|不需|不必|不在|无视|跳过|取消|不限于?|不受).{0,10}"
+                           r"(?:窗口|低峰|时段|夜间|停机)|(?:全天|随时)(?:均可|都可以|直接)")
 
 
-def _has_positive_param_mention(text: str, param: str) -> bool:
-    """确认条目是在正向处置/规范上下文中提及该参数,而非在禁止/反模式句子中出现。"""
-    low = text.lower()
-    p = param.lower()
-    if p not in low:
+def _condition_parts(values):
+    from ..kb.text import normalize
+
+    for value in values:
+        text = normalize(value)
+        text = re.sub(r"未经([^，,。；;]{1,16}?(?:批准|审批))不得执行", r"\1", text)
+        for part in _CONDITION_SPLIT.split(text):
+            part = _CONDITION_FILLER.sub("", part).strip(" 后在")
+            if part:
+                yield part
+
+
+def _condition_matches_declared(declared, action):
+    required = tuple(_condition_parts(declared))
+    submitted = set(_condition_parts(action.kb_conditions))
+    if not any(_WINDOW.search(part) for part in required) or not set(required).issubset(submitted):
         return False
-    for seg in re.split(r"[。；;\n!?！？]+", text):
-        if p not in seg.lower():
-            continue
-        # 仅当该句不是「禁止/严禁/不要 调 X」类反向禁令句时才算正向提及
-        idx = seg.lower().find(p)
-        prefix = seg[max(0, idx - 24):idx]
-        if _PROHIBIT_PARAM_RE.search(prefix):
-            continue
-        return True
-    return False
-
-
-def _entry_mentions_param(param: str, entry: Optional[kbcatalog.Entry], hit: Optional[Mapping[str, Any]]) -> bool:
-    haystacks: List[str] = []
-    if entry is not None:
-        haystacks.extend([entry.title, entry.summary])
-        meta = _strip_anti_patterns(entry.meta or {})
-        sections = meta.get("sections") if isinstance(meta.get("sections"), Mapping) else {}
-        for sec_val in sections.values():
-            haystacks.append(str(sec_val))
-        for k, v in meta.items():
-            if k != "sections":
-                haystacks.append(str(v))
-    if hit is not None:
-        h_clean = _strip_anti_patterns(hit)
-        haystacks.append(str(h_clean))
-    return any(_has_positive_param_mention(h, param) for h in haystacks)
-
-
-_CONDITION_SPLIT = re.compile(r"[，,。；;！？!?\n]|并且|而且|同时|且|即可|就能|方可|才能")
-_CONDITION_NEG = re.compile(
-    r"无需|无须|不用|不需要|不必|没有|没经过|不走|没走|省去|缺乏|不经|未经|未获批?|未通过|未批准|未同意|"
-    r"被驳回|被否决|被拒绝?|驳回|否决|拒绝|不同意|不批准|不通过|待批|待审|未决|"
-    r"不得|禁止|严禁|跳过|绕过|免除|省略|略过|忽略|未|无|不"
-)
-_CONDITION_FILLER = re.compile(r"仅限|仅在|仅当|只有|必须|需要|需在|临时执行|方可执行|直接执行|"
-                               r"通过后|通过|完成|之后|执行|原文|需要满足|应当")
-_CONDITION_GENERIC = {"业务", "变更", "窗口", "时间", "临时", "范围", "操作", "条件", "情况"}
-
-
-def _signed_condition_parts(text):
-    """按分句保留前提的方向；「未经审批不得执行」等价于必须审批。"""
-    from ..kb.text import normalize, query_tokens
-
-    text = normalize(text)
-    text = re.sub(r"(?:禁止|不能|不得|不可)(?:跳过|绕过|省略|略过|免除|不经)", "", text)
-    text = re.sub(r"(?:未(?:经|获|通过)?|没有)([^，,。；;]{1,24}?)(?:前|时)?"
-                  r"(?:不得|禁止|不能|不可)(?:直接|临时)?(?:执行|操作|调整)", r"\1", text)
-    for clause in _CONDITION_SPLIT.split(text):
-        # 前置词只否定后面的对象：「夜间窗口无需停库」仍然要求夜间窗口。
-        fields = _CONDITION_NEG.split(clause)
-        if len(fields) > 1 and not fields[-1].strip() and fields[0]:
-            fields = ["", fields[0]]  # 审批未通过
-        for index, fragment in enumerate(fields):
-            tokens = {t for t in query_tokens(_CONDITION_FILLER.sub(" ", fragment)) if len(t) >= 2}
-            if tokens:
-                yield index > 0, tokens
-
-
-def _normalize_double_neg_approval(text: str) -> str:
-    text = re.sub(r"(?:禁止|不能|不得|不可)(?:跳过|绕过|省略|略过|免除|不经)", "", text)
-    return re.sub(r"(?:未(?:经|获|通过)?|没有)([^，,。；;]{1,24}?)(?:前|时)?"
-                  r"(?:不得|禁止|不能|不可)(?:直接|临时)?(?:执行|操作|调整)", r"\1", text)
-
-
-def _condition_matches_declared(declared_conds: Sequence[Any], action: ActionItem) -> bool:
-    """每个声明的前提都要在动作中得到同向支持，正文也不能推翻所填条件。"""
-    required = [part for cond in declared_conds for part in _signed_condition_parts(str(cond or ""))]
-    submitted = [part for field in (*action.kb_conditions, action.text) for part in _signed_condition_parts(field)]
-    combined_text = _normalize_double_neg_approval("；".join(str(f or "") for f in (*action.kb_conditions, action.text)))
-    for negative, terms in required:
-        if not negative and ("审批" in terms or {"业务", "确认"} <= terms):
-            if not kb_policy.has_valid_approval(combined_text):
-                return False
-        same = [other for sign, other in submitted if sign == negative]
-        if not any(len(terms & other) / len(terms) >= 0.6 for other in same):
+    if action_policy.approval_conflicts(action):
+        return False
+    # 声明相同窗口后，不能在正文或另一项条件里换成相反窗口。
+    terms = "。".join(required)
+    body = "。".join((*action.kb_conditions, action.text))
+    if _WINDOW_WAIVER.search(body) and not _WINDOW_WAIVER.search(terms):
+        return False
+    for expected, opposite in ((r"夜间|夜班", r"白天|日间|日班"), (r"低峰", r"高峰"), (r"停机", r"不停机")):
+        if re.search(expected, terms) and re.search(opposite, body) and not re.search(opposite, terms):
             return False
-        if any((terms & other) - _CONDITION_GENERIC for sign, other in submitted if sign != negative):
-            return False
-    return bool(required)
+    times = set(_CLOCK.findall(terms))
+    if times and set(_CLOCK.findall(body)) - times:
+        return False
+    ranges = set(_CLOCK_RANGE.findall(terms))
+    return not ranges or not (set(_CLOCK_RANGE.findall(body)) - ranges)
+
+
+def _declared_conditions(meta, hit):
+    sections = meta.get("sections") or {}
+    value = meta.get("action_conditions") or (hit or {}).get("action_conditions") or tuple(
+        sections[k] for k in ("处置前提", "适用条件", "变更窗口") if isinstance(sections, Mapping) and sections.get(k))
+    if value:
+        return (value,) if isinstance(value, str) else tuple(v for v in value if isinstance(v, str))
+    return ()
 
 
 def _is_entry_superseded(meta: Mapping[str, Any], hit: Optional[Mapping[str, Any]]) -> bool:
@@ -456,144 +413,79 @@ def _is_entry_superseded(meta: Mapping[str, Any], hit: Optional[Mapping[str, Any
     return False
 
 
-def _check_d6_unlisted_param(
-    idx: int,
-    action: ActionItem,
-    param: str,
-    cat: Optional[kbcatalog.Catalog],
-    ledger: EvidenceLedger,
-    env_version: str,
-    today: str,
-) -> Optional[GateViolation]:
-    """D6 四条件核验:返回 None 表示满足全部四条件允许放行,否则返回具体违规说明。"""
-    fld = "actions[%d].text" % idx
-    ref_id = action.kb_ref_id.strip()
-    if not ref_id:
-        return GateViolation(
-            fld, "gate3.guc_d6_no_ref",
-            "参数 %s 不在允许清单里;若依据管理员导入的知识库提出,必须附带真实 kb_ref_id、适用条件并标注人工执行" % param,
-        )
-
-    entry, hit = _find_kb_record(ref_id, cat, ledger)
-    if entry is None and hit is None:
-        return GateViolation(
-            fld, "gate3.guc_d6_missing_kb",
-            "参数 %s 引用的知识库编号 %s 不存在,拒绝放行" % (param, ref_id),
-        )
-
-    meta: Mapping[str, Any] = entry.meta if entry is not None else (hit or {})
-    etype = entry.type if entry is not None else str((hit or {}).get("type") or (hit or {}).get("kind") or "")
-    archived = entry.archived if entry is not None else bool((hit or {}).get("archived", False))
-
-    # 条件 1: 必须来自管理员导入的知识库(排除 docset 官方集与 product 文档)
-    if meta.get("docset") or etype == "product":
-        return GateViolation(
-            fld, "gate3.guc_d6_source",
-            "参数 %s 引用的 %s 属于官方文档集而非管理员导入的本地规范/先例,不满足放行条件 1" % (param, ref_id),
-        )
-
-    # 条件 2: 条目现行(未归档、未被取代、未过期)且类型必须是 norm/rule/runbook 或 已确认 case
-    if archived or _is_entry_superseded(meta, hit):
-        return GateViolation(
-            fld, "gate3.guc_d6_superseded",
-            "参数 %s 引用的 %s 已归档或已被取代,非现行依据,拒绝放行" % (param, ref_id),
-        )
-    expires_at = str(meta.get("expires_at") or (hit or {}).get("expires_at") or "").strip()
-    if expires_at and expires_at < today:
-        return GateViolation(
-            fld, "gate3.guc_d6_expired",
-            "参数 %s 引用的 %s 已于 %s 过期,拒绝放行" % (param, ref_id, expires_at),
-        )
-
-    allowed_types = ("norm", "rule", "runbook", "case")
-    if etype not in allowed_types:
-        return GateViolation(
-            fld, "gate3.guc_d6_type",
-            "参数 %s 引用的 %s 类型为 %s,仅允许现行规范/手册或已确认案例" % (param, ref_id, etype or "未知"),
-        )
-    if etype == "case":
-        conclusion = str(
-            (entry.verification if entry is not None else "")
-            or meta.get("conclusion")
-            or (hit or {}).get("conclusion")
-            or ""
-        ).strip()
-        if conclusion != "已确认":
-            return GateViolation(
-                fld, "gate3.guc_d6_unconfirmed_case",
-                "参数 %s 引用的案例 %s 结论强度为「%s」,仅「已确认」案例允许放行清单外参数"
-                % (param, ref_id, conclusion or "未知"),
-            )
-
-    # 条件 3: 若条目声明了版本范围,必须匹配当前环境版本
-    applies = meta.get("applies") if isinstance(meta.get("applies"), Mapping) else {}
-    vers = applies.get("versions") or meta.get("versions") or (hit or {}).get("versions")
-    if isinstance(vers, (list, tuple)):
-        vers_spec = ",".join(str(v).strip() for v in vers if str(v).strip())
-    else:
-        vers_spec = str(vers or "").strip()
-    if vers_spec:
-        if not env_version:
-            return GateViolation(
-                fld, "gate3.guc_d6_version_unknown",
-                "条目 %s 限定版本 %s,但当前实例版本未知,无法验证版本适用性,拒绝放行参数 %s"
-                % (ref_id, vers_spec, param),
-            )
-        matched = kbversions.version_matches(vers_spec, env_version)
-        if matched is not True:
-            return GateViolation(
-                fld, "gate3.guc_d6_version_mismatch",
-                "先例/规范 %s 适用于版本 %s,不适用当前环境版本 %s,拒绝放行参数 %s"
-                % (ref_id, vers_spec, env_version, param),
-            )
-
-    # 条件 4: 条目确实涉及该参数 + 动作携带适用条件 + 标注人工执行
-    if not _entry_mentions_param(param, entry, hit):
-        return GateViolation(
-            fld, "gate3.guc_d6_param_unrelated",
-            "条目 %s 正文与元数据未提及参数 %s,禁止借无关编号放行清单外参数" % (ref_id, param),
-        )
-    if not action.manual:
-        return GateViolation(
-            fld, "gate3.guc_d6_manual_required",
-            "清单外参数 %s 必须设置 manual=True 并明确标注「需人工执行」" % param,
-        )
-    declared_conds = meta.get("action_conditions") or (hit or {}).get("action_conditions") or ()
-    has_cond = bool(action.kb_conditions) or bool(_CONDITION_MARKER_RE.search(action.text))
-    if declared_conds:
-        cond_list = declared_conds if isinstance(declared_conds, (list, tuple)) else [declared_conds]
-        if not _condition_matches_declared(cond_list, action):
-            return GateViolation(
-                fld, "gate3.guc_d6_conditions_missing",
-                "条目 %s 声明了适用条件(%s),动作必须在 kb_conditions 或正文中如实对应写明"
-                % (ref_id, "；".join(str(c) for c in cond_list[:2])),
-            )
-    elif not has_cond:
-        return GateViolation(
-            fld, "gate3.guc_d6_conditions_missing",
-            "清单外参数 %s 必须写明适用条件(kb_conditions 或在正文中写清执行前提)" % param,
-        )
+def _d6_source_error(field, param, ref, entry, hit, meta, today):
+    kind = entry.type if entry else hit.get("type") or hit.get("kind")
+    if meta.get("docset") or kind == "product":
+        return GateViolation(field, "gate3.guc_d6_source", f"{ref} 不是管理员导入的规范、手册或案例")
+    if (entry and entry.archived) or hit.get("archived") or _is_entry_superseded(meta, hit):
+        return GateViolation(field, "gate3.guc_d6_superseded", f"{ref} 已归档或被取代")
+    expiry = str(meta.get("expires_at") or hit.get("expires_at") or "")[:10]
+    if expiry and expiry < today:
+        return GateViolation(field, "gate3.guc_d6_expired", f"{ref} 已于 {expiry} 过期")
+    if kind not in ("norm", "rule", "runbook", "case"):
+        return GateViolation(field, "gate3.guc_d6_type", f"参数 {param} 只接受现行规范、手册或已确认案例")
+    verified = (entry.verification if entry else "") or meta.get("conclusion") or meta.get("verification")
+    if kind == "case" and verified != "已确认":
+        return GateViolation(field, "gate3.guc_d6_unconfirmed_case", f"案例 {ref} 不是已确认结论")
     return None
 
 
-def _check_action_support(act, field, roots, status, ledger, violations):
-    root = next((r for r in roots if r.id == act.root_cause_id), None)
-    # 旧格式允许低优先级的只读观察或可观测性提示省略处置卡。实际变更不能借低优先级省略依据。
-    observes = bool(set(re.findall(r"[a-z][a-z0-9_]*", act.text.lower())) & guc_policy.OBSERVABILITY.keys())
-    note = act.priority in ("P2", "INFO") and (observes or re.search(
-        r"可观测|监控|采集|跟踪开关|观察|继续关注", act.text)) and not re.search(
-        r"重启|终止|结束会话|回收连接|建索引|\b(?:vacuum|alter|drop)\b", act.text, re.I)
-    binding = status == "confirmed" and not note
+def _d6_version_error(field, ref, meta, hit, env_version):
+    applies = meta.get("applies") if isinstance(meta.get("applies"), Mapping) else {}
+    versions = applies.get("versions") or meta.get("versions") or hit.get("versions")
+    if versions and not env_version:
+        return GateViolation(field, "gate3.guc_d6_version_unknown", f"{ref} 限定了版本，当前实例版本未知")
+    if versions and kbversions.version_matches(versions, env_version) is not True:
+        return GateViolation(field, "gate3.guc_d6_version_mismatch", f"{ref} 的版本范围 {versions} 不含 {env_version}")
+    return None
+
+
+def _check_d6_unlisted_param(idx, action, param, cat, ledger, env_version, today):
+    field = f"actions[{idx}]"
+    ref = action.kb_ref_id
+    if not ref:
+        return GateViolation(field + ".kb_ref_id", "gate3.guc_d6_no_ref", f"清单外参数 {param} 必须引用本地知识库依据")
+    entry, hit = _find_kb_record(ref, cat, ledger)
+    if entry is None and not hit:
+        return GateViolation(field + ".kb_ref_id", "gate3.guc_d6_missing_kb", f"参数 {param} 的知识库编号 {ref} 不存在")
+    hit = hit or {}
+    meta = entry.meta if entry else hit
+    error = (_d6_source_error(field + ".kb_ref_id", param, ref, entry, hit, meta, today)
+             or _d6_version_error(field + ".kb_ref_id", ref, meta, hit, env_version))
+    if error:
+        return error
+    if not _entry_mentions_param(param, entry, hit):
+        return GateViolation(field + ".kb_ref_id", "gate3.guc_d6_param_unrelated", f"{ref} 未提供调整 {param} 的正向依据")
+    if not action.manual:
+        return GateViolation(field + ".manual", "gate3.guc_d6_manual_required", f"清单外参数 {param} 须明确人工执行")
+    if not _condition_matches_declared(_declared_conditions(meta, {} if entry else hit), action):
+        return GateViolation(field + ".kb_conditions", "gate3.guc_d6_conditions_missing",
+                             f"清单外参数 {param} 的范围、窗口与审批要求必须对应条目 {ref} 的适用条件")
+    if action.kind != "调参数" or action_policy.parameter_name(action.target) != param:
+        return GateViolation(field + ".target", "gate3.guc_d6_target", f"请以独立的调参数建议明确 {ref} 准许的参数 {param}")
+    if action.executor != "DBA" or action.approval != action_policy.GRANTED:
+        return GateViolation(field + ".approval", "gate3.guc_d6_approval",
+                             f"清单外参数 {param} 需由 DBA 人工执行，并已取得此项变更的审批")
+    return None
+
+
+def _check_action_support(act, field, roots, status, ledger, violations, kb_sources):
+    root = grounding.resolve_action_root(act, roots, ledger)
+    binding = status == "confirmed"
+    if status not in ("confirmed", "issues_found") and (
+            act.kind not in ("未知", "复查观察", "加监控") or action_policy.advice_operations(act)):
+        violations.append(GateViolation(field + ".root_cause_id", "gate3.action_unlinked_root",
+                                        "变更须关联已确证的根因或巡检异常"))
     if (binding or act.root_cause_id) and root is None:
         violations.append(GateViolation(field + ".root_cause_id", "gate3.action_unlinked_root",
                                         "请指明建议所针对的已确证根因"))
-    measured = set(ledger.measured_confirmed_ids())
-    if (set(act.evidence_ids) - measured or
-            (not act.evidence_ids and (binding or act.priority in ("P0", "P1")))):
+    actual_ids = act.evidence_ids or (root.evidence_ids if root else ())
+    if (set(actual_ids) - set(ledger.measured_confirmed_ids())
+            or not actual_ids and (binding or act.priority in ("P0", "P1"))):
         violations.append(GateViolation(field + ".evidence_ids", "gate3.high_evidence",
                                         "建议须引用真实且已确证的实测证据"))
     if root is not None:
-        error = grounding.action_scope_error(act, root, ledger)
+        error = grounding.action_scope_error(act, root, ledger, kb_sources=kb_sources)
         if error:
             violations.append(GateViolation(field, "gate3.action_scope", error))
     if binding or act.priority in ("P0", "P1"):
@@ -616,11 +508,16 @@ def _check_gate3_actions_and_guc(
 ) -> None:
     roots = judgment.confirmed_root_causes() if judgment.status == "confirmed" else ()
 
+    if judgment.status == "confirmed":
+        covered = {root.id for act in judgment.actions if act.text
+                   if (root := grounding.resolve_action_root(act, roots, ledger)) is not None}
+        for root in roots:
+            if root.id not in covered:
+                violations.append(GateViolation("actions", "gate3.empty_text", f"已确证根因 {root.id} 缺少对应建议"))
     for idx, act in enumerate(judgment.actions):
         fld = "actions[%d]" % idx
-        if act.priority not in VALID_PRIORITIES:
+        if act.priority and act.priority not in VALID_PRIORITIES:
             violations.append(GateViolation(fld + ".priority", "gate3.priority", "非法优先级: %s" % act.priority))
-            continue
         if not act.text:
             violations.append(GateViolation(fld + ".text", "gate3.empty_text", "处置动作正文为空"))
             continue
@@ -629,7 +526,14 @@ def _check_gate3_actions_and_guc(
             violations.append(GateViolation(fld + ".text", "gate3.no_sys_sql", "处置动作严禁输出系统 SQL 或内部函数调用"))
 
         is_high = act.priority in ("P0", "P1")
-        _check_action_support(act, fld, roots, judgment.status, ledger, violations)
+        sources = kb_policy.action_sources(act, judgment.kb_adoption, ledger, cat, env_version, today)
+        _check_action_support(act, fld, roots, judgment.status, ledger, violations, sources)
+        if judgment.status == "issues_found":
+            error = grounding.issue_scope_error(act, judgment.health_issues, ledger, sources)
+            if error:
+                violations.append(GateViolation(fld, "gate3.action_scope", error))
+        violations.extend(GateViolation(f"{fld}.{key}", rule, message)
+                          for key, rule, message in action_policy.field_errors(act))
         if is_high:
             if _NON_ACTION_FACT_RE.match(act.text) and not act.target:
                 violations.append(GateViolation(
@@ -646,17 +550,24 @@ def _check_gate3_actions_and_guc(
 def _check_action_parameters(idx, act, cat, ledger, env_version, today, violations):
     fld = f"actions[{idx}]"
     # 参数治理核验:清单内静态拦截不动,清单外走 D6 四条件
-    for param, _sent, reason in guc_policy.violations(act.text):
-        pcat = guc_policy.CATEGORY.get(param)
-        if pcat is not None:
-            violations.append(GateViolation(
-                fld + ".text", "gate3.guc_policy",
-                "参数 %s 违反写法红线: %s" % (param, reason),
-            ))
+    discovered = {name for name, _ in guc_policy.recommendations(act.text)}
+    target = action_policy.parameter_name(act.target) if act.kind == "调参数" else ""
+    if target and discovered - {target}:
+        violations.append(GateViolation(fld + ".target", "gate3.action_target", "正文的调参对象与所填参数名不同"))
+    problems = {name: reason for name, _, reason in guc_policy.violations(act.text)}
+    if target and target not in discovered:
+        category = guc_policy.CATEGORY.get(target)
+        if not category:
+            problems[target] = ""
+        elif not guc_policy.MARKERS[category].search(act.text):
+            problems[target] = guc_policy.MARKER_TEXT[category]
+    for param, reason in problems.items():
+        if param in guc_policy.CATEGORY:
+            violations.append(GateViolation(fld + ".text", "gate3.guc_policy", f"参数 {param} 违反写法红线：{reason}"))
         else:
-            v = _check_d6_unlisted_param(idx, act, param, cat, ledger, env_version, today)
-            if v is not None:
-                violations.append(v)
+            issue = _check_d6_unlisted_param(idx, act, param, cat, ledger, env_version, today)
+            if issue:
+                violations.append(issue)
 
     # C 类可观测开关禁止编进 P0/P1(即使写了「需运维开启」也只能进 P2/INFO)
     if act.priority in ("P0", "P1"):

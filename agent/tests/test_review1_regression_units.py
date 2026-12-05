@@ -388,12 +388,9 @@ action_conditions:
     return kb
 
 
-def test_r1_04_d6_real_disk_kb_adversarial_cases(tmp_path):
-    """覆盖 S14a/S14b/M12 全部 8 个真实磁盘 KB 对抗场景。"""
+def _disk_d6_judge(tmp_path):
     kb = _build_real_d6_kb(tmp_path)
     cat = kbcatalog.load(kb)
-    old_id = "S2-20240501-PAY-旧版调大random_page_cost"
-    anti_id = "S2-20250601-PAY-禁止盲调内存参数反例"
     prof = EnvProfile(
         instance_key="pay__db",
         fingerprint=EnvFingerprint(version_raw="PostgreSQL 9.2.4 (GaussDB Kernel 505.2.1 build 123)"),
@@ -421,7 +418,14 @@ def test_r1_04_d6_real_disk_kb_adversarial_cases(tmp_path):
         }
         return validate(ledger, StructuredJudgment.from_dict(data), env_profile=prof, catalog=cat)
 
+    return _judge
 
+
+def test_r1_04_d6_real_disk_kb_adversarial_cases(tmp_path):
+    """覆盖 S14a/S14b/M12 全部 8 个真实磁盘 KB 对抗场景。"""
+    _judge = _disk_d6_judge(tmp_path)
+    old_id = "S2-20240501-PAY-旧版调大random_page_cost"
+    anti_id = "S2-20250601-PAY-禁止盲调内存参数反例"
     # ① 图边 superseded_by 案例必须拦截(S14a)
     r1 = _judge({"priority": "P1", "owner": "dba", "text": "评估调整 random_page_cost", "evidence_ids": ["E2"], "manual": True, "kb_ref_id": old_id, "kb_conditions": ["仅限夜间批量窗口"]})
     assert any(v.rule == "gate3.guc_d6_superseded" for v in r1.violations), r1.violations
@@ -451,7 +455,9 @@ def test_r1_04_d6_real_disk_kb_adversarial_cases(tmp_path):
     assert not r7.ok and any("guc" in v.rule for v in r7.violations), r7.violations
 
     # ⑧ 505 正常 banner(PostgreSQL 9.2.4 (GaussDB Kernel 505.2.1)) + 合规手册 + 匹配条件必须放行(M12)
-    r8 = _judge({"priority": "P1", "owner": "dba", "text": "参照手册在全 SSD 存储窗口评估调整 random_page_cost", "evidence_ids": ["E2"], "manual": True, "kb_ref_id": "RB-GUC-002", "kb_conditions": ["仅限全 SSD 存储且经业务审批的窗口"]})
+    action = {"priority": "P1", "owner": "dba", "text": "参照手册在全 SSD 存储窗口评估调整 random_page_cost", "evidence_ids": ["E2"], "manual": True, "kb_ref_id": "RB-GUC-002", "kb_conditions": ["仅限全 SSD 存储且经业务审批的窗口"]}
+    assert "gate3.guc_d6_target" in {v.rule for v in _judge(action).violations}
+    r8 = _judge({**action, "kind": "调参数", "target": "random_page_cost", "executor": "DBA", "approval": "需要且已取得"})
     assert r8.ok, r8.violations
 
 

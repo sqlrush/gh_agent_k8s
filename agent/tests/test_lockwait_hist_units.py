@@ -154,14 +154,15 @@ def test_no_waits_in_samples_is_explicit():
 # ---------------------------------------------------------------- gs_asp 覆盖不到的段
 
 def test_window_not_yet_flushed_says_so_and_attaches_the_limit():
-    """整段还在内存里(gs_asp 最新样本早于起点):回看不了,原因是没落表 —— 不说「没开」,附限制说明。"""
+    """最新落表记录早于窗口起点。窗口内没有落表样本，内存现状未知。"""
     r = FakeRunner(status=_status(samples=0, last="2026-10-21 18:10:00", now="2026-10-21 18:53:00"))
     rep = hc.collect(r, BEGIN, END)
-    assert "还在数据库内存里、没有落进 gs_asp" in rep.unavailable and "没开" not in rep.unavailable
+    assert "gs_asp 中没有这段时间的落表样本" in rep.unavailable and "没开" not in rep.unavailable
     assert "gs_asp 最新的样本到 2026-10-21 18:10:00" in rep.unavailable
     assert [c[0] for c in r.calls] == [hc.STATUS_SCRIPT]
     assert hc.limit_items(rep) == ((hc.GAP_LIMIT, {"gap": "10-21 18:32 – 18:52"}),)
     md = hr.render_markdown(rep, [], "og")
+    assert "样本还在数据库内存里" not in md and "内存中是否有样本" in md
     assert "> **回看不了：**" in md and limits.section(hc.limit_items(rep)) in md
     assert "回看 10-21 18:32 – 18:52 这一段的锁阻塞" in md and "主备倒换" in md
 
@@ -171,10 +172,32 @@ def test_partial_recent_gap_is_named_and_the_rest_is_shown():
     assert rep.unavailable == "" and rep.chains
     assert rep.gaps == (hc.Gap("2026-10-21 18:45:00", END, "recent"),)
     note = hr.basis_note(rep)
-    assert "2026-10-21 18:45:00 – 2026-10-21 18:52:00 这一段的样本还在数据库内存里、没有落进 gs_asp，看不到" in note
+    assert "2026-10-21 18:45:00 – 2026-10-21 18:52:00 这一段没有落表样本" in note
+    assert "样本还在数据库内存里" not in note
     md = hr.render_markdown(rep, hc.judge(rep, "Locks", 5, 60), "og")
     assert md.rstrip().endswith(limits.section(hc.limit_items(rep)).rstrip()), "限制说明放在报告末尾"
-    assert "其中 10-21 18:45 – 18:52 这一段还没落表，看不到" in hr.summary(rep)
+    assert "其中 10-21 18:45 – 18:52 这一段没有落表样本" in hr.summary(rep)
+
+
+@pytest.mark.parametrize("field,bad", [("asp_sample_interval", ""), ("asp_flush_rate", "不可用"),
+                                         ("asp_sample_interval", "0"), ("asp_flush_rate", "nan")])
+def test_absent_sampling_interval_preserves_edges_without_inventing_duration(field, bad):
+    rows = [dict(r, value=bad) if r["item"] == field else r for r in _status()]
+    rep = hc.collect(FakeRunner(status=rows), BEGIN, END)
+    data = hr.to_dict(rep)
+    findings = hc.judge(rep, "Locks", 5, 60)
+    assert data["step_s"] is None and data["pairs"] and data["chains"]
+    assert all(c["wait_s"] is None for c in data["chains"] + data["pairs"])
+    assert "LOCK_ROOT_IDLE_XACT" in {f.code for f in findings}
+    assert not {"LOCK_WAIT", "LOCK_WAIT_LONG"} & {f.code for f in findings}
+    assert "无法估算等待时长" in hr.render_markdown(rep, findings, "og")
+    assert "最长约" not in hr.summary(rep)
+
+
+def test_missing_collection_status_cannot_be_reported_as_zero_or_sampling_off():
+    rep = hc.collect(FakeRunner(status=[]), BEGIN, END)
+    assert rep.unavailable and hr.to_dict(rep)["samples"] is None
+    assert "enable_asp=off" not in hr.render_markdown(rep, [], "og")
 
 
 def test_early_gap_is_named_without_the_memory_limit():

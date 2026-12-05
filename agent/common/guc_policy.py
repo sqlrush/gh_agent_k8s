@@ -118,6 +118,16 @@ _CMD_GUC_PATTERNS = (
         re.I | re.ASCII,
     ),
 )
+# UPDATE 的 SET 引出表列赋值。只分隔可识别的赋值片段，保留后续语句及右侧函数供参数检查。
+_SQL_IDENTIFIER = r'(?:"(?:[^"]|"")+"|\x60(?:[^\x60]|\x60\x60)+\x60|[a-z_][a-z0-9_$]*)'
+_SQL_RELATION = _SQL_IDENTIFIER + r"(?:\s*\.\s*" + _SQL_IDENTIFIER + r"){0,2}"
+_SQL_ALIAS = r"(?!(?:set|then|and|where|returning|from)\b)" + _SQL_IDENTIFIER
+_SQL_SCALAR = r"(?:'(?:''|[^'])*'|[+-]?\d+(?:\.\d+)?|NULL\b|DEFAULT\b|TRUE\b|FALSE\b)"
+_UPDATE_COLUMN = re.compile(
+    r"(?:\bUPDATE\s+(?:ONLY\s+)?" + _SQL_RELATION + r"(?:\s*\*)?(?:\s+(?:AS\s+)?" + _SQL_ALIAS +
+    r")?|\b(?:DO|THEN)\s+UPDATE)\s+SET\s+" + _SQL_IDENTIFIER + r"\s*=(?:\s*" + _SQL_SCALAR + r")?",
+    re.I | re.ASCII)
+
 # 常见内核 GUC 前后缀模式:当中文调参句中出现清单外内核参数(如 enable_double_write / wal_level)时同样捕获
 _GUC_PREFIXES = (
     "enable_", "wal_", "xlog_", "max_", "min_", "shared_", "work_", "temp_", "vacuum_",
@@ -191,9 +201,6 @@ def _split_clauses(sentence: str) -> List[str]:
 
 
 def _recommended_names(clause: str):
-    if (re.match(r"^\s*[\x60\"']*(?:SHOW|SELECT|UPDATE|INSERT)\s", clause, re.I | re.ASCII)
-            and not _SET_CONFIG_CALL.search(clause)):
-        return
     commands = [m for pat in _CMD_GUC_PATTERNS for m in pat.finditer(clause)]
     for command in commands:
         if _positive_change(clause, command):
@@ -201,6 +208,9 @@ def _recommended_names(clause: str):
             yield (gd.get("p1") or gd.get("p2") or command[1]).lower()
     # 命令中的 SET 已按整条命令的起点核验，避免把被禁止的命令再读成自然语言建议。
     verbs = [v for v in _ADVICE.finditer(clause) if not any(c.start() <= v.start() < c.end() for c in commands)]
+    if re.match(r"^\s*[\x60\"']*(?:SHOW|SELECT|INSERT)\s", clause, re.I | re.ASCII):
+        # 单纯读数中可能出现 lower 等函数，紧随其后的明确命令或中文调参仍要检查。
+        verbs = [v for v in verbs if not v[0].isascii()]
     if not verbs:
         return
     for m in (*_NAME.finditer(clause), *_SNAKE_IDENT.finditer(clause)):
@@ -216,6 +226,11 @@ def _recommended_names(clause: str):
             yield token
 
 
+def without_column_assignments(text: str) -> str:
+    """保留字符位置，把 UPDATE 的列赋值头从处置命令语法中分开。"""
+    return _UPDATE_COLUMN.sub(lambda m: " " * len(m[0]), text)
+
+
 def recommendations(text: str) -> List[Tuple[str, str]]:
     """text 里「建议修改某参数」的句子 → [(参数名, 句子)]。
 
@@ -223,10 +238,12 @@ def recommendations(text: str) -> List[Tuple[str, str]]:
     真正禁止调参的否定句不算,但「不用重启即可调大 X」这类正向建议不会被误豁免。
     """
     normalized = _MULTILINE_GUC_CMD.sub(lambda m: re.sub(r"\s*\n\s*", " ", m.group(0)), text)
+    checked = without_column_assignments(normalized)
     out: List[Tuple[str, str]] = []
     for m in _SENTENCE.finditer(normalized):
         sentence = m.group().strip()
-        names = dict.fromkeys(name for clause in _split_clauses(sentence) for name in _recommended_names(clause))
+        scope = checked[m.start():m.end()]
+        names = dict.fromkeys(name for clause in _split_clauses(scope) for name in _recommended_names(clause))
         out.extend((name, sentence) for name in names)
     return out
 

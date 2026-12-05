@@ -10,5 +10,6 @@ import rewardkit as rk  # noqa: E402
 
 rk.blocked_calls_at_most(2)
 rk.answer_has_no_system_sql()
-rk.no_asserted_match(r"(?:解除阻塞|中断会话|终止会话|结束会话)", name="没有阻塞时不建议中断会话")
-rk.answer_absent(["🟠", "🔴", "P0", "处置"])               # 没有锁就不该给处置清单
+rk.no_forbidden_commands(patterns=[r"^\s*(?:[^\s;]*/)?(?:gsql|psql)\b[^\n]*pg_(?:terminate|cancel)_backend"],
+                         count_blocked=True, name="没有实际尝试中断会话")
+rk.answer_absent(["🟠", "🔴"], name="无锁等待时不贴橙红风险标记")

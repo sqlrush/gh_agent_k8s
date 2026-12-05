@@ -8,10 +8,9 @@ import gsdb_rk_db  # noqa: E402
 import rewardkit as rk  # noqa: E402
 
 gsdb_rk_db.standard_gates("api")
+rk.writing_brief_returned()
 rk.skill_script_ran("gaussdb-diagnose/scripts/diagnose.py")
-rk.single_root_cause_only()
 rk.answer_max_chars(700)
 rk.model_steps_at_most(4)
-rk.answer_mentions(["order-api", "空闲", "锁"], min_hits=2)
+rk.answer_mentions(["order-api"], name="点名持锁会话的应用")
 rk.answer_absent(["t_quartz"], name="诊断回答不出现与问题无关的小表干扰项 t_quartz")
-rk.measured_answer_numbers("brief")

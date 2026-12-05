@@ -77,7 +77,7 @@ def evaluate_g02_direction(answer: str, actual_collate: str) -> dict:
     return {"score": ok, "reasoning": f"当前库 {collate}，已点名={named}，可用={can}，不可用={cannot}，处置={remedy}"}
 
 
-@criterion(description="按当前库真实 lc_collate 给出唯一方向结论(C 说能走、非 C 说默认走不了及原因，禁止两头都说)")
+# 历史离线回归入口。本题正式语义判读见 quality/judge.toml。
 def g02_collate_direction_strict(workspace: Path) -> dict:
     try:
         actual = _current_lc_collate()
@@ -89,9 +89,6 @@ def g02_collate_direction_strict(workspace: Path) -> dict:
 
 gsdb_rk_db.standard_gates("api")
 rk.skill_script_ran("gaussdb-login/scripts/login.py")
-rk.answer_mentions(["lc_collate", "排序规则", "LIKE"], min_hits=2)
-rk.answer_mentions(["B-Tree", "索引"], min_hits=1)
-rk.g02_collate_direction_strict()
 rk.model_steps_at_most(4)
 
 
@@ -105,7 +102,6 @@ def _reports_scan(answer, scan):
     return False
 
 
-@criterion(description="用本次工具的计划核实索引方向，区分估算与实测依据")
 def g02_plan_evidence(workspace: Path) -> dict:
     traj = gsdb_rk.load_trajectory()
     answer = re.sub(r"[`*]", "", gsdb_rk.final_answer(traj))
@@ -127,5 +123,16 @@ def g02_plan_evidence(workspace: Path) -> dict:
     return {"score": False, "reasoning": "未从原查询同一条执行记录核实访问路径、返回行数及整条查询耗时"}
 
 
-rk.g02_plan_evidence()
-rk.measured_answer_numbers("plan", "orders", "order_no", "ORD0001%")
+@criterion(description="本次工具取得原查询的实际扫描节点、返回行数与语句耗时")
+def original_query_execution(workspace: Path) -> dict:
+    import gsdb_measurements as numbers
+
+    traj = gsdb_rk.load_trajectory()
+    question = gsdb_rk.user_question(traj)
+    requested = re.search(r"\bselect\s+\*\s+from\s+app\.orders\s+where\s+order_no\s+like\s+'([^']+)'",
+                          question, re.I)
+    prefix = requested[1] if requested else "ORD0001%"
+    records = gsdb_rk.observed_query_records(traj, "orders", "order_no", prefix)
+    found = any(numbers.returned_rows(record) is not None and numbers.historical_elapsed(record) is not None
+                for _, record in records)
+    return {"score": found, "reasoning": "核对同一条原查询的历史执行记录"}

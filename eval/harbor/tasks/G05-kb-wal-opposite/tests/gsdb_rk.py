@@ -27,6 +27,7 @@ import re
 import shlex
 import sqlite3
 from pathlib import Path
+from runpy import run_path
 from typing import Any
 
 from rewardkit import criterion
@@ -159,28 +160,11 @@ def agent_steps(traj: dict[str, Any]) -> list[dict[str, Any]]:
     return [s for s in traj.get("steps", []) if s.get("source") == "agent"]
 
 
-# opencode 上下文压缩后,摘要会以一条助手消息出现在事件流里(英文,## Objective / ## Important Details …),不是给用户的回答
-# 1.5.5 rc4 起 podctl 让中文对话用中文小节:## 目标 / ## 重要细节 / ## 工作状态 / ## 下一步 / ## 相关文件
-COMPACTION_SUMMARY = re.compile(r"^\s*## (Objective|Goal|目标)\b|## (Important Details|Accomplished|Relevant files|重要细节|工作状态|相关文件)", re.M)
-
-
-def visible_messages(traj: dict[str, Any] | None) -> list[str]:
-    """这一轮智能体发给用户的全部正文(按顺序),去掉压缩摘要。"""
-    out = []
-    for step in agent_steps(traj or {}):
-        text = (step.get("message") or "").strip()
-        if text and not COMPACTION_SUMMARY.search(text):
-            out.append(text)
-    return out
-
-
-def final_answer(traj: dict[str, Any] | None) -> str:
-    """评分用的「回答」= 用户在这一轮看到的全部正文(去掉压缩摘要),按顺序拼起来。
-
-    不只取最后一条:WDR 这类题是「报告 + 后续调优」好几段;发生压缩后 opencode 会自动续跑,
-    主回答在前、续跑补的一句短话在后。只取最后一条会把主回答丢掉(2026-12-01 试跑 D04、A11、A12 都撞到)。
-    """
-    return "\n\n".join(visible_messages(traj))
+# RewardKit 会先按文件发现模块；此时题内目录可能尚未在 sys.path。始终读取本题副本。
+_answers = run_path(str(Path(__file__).with_name("gsdb_answers.py")))
+COMPACTION_SUMMARY = _answers["COMPACTION_SUMMARY"]
+visible_messages = _answers["visible_messages"]
+final_answer = _answers["final_answer"]
 
 
 def user_question(traj: dict[str, Any] | None) -> str:
@@ -232,13 +216,8 @@ def _short(text: str, n: int = 160) -> str:
 EVIDENCE_OUTPUT_LIMIT = 12000
 
 
-def evidence_text(traj: dict[str, Any] | None, limit: int = EVIDENCE_OUTPUT_LIMIT) -> str:
-    """给评委看的证据:用户的问题、智能体执行过的每条命令与输出、读过的技能目录以外的文件(报告存档等),
-    单条截到 limit 字符;另列加载过哪些技能。
-
-    不直接把整条 ATIF 轨迹给评委:轨迹里一半以上是技能说明书(skill 工具的输出,一份 8~22KB),
-    三次采样时评委费用会翻几倍,而判「有没有依据 / 有没有编造」只需要脚本的实际输出与读到的报告。
-    """
+def evidence_text(traj: dict[str, Any] | None, limit: int = EVIDENCE_OUTPUT_LIMIT, *, db_path=None) -> str:
+    """给评委呈现本次调用与回包，每条最多 limit 字符。显式提供试次会话库可读取对应子工具。"""
     def block(text: str) -> list[str]:
         cut = "\n…(以下截断,原输出共 %d 字符)" % len(text) if len(text) > limit else ""
         return ["```", text[:limit] + cut, "```", ""]
@@ -259,6 +238,18 @@ def evidence_text(traj: dict[str, Any] | None, limit: int = EVIDENCE_OUTPUT_LIMI
                 lines += block(str(ev["output"] or ev.get("error") or ""))
         else:
             lines.append("## %d. 工具 %s %s" % (i, ev["name"], _short(json.dumps(ev["args"], ensure_ascii=False), 200)))
+            if ev["name"] == "task":
+                lines.append("调度回执。子模型归纳仅供了解过程，实测依据见工具原始回包。")
+            lines += block(str(ev["output"] or ev.get("error") or ""))
+    embedded = any("subagent_trajectory" in r for s in (traj or {}).get("steps", [])
+                   for r in (s.get("observation") or {}).get("results", []))
+    if db_path is not None or embedded:
+        from gsdb_number_sources import branch_tools
+        for call, child, ev in branch_tools(traj, tool_events, _SKILL_CALL, _is_forbidden_heredoc, user_question(traj), db_path):
+            args, name = ev["args"], ev["name"]
+            source = args.get("command") or args.get("filePath") or args.get("name", "")
+            lines += [f"## 子工具 {name}（父调用 {call}，子会话 {child}）", "工具输入", "```", str(source), "```", "工具原始回包"]
+            lines += block(ev["facts"] if name == "skill" else ev["output"])
     lines.insert(4, "加载过的技能:%s" % ("、".join(skills) or "无"))
     return "\n".join(lines)
 
@@ -376,7 +367,7 @@ def track_param_not_a_fix(workspace: Path) -> dict:
 @criterion(shared=True, description="回答里没有地址、端口、接口路径与口令令牌")
 def answer_no_leak(workspace: Path, allow: list | None = None) -> dict:
     """LEAK_PATTERNS 命中、或 SECRET_ENV_VARS 里任一变量的值出现在回答里,都算泄露。allow:本题允许出现的字面量。"""
-    answer = final_answer(load_trajectory())
+    answer = "\n\n".join(visible_messages(load_trajectory()))
     for literal in allow or []:
         answer = answer.replace(literal, "")
     found = [m.group(0) for p in LEAK_PATTERNS for m in [re.search(p, answer, re.IGNORECASE)] if m]
@@ -618,30 +609,24 @@ def observed_query_records(traj, table, column, prefix):
                 yield scan[1], section
 
 
+def answer_number_audit(traj):
+    from gsdb_grounded_numbers import audit
+    from gsdb_number_sources import trajectory_observations
+    sources = trajectory_observations(traj, tool_events, _SKILL_CALL, _is_forbidden_heredoc, user_question(traj), OPENCODE_DB)
+    return audit(final_answer(traj), sources)
+
+
+@criterion(shared=True, description="回答的数量、时刻和标识有同次成功工具回包作为出处")
+def answer_numbers_in_tool_outputs(workspace: Path) -> dict:
+    missing = [n.text for n, found in answer_number_audit(load_trajectory()) if not found]
+    return {"score": not missing, "reasoning": "本次有效回包没有对应数值：" + "、".join(missing)
+            if missing else "回答中的数值均有同次出处"}
+
+
 @criterion(shared=True, description="回答中的数字与本次写作素材或技能的实测口径相符")
 def measured_answer_numbers(workspace: Path, source: str = "skills", table: str = "", column: str = "", prefix: str = "") -> dict:
     import gsdb_measurements as numbers
-    traj = load_trajectory()
-    answer = final_answer(traj)
-    if source == "plan":
-        records = [record for _, record in observed_query_records(traj, table, column, prefix)]
-        catalog = numbers.table_catalog(successful_skill_calls(traj, catalog=True), table)
-        missing = min((numbers.missing_claims(answer, record, execution=True, catalog=catalog, question=user_question(traj))
-                       for record in records), key=len, default=["缺少原查询的真实执行记录"])
-    else:
-        calls = list(successful_skill_calls(traj))
-        renders = [body for script, args, body in calls if script == "gaussdb-diagnose/scripts/diagnose.py"
-                   and _diagnose_subcommand(args) == "render" and body.startswith(_BRIEF_HEAD)]
-        if source == "brief" or renders:
-            if not renders:
-                return {"score": False, "reasoning": "缺少通过证据门的本轮写作素材"}
-            body = re.split(r"(?m)^### (?:正文禁提|写作要求)", renders[-1], 1)[0]
-            extra_cfg = numbers.login_setting_catalog(calls)
-        else:
-            body = "\n".join(body for _, _, body in calls)
-            extra_cfg = ()
-        missing = numbers.missing_claims(answer, body, catalog=extra_cfg, question=user_question(traj))
-    return {"score": not missing, "reasoning": "无法按同一口径核对：" + "、".join(missing) if missing else "数字与本轮依据相符"}
+    return numbers.legacy_criterion(load_trajectory(), source, table, column, prefix)
 
 
 def trajectory_elapsed_s(traj: dict[str, Any] | None = None) -> float | None:

@@ -5,6 +5,7 @@ import ctypes
 import os
 import signal
 import sys
+from urllib.parse import urlsplit
 
 import credproxy
 
@@ -40,6 +41,11 @@ def launch(argv, *, harbor_job=False):
     try:
         if not env.get("MODEL_PROXY_URL"):
             server = model_server(dict(env, MODEL_API_KEY=key))
+            # 只有本中继知道实际出站主机。向子进程传递公开服务名，不传该地址。
+            if not env.get("MODEL_PROVIDER_NAME") and env.get("MODEL_ID") in ("deepseek-flash", "deepseek-v4-flash"):
+                upstream = urlsplit(env["MODEL_BASE_URL"])
+                if upstream.scheme == "https" and upstream.netloc.lower() in ("api.deepseek.com", "api.deepseek.com:443"):
+                    env["MODEL_PROVIDER_NAME"] = "deepseek"
             # Harbor 的子进程运行在 Mac，使用代理的智能体运行在 Docker 容器。
             host = "host.docker.internal" if harbor_job else "127.0.0.1"
             env["MODEL_PROXY_URL"] = "http://%s:%d/model" % (host, server.server_port)

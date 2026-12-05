@@ -38,6 +38,48 @@ def _trim_to_limit(lines: List[str], detail_file: str, max_bytes: int = MAX_SUMM
     return raw[:keep_len].decode("utf-8", errors="ignore").rstrip() + "…" + tail
 
 
+def _evidence_lines(pack: TriagePack) -> List[str]:
+    if not pack.candidate_causes:
+        sources = ("triage.time_model", "triage.top_sql", "triage.sql_delta", "triage.sql_window_current")
+        return ["- [%s] %s" % (ev.id, ev.summary) for ev in pack.evidence
+                if ev.source in sources and ev.confirmed and ev.kind == "measured"]
+    lines = []
+    shown = set()
+    for group in pack.candidate_causes:
+        lines.append("候选 %s %s｜已核实证据组 %s" % (
+            group["candidate_id"], group["title"], "、".join(group["evidence_ids"])))
+        if any(f["metric"] == "rollback_observation" for f in group["facts"]):
+            lines.append("该根会话的回滚风险已采样。分支回包后直接 render，选用此候选即可带入。")
+        for fact in group["facts"]:
+            if fact["id"] not in shown:
+                lines.append("- [%s] %s" % (fact["id"], fact["summary"]))
+                shown.add(fact["id"])
+    return lines
+
+
+def _knowledge_line(hits: dict) -> str:
+    parts = []
+    if hits.get("precedents"):
+        entry = hits["precedents"][0]
+        anti = (" 禁忌:" + _brief("、".join(entry["anti_patterns"][:2]), 160)) if entry.get("anti_patterns") else ""
+        dist = ""
+        if entry.get("distinguishing_evidence"):
+            dist = " 区分:" + _brief(entry["distinguishing_evidence"], 120)
+        elif entry.get("historical_observation"):
+            dist = " 原案现场:" + _brief(entry["historical_observation"], 110)
+        conditions = _brief("；".join(entry.get("action_conditions") or []), 150)
+        parts.append("先例 %s(%s)%s%s%s" % (entry["id"], entry.get("conclusion") or "?", anti, dist,
+                                         (" 条件:" + conditions) if conditions else ""))
+    if hits.get("defects"):
+        defect = hits["defects"][0]
+        parts.append("缺陷 %s(%s)" % (defect["id"], defect.get("verdict") or "受影响"))
+    if hits.get("rules"):
+        rule = hits["rules"][0]
+        rule_text = _brief(rule.get("rule") or rule.get("title") or "", 240)
+        parts.append("%s规范 %s %s" % (rule.get("severity") or "", rule["id"], rule_text))
+    return "知识库前置：" + " ｜ ".join(parts) if parts else ""
+
+
 def render_triage_summary(pack: TriagePack, *, ledger_path: str = "", max_bytes: int = MAX_SUMMARY_BYTES) -> str:
     """渲染首诊包 stdout 摘要(严格 ≤2 KB):环境、证据 E1..En、KB 命中、停止规则与调度计划。"""
     win = "%s ~ %s" % (pack.eval_window.get("begin", "now"), pack.eval_window.get("end", "now"))
@@ -46,7 +88,8 @@ def render_triage_summary(pack: TriagePack, *, ledger_path: str = "", max_bytes:
     if plan is not None:
         lines.append("调度计划：mode=%s" % plan.mode)
         if plan.branches:
-            how = "同一步并发 gsdb-worker，回包随 render 的 branch_results 提交" if plan.mode == "fanout" else "定向查证后提交"
+            how = ("同一步用 task 工具为每个分支指定 subagent_type=gsdb-worker，各自执行对应命令。"
+                   "回包随 render 的 branch_results 提交。" if plan.mode == "fanout" else "定向查证后提交")
             lines.append(how)
             for br in plan.branches:
                 if len(br.stdin.encode("utf-8")) > 320:
@@ -57,43 +100,17 @@ def render_triage_summary(pack: TriagePack, *, ledger_path: str = "", max_bytes:
 
     stop = pack.stop_decision
     if stop.code == "STOP_EXPLAINED":
-        lines.append("下一步直接 render，选择已核实候选，无需再次采样。因果只写所选证据组里的对象与机制，数字由脚本填入。")
+        lines.append("下一步直接 render --judgment=-。")
     else:
         lines.append("停止评估：%s — %s" % (stop.code or "CONTINUE", stop.reason))
-    groups = pack.candidate_causes
-    shown = set()
-    for group in groups:
-        lines.append("候选 %s %s｜已核实证据组 %s" % (
-            group["candidate_id"], group["title"], "、".join(group["evidence_ids"])))
-        if any(f["metric"] == "rollback_observation" for f in group["facts"]):
-            lines.append("该根会话的回滚风险已采样。分支回包后直接 render，选用此候选即可带入。")
-        for fact in group["facts"]:
-            if fact["id"] not in shown:
-                lines.append("- [%s] %s" % (fact["id"], fact["summary"]))
-                shown.add(fact["id"])
-    if not groups:
-        for ev in pack.evidence:
-            if ev.source in ("triage.time_model", "triage.top_sql", "triage.sql_delta") and ev.confirmed and ev.kind == "measured":
-                lines.append("- [%s] %s" % (ev.id, ev.summary))
+    if any(item.metric == "root_waiters" and item.confirmed for item in pack.evidence):
+        lines.append("每个根因选择已有依据的动作，可只交一项。回收连接、回滚、收短事务选“应用侧处理”。"
+                     "未获本次审批不列中断，后备依原条款。")
 
-    precs = pack.kb_hits.get("precedents") or []
-    defects = pack.kb_hits.get("defects") or []
-    rules = pack.kb_hits.get("rules") or []
-    if precs or defects or rules:
-        parts: List[str] = []
-        if precs:
-            p0 = precs[0]
-            anti = (" 禁忌:" + "、".join(p0["anti_patterns"][:2])) if p0.get("anti_patterns") else ""
-            dist = (" 区分:" + str(p0["distinguishing_evidence"])[:40]) if p0.get("distinguishing_evidence") else ""
-            conditions = _brief("；".join(p0.get("action_conditions") or []), 150)
-            parts.append("先例 %s(%s)%s%s%s" % (p0["id"], p0.get("conclusion") or "?", anti, dist,
-                                           (" 条件:" + conditions) if conditions else ""))
-        if defects:
-            parts.append("缺陷 %s(%s)" % (defects[0]["id"], defects[0].get("verdict") or "受影响"))
-        if rules:
-            rule = rules[0]
-            parts.append("规范 %s %s" % (rule["id"], rule.get("rule") or rule.get("title") or ""))
-        lines.append("知识库前置：" + " ｜ ".join(parts))
+    knowledge = _knowledge_line(pack.kb_hits)
+    if knowledge:
+        lines.append(knowledge)
+    lines.extend(_evidence_lines(pack))
 
     if plan and any(br.skill == "gaussdb-sqltune" for br in plan.branches):
         lines.append("计划证据和已成立的锁链可一次提交，各挂对应处置。")
@@ -102,7 +119,6 @@ def render_triage_summary(pack: TriagePack, *, ledger_path: str = "", max_bytes:
 
     if pack.skipped_items:
         lines.append("单项降级：" + "；".join(pack.skipped_items[:2]))
-
     return _trim_to_limit(lines, pack.detail_file, max_bytes=max_bytes)
 
 
@@ -121,19 +137,20 @@ def build_judgment_template(pack: TriagePack) -> dict:
         "adopted_rule_ids": [str(r.get("id")) for r in rules if r.get("id")],
     }
     if pack.stop_decision.code == "STOP_DB_NORMAL":
-        facts = [ev.summary for ev in pack.evidence if ev.source in ("triage.time_model", "triage.top_sql")
+        facts = [ev.summary for ev in pack.evidence if ev.source in ("triage.time_model", "triage.top_sql", "triage.sql_window_current")
                  and ev.kind == "measured" and ev.confirmed]
         return {"status": "db_normal", "kb_adoption": kb_tpl, "db_normal": {
             "summary": "在本次采样范围内未发现数据库侧瓶颈", "key_metrics": facts,
-            "handoff_direction": "按同一请求时间对照应用侧与数据库侧耗时",
+            "handoff_direction": "",
         }}
     groups = pack.candidate_causes
     if not groups or pack.stop_decision.code == "STOP_EVIDENCE_INSUFFICIENT":
-        known = next((ev.summary for ev in pack.evidence if ev.source == "triage.time_model" and ev.confirmed), "")
+        known = next((ev.summary for source in ("triage.sql_window_current", "triage.time_model")
+                      for ev in pack.evidence if ev.source == source and ev.confirmed and ev.kind == "measured"), "")
         return {"status": "inconclusive", "kb_adoption": kb_tpl, "inconclusive": {
             "confirmed_so_far": known or "首诊未获得可定位原因的实测记录",
             "missing_evidence": pack.stop_decision.reason if pack.stop_decision.code == "STOP_EVIDENCE_INSUFFICIENT" else "缺少能把对象与所问现象相连的故障时段记录",
-            "next_step": "请对照同一慢请求在故障时段的应用与数据库记录",
+            "next_step": "",
         }}
     roots, actions = [], []
     for i, group in enumerate(groups, 1):
@@ -145,7 +162,9 @@ def build_judgment_template(pack: TriagePack) -> dict:
         })
         actions.append({
             "root_cause_id": rid, "priority": "P0" if "阻塞" in group["title"] else "P1",
-            "owner": "app", "text": "", "why": "", "verify": "", "risk_reason": "",
+            "kind": "未知", "target": "" if "、" in group["primary_object"] else group["primary_object"],
+            "executor": "未知", "approval": "未知",
+            "owner": "", "text": "", "why": "", "verify": "", "risk_reason": "",
             "manual": True, "evidence_ids": [group["candidate_id"]],
         })
     return {"status": "confirmed", "root_causes": roots, "kb_adoption": kb_tpl, "actions": actions}
@@ -165,21 +184,25 @@ def render_judgment_template(pack: TriagePack, ledger_path: str = "", *, compact
             compact_tpl["root_causes"] = [
                 {"candidate_id": root["evidence_ids"][0], "db_mechanism": root["db_mechanism"]} for root in tpl["root_causes"]]
             compact_tpl["actions"] = [
-                {"root_cause_id": a["root_cause_id"], "priority": a["priority"], "text": ""} for a in tpl["actions"]]
+                {key: a[key] for key in ("root_cause_id", "priority", "kind", "target", "executor", "approval", "text")}
+                for a in tpl["actions"]]
         if kb["precedent_id"] or kb["adopted_rule_ids"]:
-            compact_tpl["kb_adoption"] = kb
+            compact_tpl["kb_adoption"] = ({**kb, "precedent_note": "<写实测同异>"} if kb["precedent_id"]
+                                          else {"adopted_rule_ids": kb["adopted_rule_ids"]})
         tpl = compact_tpl
     tpl_json = _json.dumps(tpl, ensure_ascii=False, separators=(",", ":"))
     led_arg = ledger_path or "<台账>"
     if compact:
-        title = "判断模板（选候选、沿用已证实机制，填处置）"
+        title = "判断模板（选候选，填处置）"
         if len((title + tpl_json).encode("utf-8")) > max_bytes:
             if tpl.get("root_causes"):
                 tpl["root_causes"] = tpl["root_causes"][:1]
                 tpl["actions"] = tpl["actions"][:1]
-            tpl.pop("kb_adoption", None)
             title = "判断模板（按需增选候选、填入适用依据，全部证据见明细）"
             tpl_json = _json.dumps(tpl, ensure_ascii=False, separators=(",", ":"))
+            if len((title + tpl_json).encode("utf-8")) > max_bytes:
+                tpl.pop("kb_adoption", None)
+                tpl_json = _json.dumps(tpl, ensure_ascii=False, separators=(",", ":"))
         return title + "：\n" + tpl_json + "\n"
     lines = [
         "判断模板（证据编号取自上方核心证据 [%s]；已确证核心根因有几个就在 root_causes 写几个，提交 `diagnose.py render --ledger %s --judgment -` 校验拿写作素材，再用自然语言写最终回答）：" % (ev_hint, led_arg),

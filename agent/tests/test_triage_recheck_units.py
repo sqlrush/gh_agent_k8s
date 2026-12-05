@@ -27,20 +27,26 @@ def test_new_and_disappearing_waits_use_complete_windows_and_omit_unknown_baseli
     cur = _points("LOCK_EVENT", (3, 1000), (4, 45_001_000)) + _points("IO_EVENT", (3, 10), (4, 10))
     base = _points("IO_EVENT", (1, 10), (2, 20)) + _points("LWLOCK_EVENT", (1, 0), (2, 1000))
     result = _compare(cur, base)
-    top, *rest = result.wait_deltas
-    assert (top.wait_class, top.cur_ms, top.base_ms, top.delta_ms, top.ratio) == ("LOCK_EVENT", 45000, 0, 45000, None)
-    assert any(d.wait_class == "LWLOCK_EVENT" and d.cur_ms == 0 and d.delta_ms == -1 for d in rest)
-    assert any(e.metric == "LOCK_EVENT" and e.value == 45000 and e.baseline == 0 for e in result.evidence)
+    waits = {w.wait_class: w for w in result.wait_deltas}
+    assert (waits["LOCK_EVENT"].cur_ms, waits["LOCK_EVENT"].base_ms, waits["LOCK_EVENT"].delta_ms) == (45000, None, None)
+    assert (waits["LWLOCK_EVENT"].cur_ms, waits["LWLOCK_EVENT"].base_ms, waits["LWLOCK_EVENT"].delta_ms) == (None, 1, None)
+    assert waits["IO_EVENT"].cur_ms == 0 and waits["IO_EVENT"].delta_ms == pytest.approx(-0.01)
+    assert not any(e.metric == "LOCK_EVENT" for e in result.evidence)
     for missing in ([], _points("IO_EVENT", (2, 20)), _points("LOCK_EVENT", (1, 1000), (2, 10)) + base):
-        assert not any(d.wait_class == "LOCK_EVENT" for d in _compare(cur, missing).wait_deltas)
+        lock = next(d for d in _compare(cur, missing).wait_deltas if d.wait_class == "LOCK_EVENT")
+        assert (lock.cur_ms, lock.base_ms, lock.delta_ms) == (45000, None, None)
     uncaptured = _compare(cur, [])
-    assert not uncaptured.wait_deltas and "缺少可比较的等待计时" in compare.render_compare_markdown(uncaptured)
+    assert "缺少可比较的等待计时" in compare.render_compare_markdown(uncaptured)
+    assert "45000.0ms" in compare.render_compare_markdown(uncaptured)
+    measured_zero = _compare(cur, base + _points("LOCK_EVENT", (1, 1000), (2, 1000)))
+    assert any(e.metric == "LOCK_EVENT" and e.value == 45000 and e.baseline == 0 for e in measured_zero.evidence)
 
 
 def test_window_aggregates_keep_a_wait_class_that_appeared_only_in_the_incident():
     cur = [dict(wait_type="LOCK", total_wait_us=5_000_000), dict(wait_type="IO", total_wait_us=100000)]
     baseline = [dict(wait_type="IO", total_wait_us=100000)]
-    assert _compare(cur, baseline).wait_deltas[0].delta_ms == 5000
+    lock = next(w for w in _compare(cur, baseline).wait_deltas if w.wait_class == "LOCK")
+    assert (lock.cur_ms, lock.base_ms, lock.delta_ms) == (5000, None, None)
 
 
 @pytest.mark.parametrize("slow,reuse", [
@@ -93,6 +99,22 @@ def _triage(tmp_path, query, rows=None, **kw):
                                detail_dir=tmp_path / "details", **kw)
 
 
+def test_measured_query_window_without_its_baseline_is_available_but_cannot_explain_growth(tmp_path):
+    row = dict(sql_id="73", query_sample="select total from app.invoice", cur_calls=3,
+               cur_db_ms=15, cur_avg_ms=5, base_calls=None, base_db_ms=None,
+               base_avg_ms=None, delta_db_ms=None, is_new_sql=None)
+    result = _triage(tmp_path, "昨日夜间库变慢", {"diag.sql_baseline_compare": [row], "topsql.top_sql": []},
+                     begin_snap=10, end_snap=12, base_begin_snap=1, base_end_snap=3)
+    ev, = (e for e in result.evidence if e.source == "triage.sql_window_current")
+    assert ev.value == 15 and ev.baseline is None and ev.contribution_pct is None
+    assert "3 次" in ev.summary and "5.0 ms" in ev.summary and "app.invoice" in ev.objects
+    assert not result.candidate_causes
+    assert result.stop_decision.code == budget.STOP_EVIDENCE_INSUFFICIENT
+    assert "基线" in result.stop_decision.reason and "未取得覆盖" not in result.stop_decision.reason
+    assert summary.build_judgment_template(result)["inconclusive"]["confirmed_so_far"] == ev.summary
+    assert ev.summary in summary.render_triage_stdout(result)
+
+
 @pytest.mark.parametrize("query,expected,status", [
     ("接口要等几秒，帮我看看数据库", budget.STOP_DB_NORMAL, "db_normal"),
     ("昨日夜间付款变慢，能否定位", budget.STOP_EVIDENCE_INSUFFICIENT, "inconclusive"),
@@ -133,6 +155,58 @@ def test_current_fact_questions_and_empty_wdr_have_no_parallel_branches(tmp_path
     assert q.dispatch_plan.mode == "single" and not q.dispatch_plan.branches
     items = dispatch.infer_candidate_branches(wdr_requested=True)
     assert [br.id for br in items] == ["B_WDR_LOAD"]
+
+
+def test_action_templates_show_measured_target_without_choosing_action_or_authority(tmp_path):
+    p = _triage(tmp_path, "更新卡住，请检查锁阻塞", _live_blocker())
+    full_action, = summary.build_judgment_template(p)["actions"]
+    compact_action, = json.loads(summary.render_triage_stdout(p).splitlines()[-1])["actions"]
+    for action in (full_action, compact_action):
+        assert action["target"] == p.candidate_causes[0]["primary_object"] == "pid=7"
+        assert action["kind"] == action["executor"] == action["approval"] == "未知"
+        assert action["text"] == "" and not action.get("owner")
+
+
+def test_closed_lock_triage_keeps_approval_pending_out_of_executable_actions(tmp_path):
+    pack = _triage(tmp_path, "订单更新被锁住", _live_blocker())
+    output = summary.render_triage_stdout(pack, "/tmp/current_ledger.json")
+    assert "下一步直接 render" in output
+    assert "应用侧" in output and "未获本次审批" in output
+    assert "收短事务" in output and "应用侧处理" in output
+    assert "--judgment=-" in output
+    action, = json.loads(output.splitlines()[-1])["actions"]
+    assert action["target"].startswith("pid=") and action["approval"] == "未知"
+    assert action["text"] == ""
+
+
+def test_compact_template_keeps_applicable_rule_when_many_causes_use_space(tmp_path):
+    blocked = [dict(sessionid=str(110 + i), block_sessionid=str(210 + i)) for i in range(8)]
+    p = _triage(tmp_path, "多个更新请求发生阻塞", {"lockwait.chain": blocked})
+    p = replace(p, kb_hits={"rules": [{"id": "GS-DEMO", "rule": "先由应用侧处理持锁事务"}]})
+    out = summary.render_triage_stdout(p)
+    tpl = json.loads(out.splitlines()[-1])
+    assert len(out.encode()) <= 2048
+    assert tpl["kb_adoption"]["adopted_rule_ids"] == ["GS-DEMO"]
+    assert tpl["actions"][0]["approval"] == "未知"
+
+
+def test_parallel_lock_plan_gives_same_approval_scope_before_submission(tmp_path):
+    pack = _triage(tmp_path, "上线后更新卡住，请查锁阻塞和近期变更", _live_blocker(), session_handle="demo")
+    output = summary.render_triage_stdout(pack, "/tmp/ledger.json")
+    assert "mode=fanout" in output
+    assert "未获本次审批" in output and "应用侧处理" in output
+    assert "B_LOCK" in output and "B_CHANGE" in output and "已核实证据组" in output
+    assert len(output.encode()) <= 2048
+
+
+@pytest.mark.parametrize("question,status,field", [
+    ("接口要等几秒，帮我看看数据库", "db_normal", "handoff_direction"),
+    ("昨日夜间付款变慢，能否定位", "inconclusive", "next_step"),
+])
+def test_unselected_next_action_stays_blank_in_full_template(tmp_path, question, status, field):
+    p = _triage(tmp_path, question)
+    tpl = summary.build_judgment_template(p)
+    assert tpl["status"] == status and tpl[status][field] == ""
 
 
 def test_sql_call_contribution_has_current_baseline_and_only_same_object(tmp_path):
@@ -189,11 +263,83 @@ def test_compact_stdout_keeps_lock_measurements_and_both_runnable_branches(tmp_p
     out = summary.render_triage_stdout(p, "/tmp/current_ledger.json")
     assert len(out.encode()) <= 2048
     assert "mode=fanout" in out and [b.id for b in p.dispatch_plan.branches] == ["B_LOCK", "B_CHANGE"]
+    assert "同一步" in out and "task 工具" in out and "subagent_type=gsdb-worker" in out
     for branch in p.dispatch_plan.branches:
         line = next(s for s in out.splitlines() if s.startswith(branch.id + " "))
         assert branch.command in line and "--session demo-session" in line and "--branch-deadline " in line
     assert "已核实证据组" in out and "1/1" in out and "100" in out and "CASE-DEMO" in out
     assert "/tmp/current_ledger.json" in out and json.loads(out.splitlines()[-1])["status"] == "confirmed"
+
+
+def _case_and_rule(tmp_path):
+    kb = tmp_path / "kb"
+    (kb / "cases").mkdir(parents=True)
+    (kb / "rules").mkdir()
+    (kb / "kb.yaml").write_text("embeddings: {source: none}\n")
+    (kb / "cases" / "S2-20251103-DEMO-账务阻塞.md").write_text("""---
+id: S2-20251103-DEMO-账务阻塞
+title: 账务更新受阻
+system: DEMO
+occurred_at: '2025-11-03'
+conclusion: 已确认
+source: 工单
+versions: ['7.0.*']
+dominant_wait_class: LOCK_EVENT
+anti_patterns: [禁止首先断开数据库连接]
+action_conditions: [只有应用不能响应时再评估人工处置]
+---
+## 现场
+accounting 空闲事务持锁导致后续更新等待。原案曾获审批。
+## 判断
+前一事务未结束。
+## 处置
+由应用回收连接。旧案当时已审批断开，引用 GS-RESOLVED-IN-OLD-CASE。
+""")
+    (kb / "rules" / "holding.yaml").write_text("""- id: GS-HOLD-7
+  status: active
+  severity: 强制
+  versions: ['7.0.*']
+  rule: 空闲事务引发锁阻塞时先由应用释放连接，禁止首选断开数据库会话。
+  keywords: [锁阻塞, 空闲事务, idle in transaction]
+""")
+    return kb
+
+
+@pytest.mark.parametrize("state,version,rule,precedent", [
+    ("idle in transaction", "7.0.0", True, True),
+    ("active", "7.0.0", False, True),
+    ("", "7.0.0", False, True),
+    ("idle in transaction", "5.0.3", False, False),
+])
+def test_triage_matches_rule_to_measured_state_and_version(tmp_path, state, version, rule, precedent):
+    from common.env_profile.schema import EnvProfile, VersionLayer
+
+    kb = _case_and_rule(tmp_path)
+    rows = _live_blocker() if state else {}
+    if state:
+        rows["lockwait.pairs"][0]["holder_state"] = state
+    profile = EnvProfile(version_layer=VersionLayer(product="openGauss", patch=version))
+    p = pack.collect_triage(Runner(rows), query_text="账务更新卡顿，请结合规范和先例排查",
+                            env_profile=profile, kb_dir=kb, detail_dir=tmp_path / "details")
+    features = pack._extract_triage_kb_features(p.time_model, p.lock_summary, p.sql_deltas, p.changes)
+    assert "行锁" not in features["signals"]
+    assert bool(p.kb_hits["precedents"]) == precedent
+    assert [r["id"] for r in p.kb_hits["rules"]] == (["GS-HOLD-7"] if rule else [])
+    stdout = summary.render_triage_stdout(p, "/data/gdaa/evidence/sample/ledger.json")
+    assert len(stdout.encode()) <= 2048 and "subagent_type=" not in stdout
+    template = json.loads(stdout.splitlines()[-1])
+    if precedent:
+        assert template["kb_adoption"]["precedent_matched"] is None
+        assert template["kb_adoption"]["adopted_rule_ids"] == (["GS-HOLD-7"] if rule else [])
+        assert "原案现场" in stdout and "原案曾获审批" in stdout and "只有应用不能响应" in stdout
+    if state:
+        assert template["actions"][0]["approval"] == "未知"
+    else:
+        assert not template.get("actions") and not p.candidate_causes
+    assert "GS-RESOLVED-IN-OLD-CASE" not in stdout
+    if rule:
+        assert "禁止首先断开数据库连接" in stdout and "强制规范 GS-HOLD-7" in stdout
+        assert p.kb_hits["rules"][0]["rule"] in stdout and "1/1" in stdout
 
 
 def test_overlapping_sessions_without_profiles_keep_separate_reusable_ledgers(tmp_path):
@@ -309,6 +455,12 @@ def test_second_sql_root_keeps_observed_lock_mechanism_and_unobserved_lock_modes
     short["root_causes"].append({"candidate_id": group["candidate_id"], "db_mechanism": group["title"]})
     short["actions"][0]["text"] = "由应用负责人核对并结束持锁事务"
     short["actions"].append({"root_cause_id": "RC2", "priority": "P1", "text": "在测试库验证查询索引"})
+    original = prepare_submission(ledger, short)
+    assert original.result.ok
+    assert not original.judgment.actions[1].evidence_ids
+    short["actions"][0].update(why="释放事务持有的锁", verify="复查等待队列", risk_reason="可能回滚未提交的修改")
+    short["actions"][1].update(target="app.receipt", evidence_ids=["E9"], why="核对扫描代价",
+                               verify="复查查询计划", risk_reason="测试需要消耗数据库资源")
     assert prepare_submission(ledger, short).result.ok
     assert len(prepare_submission(ledger, short).judgment.confirmed_root_causes()) == 2
     lock_root["db_mechanism"] = "等待方申请 ShareLock，与持有者的 ExclusiveLock 冲突"
@@ -320,3 +472,34 @@ def test_empty_changes_keep_measured_zero_separate_from_unobserved_configuration
     obs, = [e for e in p.evidence if e.metric == "observed_changes"]
     assert "DDL 0 项" in obs.summary and "GUC 参数变化未取数" in obs.summary
     assert not p.candidate_causes and not p.dispatch_plan.branches
+
+
+def test_degraded_lock_answer_identifies_the_measured_chain_only_for_its_window(tmp_path):
+    from common.evidence.ledger import from_triage_pack
+    from common.evidence.renderer import render_degraded_inconclusive
+
+    query = "订单更新为什么被阻塞"
+    live = _triage(tmp_path, query, _live_blocker())
+    ledger = from_triage_pack(live, query_text=query)
+    row, = [it for it in ledger.items if it.metric == "root_waiters"]
+    observed = row.summary.split("，持锁方语句", 1)[0]
+    text = render_degraded_inconclusive(ledger)
+    assert observed in text and "还不能确定根因" in text
+    assert "持锁方语句" not in text and "P0" not in text
+    for other in (replace(ledger, query_text="昨天的订单为什么阻塞"),
+                  replace(ledger, query_text="update audit.other_table 被阻塞"),
+                  replace(ledger, query_text="数据库版本是多少"),
+                  replace(ledger, eval_window={"begin": "08:10", "end": "08:20"}),
+                  replace(ledger, items=tuple(replace(it, value=0) for it in ledger.items)),
+                  replace(ledger, items=tuple(replace(it, confirmed=False) for it in ledger.items))):
+        assert observed not in render_degraded_inconclusive(other)
+
+
+def test_lock_submission_hint_leaves_extra_application_changes_unselected(tmp_path):
+    live = _triage(tmp_path, "订单更新被阻塞", _live_blocker())
+    output = summary.render_triage_stdout(live)
+    assert "每个根因选择已有依据的动作" in output
+    assert "可只交一项" in output
+    assert len(output.encode()) <= 2048
+    action, = json.loads(output.splitlines()[-1])["actions"]
+    assert action["approval"] == "未知" and action["text"] == ""

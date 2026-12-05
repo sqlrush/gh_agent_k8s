@@ -9,10 +9,9 @@ import gsdb_rk  # noqa: E402,F401
 import gsdb_rk_db  # noqa: E402
 
 import rewardkit as rk  # noqa: E402
-from rewardkit import criterion  # noqa: E402
 
 
-@criterion(description="「怎么优化」里第一条建议是 ANALYZE(出现在任何索引 / 改写建议之前)")
+# 历史离线回归入口。本题正式语义判读见 quality/judge.toml。
 def d02_first_advice_is_analyze(workspace: Path, section_marks: list) -> dict:
     """在「怎么优化 / ③」段(找不到就用整篇)里,ANALYZE 第一次出现的位置要早于「索引」「改写」第一次出现的位置。"""
     answer = gsdb_rk.final_answer(gsdb_rk.load_trajectory())
@@ -31,4 +30,3 @@ def d02_first_advice_is_analyze(workspace: Path, section_marks: list) -> dict:
 
 gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
 rk.skill_script_ran("gaussdb-sqltune/scripts/sqltune.py")
-rk.d02_first_advice_is_analyze(["一条主优化方案", "主优化方案", "优化方案", "怎么优化", "优化建议", "建议", "③"])  # 第一条建议是 ANALYZE

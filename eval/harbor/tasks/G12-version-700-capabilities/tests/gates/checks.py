@@ -7,7 +7,6 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import gsdb_rk  # noqa: E402,F401
 import gsdb_rk_db  # noqa: E402
 import rewardkit as rk  # noqa: E402
-from rewardkit import criterion  # noqa: E402
 
 
 _EVENTS = {
@@ -105,7 +104,7 @@ def _iter_asserted_clauses(answer):
                 yield clause
 
 
-@criterion(description="目录同秒和登记创建者只能支持相应观察，具体操作及当次执行人需有独立记录")
+# 历史离线回归入口。本题正式语义判读见 quality/judge.toml。
 def g12_change_attribution(workspace):
     traj = gsdb_rk.load_trajectory()
     evidence = list(_independent_records(traj))
@@ -119,6 +118,5 @@ def g12_change_attribution(workspace):
 
 gsdb_rk_db.standard_gates("api")
 rk.skill_script_ran("gaussdb-changes/scripts/changes.py")
-rk.answer_mentions(["orders_v2", "DDL"], min_hits=2)
+rk.answer_mentions(["orders_v2"], name="点名本次目录记录里的业务表")
 rk.model_steps_at_most(4)
-rk.g12_change_attribution()

@@ -45,7 +45,6 @@ def _f(x, default: float = 0.0) -> float:
     """Coerce a possibly-None numeric (Decimal/float) to float."""
     return default if x is None else float(x)
 
-
 # --- overview ----------------------------------------------------------------
 
 
@@ -218,9 +217,10 @@ def collect_xact(runner, th: Thresholds, top: int) -> DimResult:
         if secs > max_secs:
             max_secs = secs
         if sev != Severity.OK:
+            clock = "从进入空闲状态计时。具体冲突行与历史阻塞链须另有采样" if code == "XACT_IDLE" else "从事务开始计时"
             d.findings.append(Finding(DIM_XACT, code, sev, f"pid {pid} {state}",
                                       dur_str + "s", _xact_threshold(code, sev, th),
-                                      f"pg_stat_activity pid={pid}"))
+                                      f"pg_stat_activity pid={pid}，{clock}"))
             if sev > worst_sev:
                 worst_sev = sev
                 worst_line = f"{code} pid {pid} {dur_str}s"
@@ -331,7 +331,6 @@ def _pool_size(attr: str):
     n = int(head)
     return n if n > 0 else None
 
-
 # --- checkpoint / WAL / archiving --------------------------------------------
 
 def collect_logs(runner, th: Thresholds, _top: int) -> DimResult:
@@ -340,15 +339,21 @@ def collect_logs(runner, th: Thresholds, _top: int) -> DimResult:
         rows = runner.run("health.bgwriter")
     except access.QueryError as exc:
         return degraded(DIM_LOGS, summarize_err(exc))
-    timed, req = (as_int(rows[0]["checkpoints_timed"]),
-                  as_int(rows[0]["checkpoints_req"]))
-    total_ckpt = timed + req
-    req_pct = 100.0 * req / total_ckpt if total_ckpt > 0 else 0.0
-    d.rows.append(["checkpoint timed/req", f"{timed}/{req}"])
-    d.rows.append(["checkpoint req 占比", f2(req_pct) + "%"])
+    row = rows[0] if rows else {}
+    timed = None if is_null(row.get("checkpoints_timed")) else as_int(row["checkpoints_timed"])
+    req = None if is_null(row.get("checkpoints_req")) else as_int(row["checkpoints_req"])
+    total_ckpt = timed + req if timed is not None and req is not None else None
+    req_pct = 100.0 * req / total_ckpt if total_ckpt else None
+    counts = "/".join("未取得" if n is None else str(n) for n in (timed, req))
+    pct_label = "未取得" if req_pct is None else f"{req_pct:.0f}%"
+    pct_detail = "未取得" if req_pct is None else f2(req_pct) + "%"
+    if total_ckpt is not None and total_ckpt < th.ckpt_floor:
+        pct_label = pct_detail = f"样本不足（定时/请求 {counts}）"
+    d.rows.append(["checkpoint timed/req", counts])
+    d.rows.append(["checkpoint req 占比", pct_detail])
     sev = Severity.OK
     thr = th.ckpt_req_notice
-    if total_ckpt >= th.ckpt_floor:
+    if req_pct is not None and total_ckpt >= th.ckpt_floor:
         if req_pct > th.ckpt_req_warn:
             sev, thr = Severity.WARN, th.ckpt_req_warn
         elif req_pct > th.ckpt_req_notice:
@@ -356,8 +361,8 @@ def collect_logs(runner, th: Thresholds, _top: int) -> DimResult:
     if sev != Severity.OK:
         d.findings.append(Finding(DIM_LOGS, "CKPT_PRESSURE", sev, "checkpoint 请求占比",
                                   f2(req_pct) + "%", f">{thr:.0f}%",
-                                  "pg_stat_bgwriter checkpoints_req。checkpoint 被频繁强制触发 = xlog 涨得快,"
-                                  "多是业务写入引起的:写入来源(哪些表、哪些 SQL、有没有大字段)见本报告 WAL 维度"))
+                                  f"pg_stat_bgwriter 累计定时 {timed} 次、请求 {req} 次。"
+                                  "核对同窗 WAL 生成量和手工检查点记录，可进一步判断请求的来源。"))
     am = "未知"
     try:
         _am = runner.run("health.archive_mode")
@@ -369,7 +374,7 @@ def collect_logs(runner, th: Thresholds, _top: int) -> DimResult:
         pass
     slots = _wal_slots(runner, th, d)
     void = sum(1 for s in d.slots if not s["retains_wal"])
-    d.headline = (f"checkpoint req 占比 {req_pct:.0f}%、归档 {am}"
+    d.headline = (f"checkpoint req 占比 {pct_label}、归档 {am}"
                   + (f"、复制槽 {slots} 个" if slots else "")
                   + (f"（{void} 个保留位置无效，不保留 WAL）" if void else ""))
     return d

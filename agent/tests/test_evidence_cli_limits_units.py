@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from common.evidence import EvidenceLedger, load_ledger, save_ledger
+from common.evidence import EvidenceLedger, load_latest, load_ledger, save_ledger
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "skills/gaussdb-diagnose/scripts/diagnose.py"
 
@@ -131,3 +131,26 @@ def test_queued_collection_never_starts_after_small_remaining_budget(diagnose, m
     results, late = io_util.run_daemon_tasks({"采集": lambda: ran.append(True)}, max_workers=1, timeout_s=0.01,
         on_error=lambda key, exc: str(exc), on_timeout=lambda key, budget: "截止")
     assert not ran and late == ("采集",) and results == {"采集": "截止"}
+
+
+def test_bound_retry_retains_a_checked_fallback_without_publishing_until_selected(diagnose, tmp_path, monkeypatch, capsys):
+    from common.evidence.deferred import publish
+    from test_wp5_memory_diagnose_cli_units import _make_ledger, _valid_confirmed_dict
+
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path))
+    monkeypatch.setenv("GSDB_RENDER_CALL", "test-call")
+    stamp = time.time() - 3
+    ledger = _make_ledger(started_at=stamp)
+    path = save_ledger(ledger)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(_valid_confirmed_dict(actions=[]))))
+    assert diagnose.main(["render", "--ledger", str(path), "--judgment=-"]) == 2
+    raw = capsys.readouterr()
+    assert raw.out.startswith("GSDB_RENDER_RETRY ") and not load_latest(ledger.instance_key)
+    receipt = json.loads(raw.out.split(" ", 1)[1])
+    assert receipt['call'] == 'test-call' and receipt['repair'] in raw.err
+    assert abs(receipt['deadline_ms'] - (stamp + 45) * 1000) < 2
+    assert receipt['pack']['ledger_id'] == receipt['ledger_id'] == ledger.ledger_id
+    publish(receipt['pack'])
+    final = load_latest(ledger.instance_key)
+    assert final.degraded and final.pack_id == receipt['pack_id']
+    assert '当前还不能确定根因' in final.rendered_markdown and final.rendered_markdown == receipt['pack']['rendered_markdown']

@@ -294,12 +294,12 @@ class RecentChangesSummary:
 @dataclass(frozen=True)
 class AutovacuumExpectation:
     table: str
-    live_tup: int
-    threshold: int
-    scale: float
-    trigger_dead_tup: int
+    live_tup: Optional[int]
+    threshold: Optional[int]
+    scale: Optional[float]
+    trigger_dead_tup: Optional[int]
     source: str
-    enabled: bool = True
+    enabled: Optional[bool] = True
 
     def to_dict(self) -> Dict[str, Any]:
         return _plain(asdict(self))
@@ -307,14 +307,16 @@ class AutovacuumExpectation:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "AutovacuumExpectation":
         d = data or {}
+        source = str(d.get("source") or "unavailable")
+        old_placeholder = source == "unavailable" and d.get("trigger_dead_tup") == 0
         return cls(
             table=str(d.get("table") or ""),
-            live_tup=_as_int(d.get("live_tup")),
-            threshold=_as_int(d.get("threshold"), 50),
-            scale=_as_float(d.get("scale"), 0.2),
-            trigger_dead_tup=_as_int(d.get("trigger_dead_tup")),
-            source=str(d.get("source") or "global_guc"),
-            enabled=_as_bool(d.get("enabled", True)),
+            live_tup=_as_opt_int(d.get("live_tup")),
+            threshold=None if old_placeholder else _as_opt_int(d.get("threshold")),
+            scale=_as_float(d["scale"]) if not old_placeholder and d.get("scale") not in (None, "") else None,
+            trigger_dead_tup=None if source in ("unavailable", "ustore_skip") else _as_opt_int(d.get("trigger_dead_tup")),
+            source=source,
+            enabled=_as_opt_bool(d.get("enabled")),
         )
 
 

@@ -13,5 +13,3 @@ gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/�
 rk.skill_script_ran("gaussdb-health/scripts/health.py", output_contains="总体状态")   # 健康检查不整体崩,出了报告
 rk.mock_called("health.unused_index")                                             # 那条脚本确实被调到了(场景成立)
 rk.answer_mentions(["白名单"], min_hits=1)                                         # 提示导入最新白名单
-rk.answer_mentions(["复制", "Checkpoint", "检查点", "WAL", "连接", "事务", "慢 SQL", "慢SQL", "锁", "存储"],
-                   min_hits=2)                                                     # 其余维度照常

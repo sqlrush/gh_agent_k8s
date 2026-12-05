@@ -1,0 +1,281 @@
+import { execFileSync } from "node:child_process"
+import { randomUUID } from "node:crypto"
+
+const FINAL_RECEIPT = "GSDB_RENDER_FINAL "
+const WRITING_RECEIPT = "GSDB_RENDER_WRITING "
+const RETRY_RECEIPT = "GSDB_RENDER_RETRY "
+const TRIAGE_CLOCK = "GSDB_TRIAGE_CLOCK "
+const LOCAL_REPLY = "x-gsdb-diagnosis-final"
+
+// 已由真实 render 收口的回合在本地传递原文，响应不填模型用量。
+function localReply(markdown, request) {
+  const common = { id: "gsdb-local-final-" + randomUUID(), created: Math.floor(Date.now() / 1000), model: request.model }
+  const message = { role: "assistant", content: markdown }
+  if (!request.stream) {
+    return Response.json({ ...common, object: "chat.completion", choices: [{ index: 0, message, finish_reason: "stop" }] })
+  }
+  const chunk = (delta, finish_reason) => "data: " + JSON.stringify({ ...common, object: "chat.completion.chunk",
+    choices: [{ index: 0, delta, finish_reason }] }) + "\n\n"
+  return new Response(chunk(message, null) + chunk({}, "stop") + "data: [DONE]\n\n",
+    { headers: { "Content-Type": "text/event-stream", "X-GSDB-Source": "diagnose-render" } })
+}
+
+function verifiedSections(output, sections) {
+  if (!Array.isArray(sections) || !sections.length) return
+  let offset = 0
+  for (const section of sections) {
+    if (typeof section !== "string" || !section.trim()) return
+    const start = output.indexOf(section, offset)
+    if (start < 0) return
+    offset = start + section.length
+  }
+  return sections
+}
+
+function verifiedResult(result, call) {
+  if (typeof result.output !== "string") return
+  const lines = result.output.split("\n")
+  for (const line of lines) {
+    const markers = call.kind === "diagnose-triage" ? [TRIAGE_CLOCK] : [FINAL_RECEIPT, WRITING_RECEIPT, RETRY_RECEIPT]
+    const prefix = markers.find(prefix => line.startsWith(prefix))
+    if (!prefix) continue
+    let receipt
+    try { receipt = JSON.parse(line.slice(prefix.length)) } catch { continue }
+    if (receipt?.call !== call.nonce) continue
+    result.output = lines.filter(row => row !== line).join("\n")
+    if (typeof result.metadata?.output === "string") {
+      result.metadata.output = result.metadata.output.split("\n").filter(row => row !== line).join("\n")
+    }
+    if (!receipt.ledger_id) return
+    if (prefix === TRIAGE_CLOCK) {
+      if (result.metadata?.exit === 0 && Number.isSafeInteger(receipt.deadline_ms)) return { deadline: receipt.deadline_ms }
+      return
+    }
+    if (!receipt.pack_id) return
+    if (prefix === RETRY_RECEIPT) {
+      const pack = receipt.pack
+      if (result.metadata?.exit === 2 && Number.isSafeInteger(receipt.deadline_ms) &&
+          pack?.ledger_id === receipt.ledger_id && pack.pack_id === receipt.pack_id && pack.degraded === true &&
+          pack.status === "inconclusive" && typeof pack.rendered_markdown === "string" && pack.rendered_markdown.trim() &&
+          typeof receipt.repair === "string" && receipt.repair && result.output.includes(receipt.repair)) {
+        return { deadline: receipt.deadline_ms, pack }
+      }
+      return
+    }
+    if (result.metadata?.exit !== 0) return
+    if (prefix === WRITING_RECEIPT) {
+      const sections = verifiedSections(result.output, receipt.sections)
+      if (sections) return { sections }
+    } else {
+      const markdown = receipt.markdown
+      if (typeof markdown === "string" && markdown.trim() && result.output.includes(markdown.trimEnd())) return { answer: markdown }
+    }
+  }
+}
+
+function questionParts(parts = []) {
+  return parts.filter(part => !part.synthetic && !part.ignored).flatMap(part => {
+    if (part.type === "text" && part.text) return [{ type: "text", text: part.text }]
+    if (part.type === "file" && /^data:image\//.test(part.url || "")) {
+      return [{ type: "image_url", image_url: { url: part.url } }]
+    }
+    return []
+  })
+}
+
+// 自动压缩和 Continue 有各自的 user ID。它们没有新的人工输入，且前者的
+// 摘要助手以压缩消息为 parentID。仅采用引擎的结构化标记，保留期间排入的真实问题。
+function originalTurn(messages, id) {
+  let user
+  let summaryOwner
+  const compactions = new Map()
+  for (const { info, parts } of messages) {
+    if (info.role === "assistant") {
+      if (info.summary === true && info.agent === "compaction") summaryOwner = compactions.get(info.parentID)
+      continue
+    }
+    if (info.role !== "user") continue
+    const compact = parts.some(part => part.type === "compaction" && part.auto)
+    const continuation = parts.some(part => part.type === "text" && part.synthetic && part.metadata?.compaction_continue === true)
+    if (compact) {
+      compactions.set(info.id, user)
+      summaryOwner = undefined
+    } else if (!continuation && parts.some(part => !part.synthetic && part.type !== "compaction")) {
+      user = info.id
+    }
+    if (info.id === id) {
+      if (compact) return { user, compact: true }
+      if (continuation) return { user: summaryOwner ? user : undefined }
+      return { user: id }
+    }
+  }
+  return { user: id }
+}
+
+function writingRequest(request, final, provider) {
+  const system = []
+  for (const message of request.messages) {
+    if (message.role !== "system" && message.role !== "developer") break
+    system.push(message)
+  }
+  const question = { role: "user", content: final.question }
+  const material = { role: "user", content: final.sections.join("\n\n") }
+  const { tools, tool_choice, parallel_tool_calls, functions, function_call, ...rest } = request
+  // DeepSeek Flash 的最终写作只转述已经校验的事实，给用户正文保留输出额度。
+  if (provider.toLowerCase() === "deepseek" && ["deepseek-flash", "deepseek-v4-flash"].includes(request.model)) {
+    rest.thinking = { type: "disabled" }
+  }
+  return { ...rest, messages: [...system, question, material] }
+}
+
+function publishFallback(pack) {
+  const script = "/opt/agent/config/opencode/skills/common/evidence/deferred.py"
+  execFileSync("/usr/local/bin/python3", ["-I", script], { input: JSON.stringify(pack), timeout: 5000 })
+}
+
+export class DiagnosisTurns {
+  constructor(client, directory, publish = publishFallback) {
+    this.publish = publish
+    this.client = client
+    this.directory = directory
+    this.sessions = new Map()
+    this.replies = new Map()
+  }
+
+  user({ sessionID, agent }, output) {
+    const id = output?.message?.id
+    if (!id || output.message.role !== "user" || !output.parts?.some(part => !part.synthetic)) return
+    const session = this.sessions.get(sessionID) || { calls: new Map(), closed: new Map(), pending: new Map(), tickets: new Map(), users: 0 }
+    if (session.user !== id) session.users += 1
+    session.user = id
+    session.agent = output.message.agent || agent
+    session.question = questionParts(output.parts)
+    this.sessions.set(sessionID, session)
+  }
+
+  idle(id) {
+    const session = this.sessions.get(id)
+    if (!session) return
+    session.calls.clear()
+    for (const ticket of session.tickets.values()) this.replies.delete(ticket)
+    session.tickets.clear()
+    for (const user of session.closed.keys()) if (user !== session.user) session.closed.delete(user)
+    for (const user of session.pending.keys()) if (user !== session.user) session.pending.delete(user)
+    if (!session.closed.size && !session.pending.size) this.sessions.delete(id)
+  }
+
+  deleted(id) {
+    this.idle(id)
+    this.sessions.delete(id)
+  }
+
+  render({ sessionID, callID }, kind = "diagnose-render") {
+    const s = this.sessions.get(sessionID)
+    if (s && callID) s.calls.set(callID, { user: s.user, agent: s.agent, nonce: randomUUID(), kind })
+  }
+
+  shell({ sessionID, callID }, { env }) {
+    const call = this.sessions.get(sessionID)?.calls.get(callID)
+    if (call) env.GSDB_RENDER_CALL = call.nonce
+  }
+
+  transport(config) {
+    const id = config.model?.split("/")[0]
+    const provider = config.provider?.[id]
+    if (provider?.npm !== "@ai-sdk/openai-compatible" || !provider.options?.baseURL) return
+    this.provider = id
+    const upstream = provider.options.fetch || fetch
+    provider.options.fetch = async (url, init) => {
+      const headers = new Headers(init?.headers || (url instanceof Request ? url.headers : undefined))
+      const ticket = headers.get(LOCAL_REPLY)
+      if (!ticket) return upstream(url, init)
+      headers.delete(LOCAL_REPLY)
+      const final = this.replies.get(ticket)
+      if (!final) return upstream(url, { ...init, headers })
+      const request = init?.body ? JSON.parse(init.body) : await url.clone().json()
+      // 结论和原题已被保存在本轮。让引擎完成内部压缩，再由正常助手消息交付一次终答。
+      if (final.compact) return localReply("", request)
+      if (final.answer) return localReply(final.answer, request)
+      headers.delete("content-length")
+      return upstream(url, { ...init, headers, body: JSON.stringify(writingRequest(request, final, id)) })
+    }
+  }
+
+  async headers({ sessionID, message, model, agent }, output) {
+    const s = this.sessions.get(sessionID)
+    if ((!s?.closed.size && !s?.pending.size) || !message?.id || !this.provider || model?.providerID !== this.provider) return
+    const source = s.closed.has(message.id) || s.pending.has(message.id) ? { user: message.id } : originalTurn(await this.history(sessionID), message.id)
+    const final = this.active(s, source.user)
+    const compact = source.compact && agent === "compaction"
+    if (!final || (!compact && final.agent && final.agent !== agent)) return
+    const ticket = s.tickets.get(message.id) || randomUUID()
+    s.tickets.set(message.id, ticket)
+    this.replies.set(ticket, compact ? { compact: true } : final)
+    output.headers[LOCAL_REPLY] = ticket
+  }
+
+  async completed({ sessionID, callID }, result) {
+    const s = this.sessions.get(sessionID)
+    const call = s?.calls.get(callID)
+    if (!call) return
+    s.calls.delete(callID)
+    const final = verifiedResult(result, call)
+    if (!final) return
+    // 同会话可能已排入下一条用户消息，工具 part 所属助手的 parentID 才是实际发起回合。
+    const messages = await this.history(sessionID)
+    const owner = this.assistant(messages, undefined, callID)
+    const user = originalTurn(messages, owner?.parentID).user || (s.users === 1 ? call.user : undefined)
+    if (!user) throw new Error("无法关联本次诊断回执与原用户消息")
+    if (s.closed.has(user)) return
+    if (final.deadline !== undefined) {
+      const prev = s.pending.get(user)
+      const deadline = Math.min(prev?.deadline ?? Infinity, final.deadline)
+      s.pending.set(user, { deadline, pack: final.pack || prev?.pack, agent: owner?.agent || call.agent })
+      this.active(s, user)
+      return
+    }
+    if (this.active(s, user)) return
+    s.pending.delete(user)
+    const source = messages.find(message => message.info.role === "user" && message.info.id === user)
+    const question = source ? questionParts(source.parts) : user === s.user ? s.question : []
+    if (final.sections && !question.length) throw new Error("无法关联本次写作素材与原用户问题")
+    if (!s.closed.has(user)) s.closed.set(user, { ...final, question, agent: owner?.agent || call.agent })
+  }
+
+  async answer({ sessionID, messageID, callID }) {
+    return (await this.final({ sessionID, messageID, callID }))?.answer
+  }
+
+  async final({ sessionID, messageID, callID }) {
+    const s = this.sessions.get(sessionID)
+    if (!s?.closed.size && !s?.pending.size) return
+    const history = await this.history(sessionID)
+    const owner = this.assistant(history, messageID, callID)
+    if (owner?.summary === true) return
+    return this.active(s, originalTurn(history, owner?.parentID || s.user).user)
+  }
+
+  active(s, user) {
+    const pending = s.pending.get(user)
+    if (pending?.pack && Date.now() >= pending.deadline) {
+      this.publish(pending.pack)
+      s.closed.set(user, { answer: pending.pack.rendered_markdown, agent: pending.agent })
+      s.pending.delete(user)
+    }
+    return s.closed.get(user)
+  }
+
+  assistant(messages, messageID, callID) {
+    return messages.findLast(message => message.info.role === "assistant" &&
+      (messageID ? message.info.id === messageID : message.parts.some(part => part.type === "tool" && part.callID === callID)))?.info
+  }
+
+  async history(sessionID) {
+    try {
+      const result = await this.client.session.messages({ path: { id: sessionID }, query: { directory: this.directory } })
+      return Array.isArray(result.data) ? result.data : []
+    } catch {
+      return []
+    }
+  }
+}

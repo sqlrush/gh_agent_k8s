@@ -48,7 +48,7 @@ from interp import load_evidence, load_interp  # noqa: E402
 from finalreport import render_report  # noqa: E402
 import followup  # noqa: E402
 from model import DIM_TOPSQL, Options  # noqa: E402
-from report import render_evidence, render_evidence_json, render_sql_ranking  # noqa: E402
+from report import ranking_next_step, render_evidence, render_evidence_json, render_sql_ranking  # noqa: E402
 from snaps import InstanceUnavailable, snaps as run_snaps  # noqa: E402
 from thresholds import default_thresholds  # noqa: E402
 import wdr_degrade  # noqa: E402
@@ -96,7 +96,7 @@ def _cmd_collect(args) -> int:
         return 2
     try:
         opt = Options(begin=args.begin, end=args.end, scope=args.scope, node=args.node,
-                      top=args.top,
+                      top=args.top, focus=args.focus or "",
                       save_html=args.save_html or default_native_path(common.config.resolved_name(args.conn)),
                       thresholds=default_thresholds())
         ev = collect_evidence(runner, opt)
@@ -110,27 +110,36 @@ def _cmd_collect(args) -> int:
         # 2026-12-01 v1.5.5(N7):后面几行都走 stderr,「给智能体的下一步」区块要在输出最后。stdout 接到管道时
         # 有缓冲、stderr 没有 —— 不先冲掉,合并输出里那个区块会跑到证据包前面去。
         sys.stdout.flush()
-        if wdr_degrade.nothing_collected(ev.dims):
-            # 一维都没取到:证据包里只有实例级一句话,不存档、不存证据、不发下一步检查(2026-12-01 v1.5.5 缺陷 B)
-            print(followup.all_down_block(), end="", file=sys.stderr)
-            return 0
-        # 证据包自己存盘,render 按路径读 —— 模型不用重定向写文件(2026-12-01 v1.5.5 缺陷 A,见 wdr_store.py)
-        evidence_path, save_error = wdr_store.save(ev.to_dict(), ev.conn, args.begin, args.end, args.save_evidence)
-        # 存档在输出之后:大盘读 latest.json 与上一份做窗口对比;失败只 warn
-        saved = reports.archive("wdr", _archive_payload(ev, args.save_html), instance=ev.conn)
-        # 链接直接筛在**本次分析的窗口**上:用户说「生成这段时间的报告」时,
-        # 点开就该是那一段,而不是全部历史再让他自己去顶栏选一次。
-        # 快照时间形如 `2026-10-17 10:46:29`,大盘的时间段参数要 `2026-10-17T10:46`。
-        reports.announce("wdr", saved, ev.conn, span=_dash_span(ev.window))
-        if args.focus == "top-sql":
-            if save_error:
-                print(save_error, file=sys.stderr)
-            return 0
-        _announce_followup(ev, followup.render_step(SCRIPT_PATH, evidence_path, save_error), session_handle=args.session)
-        return 0
+        return _finish_collection(args, ev)
     except common.DBError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+
+
+def _finish_collection(args, ev) -> int:
+    focused = args.focus == "top-sql"
+    if wdr_degrade.nothing_collected(ev.dims):
+        # 一维都没取到:证据包里只有实例级一句话,不存档、不存证据、不发下一步检查(2026-12-01 v1.5.5 缺陷 B)
+        if focused:
+            print(ranking_next_step(ev), file=sys.stderr)
+        else:
+            print(followup.all_down_block(), end="", file=sys.stderr)
+        return 0
+    # 证据包自己存盘,render 按路径读 —— 模型不用重定向写文件(2026-12-01 v1.5.5 缺陷 A,见 wdr_store.py)
+    evidence_path, save_error = wdr_store.save(ev.to_dict(), ev.conn, args.begin, args.end, args.save_evidence)
+    # 存档在输出之后:大盘读 latest.json 与上一份做窗口对比;失败只 warn
+    saved = reports.archive("wdr", _archive_payload(ev, args.save_html), instance=ev.conn)
+    # 链接直接筛在**本次分析的窗口**上:用户说「生成这段时间的报告」时,
+    # 点开就该是那一段,而不是全部历史再让他自己去顶栏选一次。
+    # 快照时间形如 `2026-10-17 10:46:29`,大盘的时间段参数要 `2026-10-17T10:46`。
+    reports.announce("wdr", saved, ev.conn, span=_dash_span(ev.window))
+    if focused:
+        if save_error:
+            print(save_error, file=sys.stderr)
+        print(ranking_next_step(ev), file=sys.stderr)
+        return 0
+    _announce_followup(ev, followup.render_step(SCRIPT_PATH, evidence_path, save_error), session_handle=args.session)
+    return 0
 
 
 def _cmd_render(args) -> int:

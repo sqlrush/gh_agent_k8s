@@ -116,6 +116,42 @@ def _make_ledger(
     )
 
 
+def _confirmed_lock_actions():
+    return [
+        {
+            "priority": "P0",
+            "owner": "dba",
+            "root_cause_id": "RC1",
+            "text": "与业务确认后由 DBA 断开阻塞根会话 pid=1001 以恢复排队写入",
+            "target": "pid=1001",
+            "kind": "结束会话", "executor": "DBA", "approval": "需要且已取得",
+            "why": "释放该空闲事务持有的行锁即可立即放行下游排队请求",
+            "verify": "等锁会话数回到 0",
+            "evidence_ids": ["E2"],
+            "manual": True,
+            "risk": {
+                "level": "中",
+                "lock_level": "释放 3 个写锁",
+                "est_duration": "5–15 秒",
+                "rollback_cost": "未提交修改回滚",
+                "replication_impact": "低",
+            },
+        },
+        {
+            "priority": "P1",
+            "owner": "app",
+            "root_cause_id": "RC1",
+            "text": "将外部 RPC 调用移出数据库事务边界并缩短事务持有时间",
+            "target": "payment-callback-service",
+            "why": "缩短持锁事务可减少后续更新排队",
+            "verify": "复查更新时的锁等待",
+            "risk_reason": "调整事务边界需要回归验证",
+            "evidence_ids": ["E2"],
+            "manual": True,
+        },
+    ]
+
+
 def _valid_confirmed_dict(**overrides: Any) -> Dict[str, Any]:
     base: Dict[str, Any] = {
         "status": "confirmed",
@@ -136,38 +172,7 @@ def _valid_confirmed_dict(**overrides: Any) -> Dict[str, Any]:
             "precedent_matched": False,
             "precedent_note": "本地知识库无匹配历史先例",
         },
-        "actions": [
-            {
-                "priority": "P0",
-                "owner": "dba",
-                "root_cause_id": "RC1",
-                "text": "与业务确认后由 DBA 断开阻塞根会话 pid=1001 以恢复排队写入",
-                "target": "pid=1001",
-                "why": "释放该空闲事务持有的行锁即可立即放行下游排队请求",
-                "verify": "等锁会话数回到 0",
-                "evidence_ids": ["E2"],
-                "manual": True,
-                "risk": {
-                    "level": "中",
-                    "lock_level": "释放 3 个写锁",
-                    "est_duration": "5–15 秒",
-                    "rollback_cost": "未提交修改回滚",
-                    "replication_impact": "低",
-                },
-            },
-            {
-                "priority": "P1",
-                "owner": "app",
-                "root_cause_id": "RC1",
-                "text": "将外部 RPC 调用移出数据库事务边界并缩短事务持有时间",
-                "target": "payment-callback-service",
-                "why": "缩短持锁事务可减少后续更新排队",
-                "verify": "复查更新时的锁等待",
-                "risk_reason": "调整事务边界需要回归验证",
-                "evidence_ids": ["E2"],
-                "manual": True,
-            },
-        ],
+        "actions": _confirmed_lock_actions(),
         "investigation_trace": {
             "triage_summary": "主等待类 LOCK_EVENT 78.5%",
             "branches_run": ["B1:gaussdb-lockwait"],
@@ -282,6 +287,10 @@ def test_ledger_retention_caps_at_30_files(tmp_path, monkeypatch):
 def test_gate_passes_clean_confirmed_judgment():
     res = validate(_make_ledger(), StructuredJudgment.from_dict(_valid_confirmed_dict()))
     assert res.ok and res.violations == () and not res.must_degrade
+    old = _valid_confirmed_dict()
+    for field in ("kind", "executor", "approval"):
+        old["actions"][0].pop(field)
+    assert "gate3.action_approval" in {v.rule for v in validate(_make_ledger(), StructuredJudgment.from_dict(old)).violations}
 
 
 def test_gate1_rejects_invalid_status():
@@ -302,9 +311,8 @@ def test_gate1_rejects_candidate_list_wording(bad_title):
     assert not res.ok and any(v.rule == "gate1.no_candidate_list" for v in res.violations)
 
 
-def test_gate1_allows_multiple_confirmed_root_causes_and_enforces_four_conditions_and_action_link():
-    """第十节：已确证核心根因有几个写几个，每个都须过四条件，且高优建议须指明对应 root_cause_id。"""
-    multi_ok = {
+def _independent_lock_and_scan():
+    return {
         "status": "confirmed",
         "root_causes": [
             {
@@ -334,8 +342,14 @@ def test_gate1_allows_multiple_confirmed_root_causes_and_enforces_four_condition
             {"priority": "P1", "owner": "dba", "root_cause_id": "RC2", "text": "在 orders(customer_id) 在线建索引", "evidence_ids": ["E3"], "manual": True},
         ],
     }
+
+
+def test_gate1_allows_multiple_confirmed_root_causes_and_enforces_four_conditions_and_action_link():
+    multi_ok = _independent_lock_and_scan()
     multi_ok["actions"][0].update(why="释放行锁", verify="复查写入等待", risk_reason="未提交修改会回滚")
     multi_ok["actions"][1].update(why="减少扫描", verify="复查查询计划", risk_reason="索引占用空间")
+    assert not validate(_make_ledger(), StructuredJudgment.from_dict(multi_ok)).ok
+    multi_ok["actions"][0].update(kind="结束会话", target="pid=1001", executor="DBA", approval="需要且已取得")
     res_ok = validate(_make_ledger(), StructuredJudgment.from_dict(multi_ok))
     assert res_ok.ok, [v.to_dict() for v in res_ok.violations]
 
@@ -345,11 +359,14 @@ def test_gate1_allows_multiple_confirmed_root_causes_and_enforces_four_condition
     r1 = validate(_make_ledger(), StructuredJudgment.from_dict(bad_rc2))
     assert not r1.ok and any(v.rule == "gate2.four_conditions" for v in r1.violations)
 
-    # 多根因时建议未标 root_cause_id -> 退回
+    # 未指明根因时，实测记录须唯一对应一个根因。
     bad_link = json.loads(json.dumps(multi_ok))
     bad_link["actions"][1]["root_cause_id"] = ""
     r2 = validate(_make_ledger(), StructuredJudgment.from_dict(bad_link))
-    assert not r2.ok and any(v.rule == "gate3.action_unlinked_root" for v in r2.violations)
+    assert r2.ok
+    bad_link["actions"][1]["evidence_ids"] = []
+    r3 = validate(_make_ledger(), StructuredJudgment.from_dict(bad_link))
+    assert any(v.rule == "gate3.action_unlinked_root" for v in r3.violations)
 
 
 def test_gate1_secondary_cause_requires_measured_evidence_without_30pct_cap():
@@ -363,6 +380,9 @@ def test_gate1_secondary_cause_requires_measured_evidence_without_30pct_cap():
     ledger = _make_ledger()
     ledger = replace(ledger, items=tuple(replace(it, contribution_pct=18.0) if it.id == "E3" else it
                                          for it in ledger.items))
+    assert not validate(ledger, StructuredJudgment.from_dict(ok_data)).ok
+    ok_data["actions"].append({**ok_data["actions"][1], "root_cause_id": "RC2", "text": "复查报表执行计划",
+        "target": "sql_8899", "evidence_ids": ["E3"], "why": "观察扫描耗时", "verify": "复核报表耗时"})
     assert validate(ledger, StructuredJudgment.from_dict(ok_data)).ok
 
     inferred_ev = _valid_confirmed_dict(secondary_cause={
@@ -512,6 +532,9 @@ def test_gate3_d6_unlisted_param_allowed_when_all_four_conditions_met():
                           "evidence_ids": ["E3"], "confirm_check": {k: ["E3"] for k in data["root_cause"]["confirm_check"]}}
     data["actions"][0].update(root_cause_id="RC1", target="sql_8899", why="验证替代的计划",
                               verify="复核报表耗时", risk_reason="改变会话内其他查询的执行计划")
+    args = dict(env_profile={"version": "505.2.1"}, catalog=cat, today="2026-12-04")
+    assert not validate(_make_ledger(), StructuredJudgment.from_dict(data), **args).ok
+    data["actions"][0].update(kind="调参数", target="enable_nestloop", executor="DBA", approval="需要且已取得")
     res = validate(
         _make_ledger(), StructuredJudgment.from_dict(data),
         env_profile={"version": "505.2.1"}, catalog=cat, today="2026-12-04",
@@ -640,7 +663,7 @@ def test_gate4_anti_pattern_blocks_unless_refuted_with_measured_evidence():
     res = validate(ledger, StructuredJudgment.from_dict(data))
     assert any(v.rule == "gate4.anti_pattern" for v in res.violations)
 
-    # 用实测证据证伪先例并说明理由后放行
+    # 维护时段可以区分先例，清理对象仍需有死元组的实测依据。
     data["kb_adoption"] = {
         "precedent_matched": False,
         "precedent_note": "已证伪该先例",
@@ -650,6 +673,15 @@ def test_gate4_anti_pattern_blocks_unless_refuted_with_measured_evidence():
     assert not validate(ledger, StructuredJudgment.from_dict(data)).ok
     ledger = append_items(ledger, [EvidenceItem("", "维护记录", "当前为停机维护窗", metric="window", value="停机维护窗")])
     data["kb_adoption"]["rejected_precedent_evidence_ids"] = [ledger.items[-1].id]
+    result = validate(ledger, StructuredJudgment.from_dict(data))
+    assert {v.rule for v in result.violations} == {"gate3.action_scope"}
+    measured = EvidenceItem("E8", "表巡检", "10:02 orders 的死元组膨胀导致扫描耗时 8 秒",
+                            objects=("orders",), metric="elapsed_s", value=8, ts="10:02")
+    ledger = replace(ledger, items=(*ledger.items, measured))
+    data["root_cause"].update(title="orders 死元组膨胀", primary_object="orders", db_mechanism="膨胀导致扫描耗时",
+                              app_view="报表查询变慢", evidence_ids=["E8"],
+                              confirm_check={k: ["E8"] for k in data["root_cause"]["confirm_check"]})
+    data["actions"][0].update(kind="清理死元组", target="orders", evidence_ids=["E8"])
     assert validate(ledger, StructuredJudgment.from_dict(data)).ok
 
 

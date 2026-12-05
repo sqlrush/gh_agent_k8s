@@ -212,7 +212,12 @@ def test_parse_reloptions_handles_multiple_pairs():
 
 
 def test_autovacuum_expectation_distinguishes_global_guc_and_table_reloptions():
-    p = collector.collect_env_profile(_FakeRunner(_sample_rows()), _conn())
+    rows = _sample_rows()
+    missing = collector.collect_env_profile(_FakeRunner(rows), _conn())
+    assert all(t.source == "unavailable" and t.trigger_dead_tup is None for t in missing.expectations.autovacuum_triggers)
+    for row, estimate in zip(rows["env.top_tables"], ("2000000", "10000")):
+        row["est_rows"] = estimate
+    p = collector.collect_env_profile(_FakeRunner(rows), _conn())
     by_tbl = {t.table: t for t in p.expectations.autovacuum_triggers}
     orders = by_tbl["app.orders"]
     assert orders.source == "global_guc" and orders.trigger_dead_tup == 400050 and orders.enabled is True
@@ -243,7 +248,7 @@ def test_like_prefix_btree_expectation_by_collate(collate, want):
 
 def test_lock_wait_behavior_and_capability_boundaries():
     p = collector.collect_env_profile(_FakeRunner(_sample_rows()), _conn())
-    assert "持锁空闲事务不会自动断开" in p.expectations.lock_wait_behavior
+    assert "建档连接" in p.expectations.lock_wait_behavior and "空闲事务超时已关闭" in p.expectations.lock_wait_behavior
     assert p.expectations.sort_spill_threshold_mb == 64.0
     assert p.expectations.conn_queue_threshold == 200
     assert "wdr_window_compare" in p.expectations.can_answer
@@ -261,9 +266,21 @@ def test_idle_holder_configuration_does_not_predict_waiter_lifetime(session_limi
     behavior = expectations.derive_expectations(
         schema.VersionLayer(), params, schema.ConfigLayer(), schema.MonitorLayer()
     ).lock_wait_behavior
-    assert "持锁空闲事务不会自动断开" in behavior
+    assert "建档连接" in behavior and "空闲事务超时已关闭" in behavior
+    assert "业务连接" in behavior and "持锁空闲事务不会自动断开" not in behavior
     assert "锁等待上限 1.8s" in behavior and "单句超时 6s" in behavior
     assert "等待者会持续挂起" not in behavior
+
+
+def test_login_profile_and_cached_status_use_recorded_connection_settings():
+    stale = schema.BehaviorExpectation(lock_wait_behavior="旧档预计等待者还会等 700 秒")
+    for data, expected in (({"lockwait_timeout": "8500ms", "session_timeout": "17s"}, True), ({}, False)):
+        profile = schema.EnvProfile(param_layer=schema.ParamLayer(groups={"timeout": data}), expectations=stale)
+        for from_cache in (True, False):
+            text = parsers.format_login_summary(profile, from_cache=from_cache)
+            assert "700 秒" not in text
+            assert ("建档连接" in text and "锁等待上限 8.5s" in text and "session_timeout=17s" in text) == expected
+            assert ("业务连接" in text) == expected
 
 
 def test_standby_and_disabled_wdr_update_cannot_answer():
@@ -320,7 +337,7 @@ def test_build_or_reuse_profile_caches_and_refreshes_on_fingerprint_change(tmp_p
 
     r2 = _FakeRunner(_sample_rows(guc_md5="md5_v1"))
     p2, reused2 = collector.build_or_reuse_profile(r2, c)
-    assert reused2 is True and p2 == p1 and r2.calls == ["env.fingerprint"]
+    assert reused2 is True and p2 == p1 and sorted(r2.calls) == ["env.fingerprint", "env.top_tables"]
 
     r3 = _FakeRunner(_sample_rows(guc_md5="md5_v2"))
     p3, reused3 = collector.build_or_reuse_profile(r3, c)
@@ -329,6 +346,28 @@ def test_build_or_reuse_profile_caches_and_refreshes_on_fingerprint_change(tmp_p
     r4 = _FakeRunner(_sample_rows(guc_md5="md5_v2"))
     _, reused4 = collector.build_or_reuse_profile(r4, c, force_refresh=True)
     assert reused4 is False and len(r4.calls) >= 14
+
+
+def test_business_table_options_are_refreshed_even_with_unchanged_postgres_fingerprint(tmp_path, monkeypatch):
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path))
+    monkeypatch.setenv("GSDB_KB_DIR", str(tmp_path / "no-kb"))
+    conn = _conn()
+    rows = _sample_rows()
+    table = rows["env.top_tables"][0]
+    table.update(est_rows=100, reloptions="autovacuum_vacuum_threshold=31")
+    first, _ = collector.build_or_reuse_profile(_FakeRunner(rows), conn)
+    assert first.expectations.autovacuum_triggers[0].trigger_dead_tup == 51
+    table["reloptions"] = "autovacuum_vacuum_threshold=43210"
+    updated, reused = collector.build_or_reuse_profile(_FakeRunner(rows), conn)
+    assert not reused and updated.built_at == first.built_at
+    assert updated.expectations.autovacuum_triggers[0].trigger_dead_tup == 43230
+    assert collector.build_or_reuse_profile(_FakeRunner(rows), conn) == (updated, True)
+
+    failed = _FakeRunner(rows, fail={"env.top_tables": OSError("业务库不可用")})
+    degraded, _ = collector.build_or_reuse_profile(failed, conn)
+    assert not degraded.config_layer.top_tables and not degraded.expectations.autovacuum_triggers
+    assert any(item.startswith("env.top_tables:") for item in degraded.monitor_layer.skipped_items)
+    assert store.load_profile(degraded.instance_key) == degraded
 
 
 def test_kb_context_matches_profile_rules_and_defects(tmp_path, monkeypatch):

@@ -76,7 +76,12 @@ def test_supported_single_and_independent_second_cause(ledger, judgment):
         "app_view": "查询变慢", "db_mechanism": "查询全表扫描", "impact": "耗时 13 秒",
         "evidence_ids": ["E8"], "confirm_check": {k: ["E8"] for k in CHECKS},
     })
-    assert check(replace(ledger, items=ledger.items + (second,)), judgment).ok
+    ledger = replace(ledger, items=ledger.items + (second,))
+    assert not check(ledger, judgment).ok
+    judgment["actions"].append({**judgment["actions"][0], "root_cause_id": "R-scan", "target": "app.jobs",
+        "evidence_ids": ["E8"], "text": "复查 app.jobs 查询执行计划", "why": "跟踪扫描耗时",
+        "verify": "复查查询耗时", "risk_reason": "复查仅采集查询计划"})
+    assert check(ledger, judgment).ok
 
 
 @pytest.mark.parametrize("location,guess", [
@@ -139,7 +144,7 @@ def test_actions_bind_to_measured_root_and_are_complete(ledger, judgment, priori
         "缺理由": {"why": ""}, "缺验证": {"verify": ""}, "无代价": {"risk_reason": "", "risk": {}},
         "自动执行": {"manual": False},
     }[bad])
-    assert not check(ledger, judgment).ok
+    assert check(ledger, judgment).ok is (bad == "漏根因")
 
 
 @pytest.mark.parametrize("bad", ["数字", "时间单位", "解读", "假编号", "假排除依据", "空模板", "类型"])
@@ -225,6 +230,8 @@ def test_only_distinguishing_measurement_refutes_specific_precedent(ledger, judg
     ledger = case_ledger(ledger)
     judgment["actions"][0]["text"] = "由 DBA 终止阻塞会话"
     judgment["kb_adoption"].update(not_adopted_reason=reason, rejected_precedent_evidence_ids=[eid])
+    assert "gate3.action_approval" in {v.rule for v in check(ledger, judgment).violations}
+    judgment["actions"][0].update(kind="结束会话", executor="DBA", approval="需要且已取得")
     assert check(ledger, judgment).ok == allowed
 
 
@@ -511,8 +518,13 @@ def test_non_lock_cause_with_timed_measured_chain(ledger, judgment):
     judgment["root_causes"][0].update(title="日志盘刷写使提交超时", primary_object="app.queue",
         impact="提交超时", app_view="写入请求超时", db_mechanism="提交同步刷写日志", evidence_ids=["E10"],
         confirm_check={k: ["E10"] for k in CHECKS})
+    action = {**judgment["actions"][0], "target": "app.queue", "text": "复查 app.queue 提交耗时",
+              "evidence_ids": ["E10"], "why": "观察日志刷写耗时", "verify": "复核提交采样"}
     judgment["actions"] = []
-    assert check(replace(ledger, items=(ev,)), judgment).ok
+    ledger = replace(ledger, items=(ev,))
+    assert "gate3.empty_text" in {v.rule for v in check(ledger, judgment).violations}
+    judgment["actions"] = [action]
+    assert check(ledger, judgment).ok
 
 
 @pytest.mark.parametrize("bad", ["行数", "先例说明", "反向状态"])
@@ -546,7 +558,10 @@ def test_affirmative_rule_with_negative_outcome_does_not_prohibit_its_action(led
     rule = {"id": RULE, "severity": "error", "rule": "关闭空闲连接不影响已提交事务"}
     judgment["kb_adoption"]["adopted_rule_ids"] = [RULE]
     judgment["actions"][0]["text"] = "关闭空闲连接"
-    assert check(replace(ledger, kb_hits={"rules": [rule]}), judgment).ok
+    ledger = replace(ledger, kb_hits={"rules": [rule]})
+    assert "gate3.action_approval" in {v.rule for v in check(ledger, judgment).violations}
+    judgment["actions"][0].update(kind="结束会话", executor="DBA", approval="需要且已取得")
+    assert check(ledger, judgment).ok
 
 
 @pytest.mark.parametrize("field", ["why", "verify", "rollback"])
@@ -587,7 +602,10 @@ def test_required_operation_is_used_by_the_recommendation(ledger, judgment, advi
     rule = {"id": RULE, "severity": "error", "rule": "必须先由应用回收持锁连接"}
     judgment["actions"][0]["text"] = advice
     judgment["kb_adoption"]["adopted_rule_ids"] = [RULE]
-    assert check(replace(ledger, kb_hits={"rules": [rule]}), judgment).ok is allowed
+    ledger = replace(ledger, kb_hits={"rules": [rule]})
+    assert "gate4.rule_not_followed" in {v.rule for v in check(ledger, judgment).violations}
+    judgment["actions"][0].update(kind="应用侧处理", executor="应用侧", approval="不需要")
+    assert check(ledger, judgment).ok is allowed
 
 
 def test_statement_runtime_is_not_lock_wait_duration(ledger, judgment):

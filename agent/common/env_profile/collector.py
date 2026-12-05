@@ -218,6 +218,17 @@ def collect_env_profile(
     )
 
 
+def _refresh_business_tables(cached: EnvProfile, tables: SafeResult) -> EnvProfile:
+    """保留实例级档案的原始有效期，按业务库本次采样重算表级预期。"""
+    config = replace(cached.config_layer, top_tables=parsers.parse_top_tables(tables))
+    expectations = derive_expectations(cached.version_layer, cached.param_layer, config, cached.monitor_layer)
+    skipped = tuple(item for item in cached.monitor_layer.skipped_items if not item.startswith("env.top_tables:"))
+    if not tables.ok:
+        skipped += ("env.top_tables:" + (tables.reason or "采集失败"),)
+    monitor = replace(cached.monitor_layer, skipped_items=skipped)
+    return replace(cached, config_layer=config, expectations=expectations, monitor_layer=monitor)
+
+
 def build_or_reuse_profile(
     runner: Any,
     conn: Connection,
@@ -230,19 +241,22 @@ def build_or_reuse_profile(
     deadline = time.monotonic() + max(0.0, timeout_s)
     key = store.instance_key_for(conn)
     cached = None if force_refresh else store.load_profile(key)
-    probe, _ = _run_concurrent(
-        {"env.fingerprint": lambda: safe_run(runner, "env.fingerprint")},
-        max_workers=1, timeout_s=deadline - time.monotonic(),
-    )
+    tasks = {"env.fingerprint": lambda: safe_run(runner, "env.fingerprint")}
+    target = conn.route_db or conn.database or "postgres"
+    if cached is not None and target != "postgres":
+        tasks["env.top_tables"] = lambda: safe_run(runner, "env.top_tables", {"limit": 20})
+    probe, _ = _run_concurrent(tasks, max_workers=max_workers, timeout_s=deadline - time.monotonic())
     fp_res = probe["env.fingerprint"]
     live_fp = parsers.parse_fingerprint(fp_res)
-    if not force_refresh and not fp_res.ok and cached is not None:
-        tag = "（指纹未校验）"
-        summary = cached.summary_line if tag in cached.summary_line else (cached.summary_line + tag)
-        return replace(cached, summary_line=summary), True
-    if not force_refresh and store.fingerprint_matches(cached, live_fp):
-        assert cached is not None
-        return cached, True
+    if cached is not None and (not fp_res.ok or store.fingerprint_matches(cached, live_fp)):
+        updated = _refresh_business_tables(cached, probe["env.top_tables"]) if "env.top_tables" in probe else cached
+        if updated != cached:
+            store.save_profile(updated)
+        if not fp_res.ok:
+            tag = "（指纹未校验）"
+            summary = updated.summary_line if tag in updated.summary_line else updated.summary_line + tag
+            return replace(updated, summary_line=summary), True
+        return updated, updated == cached
     profile = collect_env_profile(
         runner, conn, fingerprint=live_fp, fp_res=fp_res,
         timeout_s=max(0.0, deadline - time.monotonic()), max_workers=max_workers,

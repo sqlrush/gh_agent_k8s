@@ -156,6 +156,7 @@ class Options:
     stmt_rows_capped: bool = False   # 语句级合计只算了取回的那一批(取满了,实际可能更多)
     spill_champ: tuple = ()
     sql_texts: dict = field(default_factory=dict)   # sql_id → 全文,采集中累积
+    focus: str = ""
 
 
 @dataclass

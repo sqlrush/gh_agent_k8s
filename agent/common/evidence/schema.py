@@ -16,6 +16,11 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 VALID_STATUSES = ("confirmed", "inconclusive", "db_normal", "healthy", "issues_found")
 VALID_PRIORITIES = ("P0", "P1", "P2", "INFO")
 VALID_OWNERS = ("app", "ops", "dba", "both")
+UNKNOWN_ACTION_FIELD = "未知"
+ACTION_KINDS = ("应用侧处理", "结束会话", "收集统计信息", "建索引", "改语句", "调参数", "加监控",
+                "复查观察", "合并小事务", "清理死元组", UNKNOWN_ACTION_FIELD)
+ACTION_EXECUTORS = ("应用侧", "DBA", UNKNOWN_ACTION_FIELD)
+ACTION_APPROVALS = ("不需要", "需要且已取得", "需要且待审批", "已被驳回", UNKNOWN_ACTION_FIELD)
 
 
 def _str_tuple(raw: Any) -> Tuple[str, ...]:
@@ -298,6 +303,15 @@ class ActionItem:
     role: str = ""
     why: str = ""
     risk_reason: str = ""
+    kind: str = UNKNOWN_ACTION_FIELD
+    executor: str = UNKNOWN_ACTION_FIELD
+    approval: str = UNKNOWN_ACTION_FIELD
+
+    def __post_init__(self):
+        for name, valid in (("kind", ACTION_KINDS), ("executor", ACTION_EXECUTORS), ("approval", ACTION_APPROVALS)):
+            raw = getattr(self, name)
+            value = raw.strip() if isinstance(raw, str) else ""
+            object.__setattr__(self, name, value if value in valid else UNKNOWN_ACTION_FIELD)
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -312,6 +326,9 @@ class ActionItem:
             "risk": self.risk.to_dict() if self.risk else None,
             "rollback": self.rollback,
             "verify": self.verify,
+            "kind": self.kind,
+            "executor": self.executor,
+            "approval": self.approval,
         }
         if self.root_cause_id:
             out["root_cause_id"] = self.root_cause_id
@@ -326,8 +343,8 @@ class ActionItem:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ActionItem":
         return cls(
-            priority=str(data.get("priority") or "P2").strip().upper(),
-            owner=str(data.get("owner") or "app").strip().lower(),
+            priority=str(data.get("priority") or "").strip().upper(),
+            owner=str(data.get("owner") or "").strip().lower(),
             text=str(data.get("text") or "").strip(),
             evidence_ids=_str_tuple(data.get("evidence_ids")),
             target=str(data.get("target") or "").strip(),
@@ -343,6 +360,9 @@ class ActionItem:
             role=str(data.get("role") or "").strip(),
             why=str(data.get("why") or "").strip(),
             risk_reason=str(data.get("risk_reason") or "").strip(),
+            kind=data.get("kind"),
+            executor=data.get("executor"),
+            approval=data.get("approval"),
         )
 
 

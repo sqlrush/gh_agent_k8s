@@ -102,70 +102,55 @@ def _as_float_opt(raw: str, default: float) -> float:
         return default
 
 
-def _resolve_table_autovac(tbl: Dict[str, object], params: ParamLayer, global_enabled: bool,
-                           global_thresh: int, global_scale: float) -> Optional[AutovacuumExpectation]:
+def _resolve_table_autovac(tbl: Dict[str, object], params: ParamLayer,
+                           global_enabled: Optional[bool]) -> Optional[AutovacuumExpectation]:
     schema = str(tbl.get("schema") or tbl.get("schema_name") or "").strip()
     name = str(tbl.get("table") or tbl.get("table_name") or "").strip()
     if not name:
         return None
-    fq = "%s.%s" % (schema, name) if schema else name
-    raw_rows = tbl["est_rows"] if "est_rows" in tbl else tbl.get("n_live_tup", 0)
-    rel_rows = max(0, _as_int_opt(str(raw_rows), 0))
+    fq = f"{schema}.{name}" if schema else name
+    rows = _as_int_opt(tbl.get("est_rows"), -1)
     opts = parse_reloptions(str(tbl.get("reloptions") or ""))
-    if opts.get("storage_type", "").lower() == "ustore":
-        return AutovacuumExpectation(table=fq, live_tup=rel_rows, threshold=0, scale=0.0,
-                                     trigger_dead_tup=0, source="ustore_skip", enabled=False)
-    raw_t, raw_s = opts.get("autovacuum_vacuum_threshold", ""), opts.get("autovacuum_vacuum_scale_factor", "")
-    t_val = _as_int_opt(raw_t, -1) if raw_t else -1
-    s_val = _as_float_opt(raw_s, -1.0) if raw_s else -1.0
-    t_known = (t_val >= 0) or bool(params.get("autovacuum_vacuum_threshold"))
-    s_known = (s_val >= 0.0) or bool(params.get("autovacuum_vacuum_scale_factor"))
-    tbl_enabled = _as_bool_opt(opts.get("autovacuum_enabled", ""), global_enabled)
-    enabled = bool(global_enabled and tbl_enabled)
-    if "autovacuum_enabled" in opts and not tbl_enabled:
-        return AutovacuumExpectation(table=fq, live_tup=rel_rows, threshold=0, scale=0.0,
-                                     trigger_dead_tup=0, source="table_reloptions", enabled=False)
-    if not (t_known and s_known):
-        return AutovacuumExpectation(table=fq, live_tup=rel_rows, threshold=0, scale=0.0,
-                                     trigger_dead_tup=0, source="unavailable", enabled=enabled)
-    thresh = global_thresh if t_val < 0 else t_val
-    scale = global_scale if s_val < 0.0 else s_val
-    has_override = ("autovacuum_enabled" in opts) or (t_val >= 0) or (s_val >= 0.0)
+    threshold_key, scale_key = "autovacuum_vacuum_threshold", "autovacuum_vacuum_scale_factor"
+    table_threshold = _as_int_opt(opts.get(threshold_key), -1)
+    table_scale = _as_float_opt(opts.get(scale_key), -1.0)
+    threshold = table_threshold if table_threshold >= 0 else _as_int_opt(params.get(threshold_key), -1)
+    scale = table_scale if table_scale >= 0 else _as_float_opt(params.get(scale_key), -1.0)
+    table_off = not _as_bool_opt(opts.get("autovacuum_enabled", ""), True)
+    ustore = opts.get("storage_type", "").lower() == "ustore"
+    enabled = False if table_off or ustore else global_enabled
+    overridden = table_threshold >= 0 or table_scale >= 0 or "autovacuum_enabled" in opts
+    source = "table_reloptions" if overridden else "global_guc"
+    trigger = None
+    if ustore:
+        source = "ustore_skip"
+    elif enabled is not False:
+        if rows < 0 or threshold < 0 or scale < 0:
+            source = "unavailable"
+        else:
+            trigger = int(threshold + scale * rows)
     return AutovacuumExpectation(
-        table=fq, live_tup=rel_rows, threshold=thresh, scale=scale,
-        trigger_dead_tup=int(thresh + scale * rel_rows),
-        source="table_reloptions" if has_override else "global_guc", enabled=enabled,
+        table=fq, live_tup=rows if rows >= 0 else None,
+        threshold=threshold if threshold >= 0 else None, scale=scale if scale >= 0 else None,
+        trigger_dead_tup=trigger, source=source, enabled=enabled,
     )
 
 
 def _derive_autovacuum(params: ParamLayer, config: ConfigLayer) -> Tuple[AutovacuumExpectation, ...]:
-    has_guc = bool(params.groups.get("autovacuum")) or any(
-        params.get(k) for k in ("autovacuum", "autovacuum_vacuum_threshold", "autovacuum_vacuum_scale_factor")
-    )
-    if not has_guc:
-        return tuple(
-            AutovacuumExpectation(
-                table=("%s.%s" % (str(t.get("schema") or t.get("schema_name") or "").strip(),
-                                  str(t.get("table") or t.get("table_name") or "").strip())).strip("."),
-                live_tup=max(0, _as_int_opt(t.get("est_rows", t.get("n_live_tup", 0)), 0)),
-                threshold=0, scale=0.0, trigger_dead_tup=0, source="unavailable", enabled=False,
-            )
-            for t in config.top_tables if str(t.get("table") or t.get("table_name") or "").strip()
-        )
-    global_enabled = _as_bool_opt(params.get("autovacuum", "on"), True)
-    if str(params.get("autovacuum_mode", "") or "").strip().lower() in ("analyze", "none"):
-        global_enabled = False
+    raw = params.get("autovacuum")
+    enabled = _as_bool_opt(raw, False) if raw else None
+    if str(params.get("autovacuum_mode") or "").strip().lower() in ("analyze", "none"):
+        enabled = False
     if params.get("track_counts") and not _as_bool_opt(params.get("track_counts"), True):
-        global_enabled = False
-    global_thresh = _as_int_opt(params.get("autovacuum_vacuum_threshold", "50"), 50)
-    global_scale = _as_float_opt(params.get("autovacuum_vacuum_scale_factor", "0.2"), 0.2)
+        enabled = False
     return tuple(
         exp for tbl in config.top_tables
-        if (exp := _resolve_table_autovac(tbl, params, global_enabled, global_thresh, global_scale)) is not None
+        if (exp := _resolve_table_autovac(tbl, params, enabled)) is not None
     )
 
 
-def _derive_lock_wait_behavior(params: ParamLayer) -> str:
+def sampled_timeouts(params: ParamLayer) -> str:
+    """只解释建档连接实际返回的超时参数。其他连接可以采用不同设置。"""
     lock_s = parse_timeout_sec(params.get("lockwait_timeout"), "ms")
     upd_s = parse_timeout_sec(params.get("update_lockwait_timeout"), "ms")
     idle_s = parse_timeout_sec(params.get("idle_in_transaction_session_timeout"), "ms")
@@ -177,18 +162,14 @@ def _derive_lock_wait_behavior(params: ParamLayer) -> str:
     if upd_s is not None and upd_s != lock_s:
         parts.append(f"行更新等锁 {upd_s:.15g}s" if upd_s > 0 else "无行更新等锁超时")
     if idle_s is not None:
-        if idle_s <= 0:
-            if sess_s is not None and sess_s > 0:
-                parts.append(f"无空闲事务超时，但 session_timeout={sess_s:.15g}s 会主动断开空闲会话（含持锁空闲事务）")
-            else:
-                parts.append("空闲事务超时已关闭，仅按这项设置，持锁空闲事务不会自动断开")
-        else:
-            parts.append(f"空闲事务 {idle_s:.15g}s 自动断开")
-    elif sess_s is not None and sess_s > 0:
-        parts.append(f"空闲会话 {sess_s:.15g}s 自动断开(session_timeout)")
-    if stmt_s is not None and stmt_s > 0:
-        parts.append(f"单句超时 {stmt_s:.15g}s")
-    return "、".join(parts)
+        parts.append(f"空闲事务超时 {idle_s:.15g}s" if idle_s > 0 else "空闲事务超时已关闭")
+    if sess_s is not None:
+        parts.append(f"session_timeout={sess_s:.15g}s")
+    if stmt_s is not None:
+        parts.append(f"单句超时 {stmt_s:.15g}s" if stmt_s > 0 else "单句超时已关闭")
+    if not parts:
+        return ""
+    return "建档连接的超时配置：" + "、".join(parts) + "。其他业务连接的生效值须独立采样，不能据此推算请求会等待多久或何时断开。"
 
 
 def _derive_like_btree(version: VersionLayer, params: ParamLayer) -> Tuple[Optional[bool], str]:
@@ -264,7 +245,7 @@ def derive_expectations(
     triggers = _derive_autovacuum(params, config)
     work_mem_mb = parse_memory_mb(params.get("work_mem"), default_unit="kB")
     max_conn = _derive_conn_threshold(params)
-    lock_beh = _derive_lock_wait_behavior(params)
+    lock_beh = sampled_timeouts(params)
     like_ok, lc_collate = _derive_like_btree(version, params)
     can_ans, cannot_ans = _derive_capabilities_boundary(version, params, config, monitor)
     return BehaviorExpectation(

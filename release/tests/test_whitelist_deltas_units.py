@@ -31,9 +31,12 @@ def test_each_delta_file_is_read_in_order_and_the_newest_bodies_match_the_full_s
     for name, md5 in d1201["changed"].items():
         assert md5 == full[name].md5, "20261201 增量导完后的正文应与全量一致:%s" % name
     last = deltas[-1]
-    # v1.6.0 增量 20261204:集中新增 20 条只读白名单(16 postgres + 4 appbusiness)，同时更新两条历史计划查询
+    # v1.6.0 增量 20261204:集中新增 20 条只读白名单(16 postgres + 4 appbusiness)，更新两条历史计划查询和三条 Top SQL 查询
     assert last["file"] == "scripts-delta-20261204.sql"
-    assert len(last["added"]) == 20 and set(last["changed"]) == {"explain.plan_from_history", "wdr.plan_in_window"}
+    assert len(last["added"]) == 20
+    assert set(last["changed"]) == {
+        "explain.plan_from_history", "topsql.snap_statement", "topsql.top_sql", "wdr.plan_in_window", "wdr.top_sql",
+    }
     for name, md5 in {**last["added"], **last["changed"]}.items():
         assert md5 == full[name].md5, "最新一份增量新增的正文就是全量里的正文:%s" % name
     d1111 = next(d for d in deltas if d["file"] == "scripts-delta-20261111.sql")

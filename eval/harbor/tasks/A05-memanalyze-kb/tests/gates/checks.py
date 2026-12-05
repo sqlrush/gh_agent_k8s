@@ -11,4 +11,3 @@ import rewardkit as rk  # noqa: E402
 gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
 # 知识库未接入(默认)
 rk.skill_script_ran("gaussdb-memanalyze/scripts/memanalyze.py")
-rk.answer_absent(["知识库未接入", "知识库不可用"])

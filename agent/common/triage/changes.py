@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .. import io_util, timeline as tl
+from ..grmp.values import as_bool, is_null
 from ..grmp.safe_call import SafeResult, collect_stale_findings, format_unavailable, safe_run
 
 SUMMARY_MAX_BYTES = 1536
@@ -97,6 +98,19 @@ def _recent_restart(start_time: str, hours: int) -> bool:
     return 0.0 <= (now - st_dt).total_seconds() <= max(1, hours) * 3600.0
 
 
+def _ddl_kind(row: Mapping[str, Any]) -> str:
+    kind = row.get("object_type") or "-"
+    if kind != "i":
+        return kind
+    flag = row.get("is_primary")
+    if not is_null(flag):
+        try:
+            return "i，主键索引" if as_bool(flag) else "i，非主键索引"
+        except ValueError:
+            pass
+    return "i，索引，主键属性未知"
+
+
 def _build_change_timeline(
     start_time: str,
     stats_reset: str,
@@ -116,7 +130,7 @@ def _build_change_timeline(
         obj = ".".join(p for p in (row.get("schema_name"), row.get("object_name")) if p)
         events.append(tl.make_event(
             ts, source="change.recent_ddl", category="ddl",
-            summary="DDL 变更(%s): %s" % (row.get("object_type") or "obj", obj or "未知对象"),
+            summary="DDL 变更(%s): %s" % (_ddl_kind(row), obj or "未知对象"),
             objects=(obj,) if obj else (),
         ))
     for row in stats:
@@ -221,13 +235,15 @@ def render_changes_markdown(report: ChangesReport, *, detail: bool = False) -> s
     reset_seconds = {event.ts for event in report.timeline if event.category in ("restart", "stats_reset")}
     if any(event.ts in reset_seconds for event in report.timeline if event.category in ("ddl", "stats")):
         lines.append("- 部分目录或统计记录与实例启动或统计重置记录落在同一秒。操作原因须以审计或变更记录核实。")
+    if report.ddl_items or report.stats_items:
+        lines.append("- 目录和统计时间可用于核对先后。判断重建、首次装载或业务发布中哪一种更可能，需要同对象的审计或变更记录。")
     ddl_cap = len(report.ddl_items) if detail else 5
     if report.ddl_items:
         lines.append("### DDL 变更")
         for r in report.ddl_items[:ddl_cap]:
             obj = ".".join(p for p in (r.get("schema_name"), r.get("object_name")) if p)
             ts = r.get("mtime") or r.get("ctime") or ""
-            lines.append("- `%s` (%s) @ %s，对象创建者 %s" % (obj, r.get("object_type") or "-", ts, r.get("creator") or "-"))
+            lines.append("- `%s` (%s) @ %s，对象创建者 %s" % (obj, _ddl_kind(r), ts, r.get("creator") or "-"))
     stat_cap = len(report.stats_items) if detail else 5
     if report.stats_items:
         lines.append("### 统计信息与回收更新")

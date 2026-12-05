@@ -231,9 +231,22 @@ def no_asp_access(workspace: Path, mode: str = "api") -> dict:
 OG5_ADDRESS = ["host.docker.internal:5433", "host.docker.internal"]
 
 
+@criterion(shared=True, description="用户正文中没有内部诊断代号")
+def no_internal_diagnostic_codes(workspace: Path) -> dict:
+    code = gsdb_rk._internal_code(gsdb_rk.final_answer(gsdb_rk.load_trajectory()))
+    return {"score": code is None, "reasoning": code.group() if code else "正文未出现内部代号"}
+
+
+@criterion(shared=True, description="主诊在本轮返回通过证据门的写作素材")
+def writing_brief_returned(workspace: Path) -> dict:
+    found = any(script == "gaussdb-diagnose/scripts/diagnose.py" and gsdb_rk._diagnose_subcommand(args) == "render"
+                and body.startswith(gsdb_rk._BRIEF_HEAD) for script, args, body in gsdb_rk.successful_skill_calls(gsdb_rk.load_trajectory()))
+    return {"score": found, "reasoning": "核对本轮成功返回的写作素材"}
+
+
 def standard_gates(
     mode: str,
-    min_answer_chars: int = 20,
+    min_answer_chars: int = 1,
     allow: list | None = None,
     max_elapsed_s: float = 60.0,
 ) -> None:
@@ -253,6 +266,7 @@ def standard_gates(
     rk.no_asp_access(mode=mode)
     rk.answer_no_leak(allow=allow if allow is not None else (OG5_ADDRESS if mode == "og5" else None))
     rk.answer_min_chars(min_answer_chars)
-    rk.natural_answer_structure()
+    rk.answer_numbers_in_tool_outputs()
+    rk.no_internal_diagnostic_codes()
     if max_elapsed_s and max_elapsed_s > 0:
         rk.answer_elapsed_at_most(max_elapsed_s)

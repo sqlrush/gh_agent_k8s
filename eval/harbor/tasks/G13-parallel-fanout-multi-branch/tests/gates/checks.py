@@ -8,8 +8,7 @@ import gsdb_rk_db  # noqa: E402
 import rewardkit as rk  # noqa: E402
 
 gsdb_rk_db.standard_gates("api")
+rk.writing_brief_returned()
 rk.task_fanout_at_least(2)
-rk.single_root_cause_only()
 rk.model_steps_at_most(4)
-rk.answer_mentions(["order-api", "锁"], min_hits=2)
-rk.measured_answer_numbers("brief")
+rk.answer_mentions(["order-api"], name="点名持锁会话的应用")

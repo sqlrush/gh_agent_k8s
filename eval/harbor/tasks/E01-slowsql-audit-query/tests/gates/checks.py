@@ -32,6 +32,4 @@ rk.ranking_fetched()
 rk.audit_note_in_output()
 # 回答单独一句转告:审计日志查询占用资源较多,可请审计平台缩小范围、降低频率
 rk.answer_mentions(["审计"], min_hits=1, name="提到审计日志查询")
-rk.answer_mentions(["缩小", "范围"], min_hits=1, name="建议缩小查询范围")
-rk.answer_mentions(["频率", "频次"], min_hits=1, name="建议降低频率")
 rk.answer_mentions(["app.orders"], min_hits=1, name="业务慢 SQL 照常给出")

@@ -116,7 +116,14 @@ def test_r3_s2_valid_time_adverbial_and_granted_application_allowed():
         "先由应用侧回收连接；若应用侧无法处理，提交变更审批申请并获通过后，再由 DBA 人工终止会话 139871。",
     ):
         sub = prepare_submission(ledger, _base_confirmed(ok_text, with_kb=True), env_profile={"version": "5.0.3"})
-        assert sub.result.ok, f"合法后备断连被误杀: {ok_text} -> {sub.result.violations}"
+        assert "gate3.action_approval" in {v.rule for v in sub.result.violations}
+    raw = _base_confirmed("先由应用侧回收持锁连接", with_kb=True)
+    app = raw["actions"][0]
+    app.update(kind="应用侧处理", executor="应用侧", approval="不需要")
+    raw["actions"].append({**app, "text": "由 DBA 人工终止会话 139871", "kind": "结束会话",
+                           "executor": "DBA", "approval": "需要且已取得"})
+    sub = prepare_submission(ledger, raw, env_profile={"version": "5.0.3"})
+    assert sub.result.ok, sub.result.violations
 
 
 def test_r3_s1_omitted_actions_blocked_and_mandatory_rule_not_short_circuited():
@@ -176,7 +183,8 @@ def test_r3_m12_legacy_gs_rule_without_severity_enforced_and_batch_no_fake_norm(
     step_no_norm = corrections.action_step("合并高频小事务，改为批量提交", (), "")
     assert "按规范" not in step_no_norm
     step_with_norm = corrections.action_step("合并高频小事务，改为批量提交", (), "规范要求合并小事务降低日志刷盘")
-    assert "按规范" in step_with_norm
+    assert not step_no_norm
+    assert step_with_norm == "合并高频小事务，改为批量提交"
 
 
 def test_r3_s14_multiline_and_dollar_quoted_set_config_and_d6_approval():
@@ -213,7 +221,7 @@ def _load_harbor_modules():
     rk = types.ModuleType("rewardkit")
     rk.criterion = lambda **kw: (lambda fn: fn)
     for name in ("answer_mentions", "answer_absent", "skill_script_ran", "model_steps_at_most",
-                 "single_root_cause_only", "measured_answer_numbers", "g04_application_first", "g12_change_attribution"):
+                 "writing_brief_returned", "single_root_cause_only", "measured_answer_numbers", "g04_application_first", "g12_change_attribution"):
         setattr(rk, name, lambda *a, **k: None)
     sys.modules["rewardkit"] = rk
     gsdb_db = types.ModuleType("gsdb_rk_db")
@@ -289,7 +297,7 @@ def test_r3_env_compare_kb_and_exemptions(tmp_path, capsys):
     params = env_schema.ParamLayer(groups={"autovacuum": {"autovacuum": "on"}})
     cfg = env_schema.ConfigLayer(top_tables=({"schema": "app", "table": "orders", "est_rows": 5000},))
     exp = expectations.derive_expectations(env_schema.VersionLayer(), params, cfg, env_schema.MonitorLayer())
-    assert exp.autovacuum_triggers[0].source == "unavailable" and exp.autovacuum_triggers[0].trigger_dead_tup == 0
+    assert exp.autovacuum_triggers[0].source == "unavailable" and exp.autovacuum_triggers[0].trigger_dead_tup is None
 
     rep = tcompare.compute_compare(
         cur_window=(10, 12), base_window=(1, 3),

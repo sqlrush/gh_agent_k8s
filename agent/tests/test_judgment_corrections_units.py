@@ -9,6 +9,7 @@ import pytest
 
 from common.evidence import (ConclusionPack, EvidenceItem, EvidenceLedger, build_pack, prepare_submission,
                              render_writing_brief)
+from common.evidence.renderer import render_writing_views
 
 
 @pytest.fixture
@@ -39,7 +40,7 @@ def judgment():
 def material(ledger, raw, **kwargs):
     result = prepare_submission(ledger, raw, **kwargs)
     assert result.result.ok, result.result.violations
-    brief = render_writing_brief(ledger, result.judgment, corrections=result.corrections)
+    brief = render_writing_brief(ledger, result)
     positive, excluded = brief.split("### 正文禁提", 1)
     return result, positive, excluded
 
@@ -55,7 +56,8 @@ def test_claims_come_from_the_cited_rows_and_changes_survive_round_trip(ledger):
         assert fact in positive
     for wrong in ("800 秒", "约 21 秒", "灾备切换", "全量切换到异地", "3 秒"):
         assert wrong not in positive and wrong in excluded
-    assert result.judgment.actions[0].why and result.judgment.actions[0].verify
+    assert not result.judgment.actions[0].why and not result.judgment.actions[0].verify
+    assert result.judgment.actions[0].text == raw["actions"][0]["text"]
     pack = build_pack(ledger, positive, judgment=result.judgment, corrections=result.corrections)
     assert ConclusionPack.from_dict(pack.to_dict()).corrections == pack.corrections
     assert not ConclusionPack.from_dict({}).corrections
@@ -119,12 +121,16 @@ def test_writer_finishes_on_the_measured_clocks_and_keeps_action_ownership(ledge
     action["text"] = "由 DBA 断开根阻塞会话"
     raw["actions"].append({"root_cause_id": "RC1", "priority": "P1", "text":
         "修正应用事务边界，检查异常分支；由运维评估设置 idle_in_transaction_session_timeout。"})
+    assert not prepare_submission(ledger, raw).result.ok
+    action.update(kind="结束会话", target="pid=139871", executor="DBA", approval="需要且已取得")
+    raw["actions"][1].update(kind="应用侧处理", executor="应用侧", text="修正应用事务边界，检查异常分支。")
     for measured_wait in ("", "，锁等待耗时 4 秒"):
         direct = replace(observed, summary=observed.summary + measured_wait)
         sample = replace(ledger, items=(direct,) + ledger.items[1:])
         result, positive, excluded = material(sample, raw)
         first, second = result.judgment.actions
-        assert first.owner == "dba" and second.owner == "app" and "应用事务边界" in second.text
+        assert first.executor == "DBA" and second.executor == "应用侧"
+        assert first.owner == second.owner == "" and second.text == raw["actions"][1]["text"]
         assert "idle_in_transaction_session_timeout" not in positive and "36 秒" not in positive
         source = excluded.partition("### 写作要求")[-1]
         assert "事务已持续 35.1s，等待方语句最长已运行 33.1s" in source and "36 秒" not in source
@@ -155,7 +161,8 @@ def test_resolution_target_does_not_turn_a_prediction_into_a_measurement(ledger)
     raw = judgment()
     raw["actions"][0]["verify"] = "回收后等锁会话数回到 0，下单更新耗时估计能降到 1 毫秒以内"
     result, positive, excluded = material(ledger, raw)
-    assert "目标是等待会话数回到 0" in positive
+    assert result.judgment.actions[0].verify == ""
+    assert "等待会话数回到 0" not in positive and "回收后等锁会话数回到 0" in excluded
     assert "1 毫秒" not in positive and "1 毫秒" in excluded
     assert any(c.field == "actions[0].verify" and "1 毫秒" in c.original for c in result.corrections)
 
@@ -166,7 +173,8 @@ def test_only_an_independent_speculative_aside_is_removed_from_a_verified_action
     raw["actions"][0]["text"] = f"联系应用方确认 pid=139871 挂起的原因（{aside}），让应用尽快提交或回滚释放 app.orders 上的锁。"
     result, good, excluded = material(ledger, raw)
     assert aside not in good and aside in excluded
-    assert "提交或回滚持锁事务" in good
+    assert "让应用尽快提交或回滚" in good
+    assert "释放 app.orders 上的锁" not in good and "释放 app.orders 上的锁" in excluded
     assert any(c.field == "actions[0].text" and c.original == aside and not c.replacement
                and c.evidence_ids == ("E1", "E3") for c in result.corrections)
 
@@ -252,3 +260,272 @@ def test_missing_session_and_cross_instance_do_not_read_or_mutate_judgment(tmp_p
     monkeypatch.setattr("sys.stdin", io.StringIO("[{}]"))
     assert cli.main(["merge-branches", "--ledger", str(path), "--session", "synthetic"]) == 2
     assert "不同实例" in capsys.readouterr().err and load_ledger(str(path)).items == ledger.items
+
+
+def test_only_submitted_actions_and_traced_facts_reach_the_writer(ledger):
+    raw = judgment()
+    act = raw["actions"][0]
+    original = "请应用负责人回收对应的持锁连接。"
+    made_up = "仓库吞吐已经降到每秒 8765 笔。"
+    act.update(text=original + made_up, why="已迁移到异地机房", verify="只需 1 毫秒即可恢复",
+               risk_reason="已获停机审批", kb_conditions=["这次可免除备份"])
+    sub, positive, excluded = material(ledger, raw)
+    selected = sub.judgment.actions[0]
+    assert selected.text == original and selected.kb_conditions == ()
+    assert not any((selected.why, selected.verify, selected.risk_reason, selected.owner, selected.target))
+    assert original in positive and original not in excluded
+    for value in (made_up, act["why"], act["verify"], act["risk_reason"], *act["kb_conditions"]):
+        assert value not in positive and value in excluded
+    assert all(not note.replacement for note in sub.corrections if note.field.startswith("actions[0]."))
+
+
+def test_current_reference_controls_which_conditions_reach_the_writer(ledger):
+    from common.kb.catalog import Catalog, Entry
+
+    current = Entry("RB-LOCK-01", "runbook", "应用侧回收连接", "", "runbooks/lock.md",
+                    meta={"sections": {"处置前提": "先核对持锁对象"}})
+    ledger = replace(ledger, kb_hits={"runbooks": [{"id": current.id, "type": "runbook",
+                     "action_conditions": ["先取得停机窗口"]}]})
+    raw = judgment()
+    raw["actions"][0].update(kb_ref_id=current.id, kb_conditions=["先取得停机窗口", "先核对持锁对象"])
+    sub, positive, excluded = material(ledger, raw, catalog=Catalog((current,), ()))
+    assert sub.judgment.actions[0].kb_conditions == ("先核对持锁对象",)
+    assert "先取得停机窗口" not in positive and "先取得停机窗口" in excluded
+    assert "手册适用原文（RB-LOCK-01）：先核对持锁对象" in render_writing_views(ledger, sub)[1][0]
+
+
+@pytest.mark.parametrize("has_detail", [False, True])
+def test_writer_sections_preserve_only_the_selected_lock_facts(ledger, has_detail):
+    chain = replace(ledger.items[0], summary="持锁方 pid=139871 的事务已持续 22.9s，等待方语句最长已运行 20.9s，阻塞 app.orders")
+    detail = EvidenceItem("E6", "lockwait.details", "app.orders 锁模式为 ExclusiveLock，等待方实际等锁时长 3.7 秒",
+                          category="lockwait", objects=("app.orders", "139871"), metric="wait_seconds", value=3.7)
+    unrelated = {"ts": "08:09", "source": "change.ddl", "summary": "同表的另一项维护耗时 871 秒", "objects": ["app.orders"]}
+    sample = replace(ledger, items=(chain, *ledger.items[1:], detail), timeline=(unrelated,))
+    raw = judgment()
+    ids = ["E1", "E2"] + (["E6"] if has_detail else [])
+    raw["root_causes"][0]["evidence_ids"] = ids
+    raw["actions"][0].update(text="请应用负责人回收对应的持锁连接", why="回收后所有业务已恢复")
+    submission = prepare_submission(sample, raw)
+    assert submission.result.ok
+    full, sections = render_writing_views(sample, submission)
+    assert full == render_writing_brief(sample, submission) and all(sections)
+    assert full.index(sections[0]) < full.index("### 正文禁提") < full.index(sections[1])
+    trusted = "\n".join(sections)
+    assert "回收后所有业务已恢复" in full and "维护耗时 871 秒" in full
+    assert all(x not in trusted for x in ("回收后所有业务已恢复", "维护耗时 871 秒", "### 正文禁提", "行锁"))
+    assert all(x in trusted for x in ("22.9s", "20.9s", "等待方语句开始计时", "只约束等待方", "回收对应的持锁连接"))
+    assert ("ExclusiveLock" in trusted and "3.7 秒" in trusted) == has_detail
+    assert ("没有测得实际等锁时长" in trusted) == (not has_detail)
+    assert render_writing_views(replace(sample, ledger_id="other"), submission)[1] == []
+
+
+def test_kb_rule_and_rationale_share_the_two_writing_views(ledger):
+    from common.kb.catalog import Catalog, Entry
+
+    text = "应由应用侧优先回收连接"
+    reason = "连接池需同步清除失效连接。"
+    current = Entry("GS-POOL-001", "norm", "连接回收", "", "rules/pool.yaml", meta={"rule": text, "rationale": reason})
+    elsewhere = Entry("GS-POOL-002", "norm", "其他版本的回收策略", "", "rules/other.yaml",
+                      meta={"rule": "其他版本门槛为 761 秒", "versions": ["5.0.*"]})
+    sample = replace(ledger, kb_hits={"rules": [{"id": current.id, "title": current.title,
+                                                "rule": "旧投影要求停发结算批次"}]})
+    raw = judgment()
+    raw["actions"][0].update(kind="应用侧处理", executor="应用侧")
+    raw["kb_adoption"] = {"adopted_rule_ids": [current.id, elsewhere.id]}
+    submission = prepare_submission(sample, raw, catalog=Catalog((current, elsewhere), ()))
+    assert submission.result.ok
+    full, sections = render_writing_views(sample, submission)
+    assert all(value in sections[0] and value in full for value in (text, reason))
+    assert "旧投影要求停发结算批次" not in "\n".join(sections)
+    assert "761 秒" not in sections[0] and elsewhere.id not in sections[0]
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_case_history_does_not_supply_the_application_path_of_this_request(ledger, selected):
+    from common.kb.catalog import Catalog, Entry
+
+    path = "业务事务在等待库存回调时超时"
+    outcome = "当时连接池仍复用了已关闭的连接，触发重试。"
+    case = Entry("S2-20260101-DEMO-连接占用", "case", "写入阻塞", "", "cases/demo.md",
+                 meta={"conclusion": "已确认", "sections": {"现场": "app.orders 写入阻塞",
+                       "判断": path, "最终验证": outcome, "区分证据": "工作线程仍有心跳"}})
+    trace = EvidenceItem("E6", "branch:应用链路", f"app.orders 同一笔事务的链路实测：{path}。",
+                         objects=("app.orders", "139871"))
+    sample = replace(ledger, items=(*ledger.items, trace))
+    raw = judgment()
+    raw["kb_adoption"] = {"precedent_matched": True, "precedent_id": case.id}
+    if selected:
+        raw["root_causes"][0]["evidence_ids"].append(trace.id)
+    sub = prepare_submission(sample, raw, catalog=Catalog((case,), ()))
+    assert sub.result.ok, sub.result.violations
+    full, parts = render_writing_views(sample, sub)
+    trusted = "\n".join(parts)
+    assert path in full and (path in trusted) == selected
+    assert "工作线程仍有心跳" in full and "工作线程仍有心跳" not in trusted
+    assert any("共同" in line and "app.orders" in line for line in parts[0].splitlines())
+    assert any("旧案" in line and outcome in line for line in parts[0].splitlines())
+    assert case.id in trusted
+
+
+@pytest.mark.parametrize("metric", ["lockwait_timeout", "statement_timeout"])
+def test_configuration_values_keep_the_connection_that_sampled_them(ledger, metric):
+    chain = replace(ledger.items[0], summary=ledger.items[0].summary + "，等待会话 pid=615",
+                    objects=(*ledger.items[0].objects, "pid=615"))
+    profile = replace(ledger.items[1], metric=metric + "_seconds", objects=(metric,),
+                      summary=f"建档时 {metric} 为 1800 秒，这是配置上限")
+    direct = EvidenceItem("E6", "branch:会话参数", f"等待会话 pid=615 的 {metric} 生效值为 15 秒",
+                          category="configuration", metric=metric + "_seconds", value=15, objects=("pid=615", metric))
+    sample = replace(ledger, items=(chain, profile, *ledger.items[2:], direct))
+    for has_session_reading in (False, True):
+        raw = judgment()
+        ids = ["E1", "E2"] + (["E6"] if has_session_reading else [])
+        raw["root_causes"][0]["evidence_ids"] = raw["actions"][0]["evidence_ids"] = ids
+        sub = prepare_submission(sample, raw)
+        assert sub.result.ok, sub.result.violations
+        _, parts = render_writing_views(sample, sub)
+        profile_lines = [line for line in parts[0].splitlines() if "1800" in line]
+        assert len(profile_lines) == 2 and all("建档连接" in line for line in profile_lines)
+        assert "业务会话" in "\n".join(parts) and "生效值" in "\n".join(parts)
+        assert (direct.summary in parts[0]) == has_session_reading
+
+
+def test_render_requires_the_same_validated_ledger_even_when_an_audit_is_supplied(ledger):
+    raw = judgment()
+    sub, _, _ = material(ledger, raw)
+    other = replace(ledger, instance_key="other", items=())
+    assert "写作素材" not in render_writing_brief(other, sub)
+    raw["actions"][0].update(root_cause_id="RC9")
+    from common.evidence import StructuredJudgment
+    direct = render_writing_brief(ledger, StructuredJudgment.from_dict(raw), corrections=())
+    assert "写作素材" not in direct and raw["actions"][0]["text"] not in direct
+
+
+@pytest.mark.parametrize("status, section", [("inconclusive", "inconclusive"), ("db_normal", "db_normal"),
+                                            ("healthy", None)])
+def test_absent_optional_sections_do_not_assign_work_or_make_predictions(ledger, status, section):
+    sample = replace(ledger, items=())
+    sub, positive, _ = material(sample, {"status": status})
+    if section:
+        assert getattr(sub.judgment, section) is None
+    assert "请补充故障发生时" not in positive and "应用日志" not in positive
+    assert "连接池" not in positive and "### 建议要素" not in positive
+
+
+def test_old_pack_without_corrections_round_trips_and_new_anchors_use_measured_metrics(ledger):
+    raw = judgment()
+    raw["followups"] = [{"kind": "lockwait", "target": "139871", "baseline_metric": "吞吐",
+                         "baseline_value": 8765}]
+    sub, positive, _ = material(ledger, raw)
+    pack = build_pack(ledger, positive, judgment=sub.judgment, corrections=sub.corrections)
+    assert all(t.baseline_value != 8765 for t in pack.recheck_targets)
+    old = pack.to_dict()
+    old["corrections"] = None
+    for a in old["judgment"]["actions"]:
+        for field in ("kind", "approval", "executor"):
+            a.pop(field, None)
+    reread = ConclusionPack.from_dict(old)
+    assert not reread.corrections and reread.judgment.actions[0].approval == "未知"
+    assert reread.rendered_markdown == old["rendered_markdown"]
+
+
+def test_support_must_cover_each_confirmed_health_action(ledger):
+    raw = {"status": "issues_found", "health_issues": [
+        {"title": "持锁阻塞", "action": "复查 pid=139871", "evidence_ids": ["E1"]}]}
+    material(ledger, raw)
+    raw["health_issues"][0]["action"] = "重新收集统计信息"
+    sub = prepare_submission(ledger, raw)
+    assert not sub.result.ok and any(v.rule == "gate3.empty_text" for v in sub.result.violations)
+    raw["actions"] = [{"kind": "建索引", "text": "在 app.orders 创建索引", "evidence_ids": ["E1"]}]
+    assert not prepare_submission(ledger, raw).result.ok
+
+
+@pytest.mark.parametrize("extra", ["并重建应用缓存", "并向物流商下发发货单", "同时将批次拆开并退款"])
+def test_a_grounded_first_step_does_not_authorize_an_extra_operation(ledger, extra):
+    raw = judgment()
+    raw["actions"][0]["text"] = "请应用负责人回收持锁连接" + extra
+    sub = prepare_submission(ledger, raw)
+    assert not sub.result.ok and any(v.rule == "gate3.empty_text" for v in sub.result.violations)
+
+
+@pytest.mark.parametrize("text", [
+    "重新收集 app.orders 的统计信息来解除行锁。",
+    "检查持锁会话所在机架的接线端子。",
+    "请在低峰时人工调整兑付批次大小。",
+])
+def test_incident_evidence_does_not_support_unrelated_remedies(ledger, text):
+    raw = judgment()
+    raw["actions"][0]["text"] = text
+    result = prepare_submission(ledger, raw)
+    assert not result.result.ok
+    assert not render_writing_brief(ledger, result).startswith("【证据门校验通过")
+
+
+def test_inconclusive_step_can_use_the_actual_collection_gap_without_inventing_a_remedy(ledger):
+    sample = replace(ledger, items=(), skipped_items=("缺少昨晚的数据库日志",))
+    submitted = {"status": "inconclusive", "inconclusive": {
+        "missing_evidence": "缺少昨晚的数据库日志", "next_step": "请调取昨晚的数据库日志。"}}
+    _, positive, _ = material(sample, submitted)
+    assert "请调取昨晚的数据库日志。" in positive
+    assert "故障发生时同一对象" not in positive
+
+
+def test_supported_method_survives_an_unverified_benefit_without_being_rewritten():
+    from common.evidence.corrections import action_step
+    row = EvidenceItem("E1", "sqltune.plan", "app.payments 的统计信息陈旧，执行计划采用全表扫描",
+                       objects=("app.payments",), category="plan")
+    original = "对 app.payments 执行 ANALYZE 收集统计信息"
+    assert action_step(original + "以恢复索引扫描", [row], ()) == original
+
+
+def test_unrecognized_explicit_status_cannot_promote_a_candidate_to_confirmed(ledger):
+    raw = judgment()
+    raw["status"] = "还在核对"
+    sub = prepare_submission(ledger, raw)
+    assert sub.judgment.status == "inconclusive"
+    assert "已确证核心根因" not in render_writing_brief(ledger, sub)
+
+
+@pytest.mark.parametrize(("priority", "unused"), [("P0", "P1"), ("P1", "P0")])
+def test_writing_view_keeps_the_chosen_actor_approval_and_priority_together(ledger, priority, unused):
+    raw = judgment()
+    raw["actions"][0].update(priority=priority, kind="应用侧处理", executor="应用侧", target="pid=139871", approval="不需要")
+    result = prepare_submission(ledger, raw)
+    assert result.result.ok
+    _, (facts, instructions) = render_writing_views(ledger, result)
+    assert "执行人=应用侧 ｜ 目标对象=pid=139871 ｜ 审批状态=不需要" in facts
+    assert priority in instructions and unused not in instructions
+    assert "每项审批只适用于这一动作、执行人和目标" in instructions
+
+
+def test_writing_separates_idle_duration_and_trend_from_a_point_in_time(ledger):
+    selected = prepare_submission(ledger, judgment())
+    assert selected.result.ok
+    _, (_, instructions) = render_writing_views(ledger, selected)
+    assert "空闲时长从进入当前状态时算" in instructions
+    assert "另有时序样本才判断是否反复发生" in instructions
+
+
+@pytest.mark.parametrize(("asked", "plan_kind", "plan_text", "observed"), [
+    ("select amount from app.orders", "估算", "Sort  (cost=5..8)\n -> Seq Scan on orders  (cost=1..4)", "估算计划列有排序、顺序扫描"),
+    ("select amount from app.orders", "实际", "Seq Scan on orders  (cost=1..4) (actual time=1..2)", "实际执行计划列有顺序扫描"),
+    ("select amount from app.orders where id=32", "估算", "Seq Scan on orders  (cost=1..4)", ""),
+    ("select amount from app.orders", "估算", "Index Scan on orders\n Filter: (note = 'Seq Scan')", ""),
+])
+def test_degraded_result_keeps_only_plan_nodes_from_the_requested_statement(ledger, asked, plan_kind, plan_text, observed):
+    from common.evidence.renderer import render_degraded_inconclusive
+
+    sql = "select amount from app.orders"
+    evidence = EvidenceItem("E6", "sqltune.plan", f"本次语句 {sql}。{plan_kind}执行计划：{plan_text}。已核对索引目录：未查到索引",
+                            objects=("app.orders",), kind="measured", category="sql", metric="observed_plan")
+    question = f"下单更新卡住，另一个查询 `{asked}` 也很慢"
+    sample = replace(ledger, query_text=question, eval_window={}, items=ledger.items + (evidence,))
+    answer = render_degraded_inconclusive(sample)
+    assert "已取得 6 条实测记录" in answer
+    assert "当前阻塞采样" in answer
+    if observed:
+        assert "查询的" + observed in answer
+    else:
+        assert "计划列有" not in answer
+    assert answer.count("**下一步**") == 1
+    past = replace(sample, eval_window={"begin":"昨天","end":"昨晚"})
+    assert "计划列有" not in render_degraded_inconclusive(past)

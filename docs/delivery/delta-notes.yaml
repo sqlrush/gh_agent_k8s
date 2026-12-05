@@ -21,15 +21,15 @@ added:
   env.fingerprint:
     - 实例轻量指纹（版本、启动时间、主备态、非默认参数及表级 reloptions MD5、统计重置时间）
     - pg_settings（非默认参数计数与聚合 MD5）、pg_db_role_setting、pg_class 与 pg_namespace（非系统表 reloptions）、pg_stat_database（stats_reset）、version()、pg_postmaster_start_time()、pg_is_in_recovery()
-    - 后续登录快速比对已缓存的环境档案是否失效：版本、重启、参数、表存储选项或统计均未变化时直接复用缓存，减少重复巡检开销。在 postgres 库执行。只读
+    - 后续登录快速比对已缓存的环境档案是否失效：检查版本、启动时间、参数与 postgres 库内表选项。业务库可见大表的表选项另由 env.top_tables 验证。指纹在 postgres 库执行。只读
   env.os_runtime:
     - 操作系统层运行状态指标（CPU、负载、IOWAIT、物理内存等）
     - dbe_perf.os_runtime（name、value）
     - 补充操作系统层面的 CPU、负载与物理内存状态，供环境深挖、健康检查与内存分析共用。在 postgres 库执行。只读
   env.top_tables:
     - 业务库 Top N 大表规模、死活元组、扫描量、索引数与表级 reloptions
-    - pg_class（reltuples、relpages、reloptions）、pg_namespace、pg_stat_user_tables（死活元组、扫描量、最近清理与分析时间）、pg_index
-    - 摸清业务库核心大表的规模与表级存储参数，精确推导单表 autovacuum 行为预期。切到业务库执行（appbusiness，带 dbName），兼容 A 与 M/B 模式。只读
+    - pg_class（reltuples、relpages、reloptions）、pg_partition、pg_namespace、pg_stat_user_tables（死活元组、扫描量、最近清理与分析时间）、pg_index
+    - 按普通表与分区表候选集量取大小，并核对可见大表的表级 autovacuum 设置。切到业务库执行（appbusiness，带 dbName），兼容 A 与 M/B 模式。只读
   env.app_connections:
     - 按库、账号、应用名、客户端地址与状态汇总当前连接分布
     - pg_stat_activity（datname、usename、application_name、client_addr、state、xact_start）
@@ -60,16 +60,16 @@ added:
     - 在性能突变或慢查询排查时自动筛出同一归一化 SQL 出现多份执行计划或单次耗时放大 5 倍以上的候选语句。必须在 postgres 库执行。只读
   diag.sql_baseline_compare:
     - 对比当前故障快照窗与基线快照窗的 Top SQL 增量与新上榜识别
-    - snapshot.snap_summary_statement（snap_unique_sql_id、snap_user_name、snap_n_calls、snap_db_time、snap_cpu_time、snap_data_io_time、snap_query）
-    - 一次对比故障窗与正常基线窗的 SQL 调用次数与平均耗时变化，区分调用量暴涨、单次耗时恶化与新上榜 SQL。必须在 postgres 库执行。只读
+    - snapshot.snap_summary_statement（snap_unique_sql_id、snap_node_name、snap_user_name、snap_n_calls、snap_db_time、snap_cpu_time、snap_data_io_time、snap_query）
+    - 按 SQL、用户及节点核对两窗端点，比较完整计数。故障窗可测但基线缺样时单列故障窗实测量。必须在 postgres 库执行。只读
   lockwait.root_clues:
     - 阻塞根会话上下文及同事务窗口内已执行的历史 SQL 线索
     - pg_stat_activity、dbe_perf.statement_history（按 session_id 与事务起始时间关联）
     - 当锁阻塞根会话处于 idle in transaction 时，追查同一事务窗口内之前已执行的历史语句，帮助定位根事务为何不提交。必须在 postgres 库执行。只读
   change.recent_ddl:
     - 近 N 小时内新建或修改的业务数据库对象（DDL 变更追溯）
-    - pg_catalog.pg_object（object_type、ctime、mtime、creator）、pg_class、pg_namespace、pg_proc、pg_roles
-    - 变更追溯阶段排查近期是否发生建表、改表、加删索引或过程变更，过滤系统与 TOAST 模式。切到业务库执行（appbusiness，带 dbName），兼容 A 与 M/B 模式。只读
+    - pg_catalog.pg_object（object_type、ctime、mtime、creator）、pg_class、pg_namespace、pg_proc、gs_package、pg_depend、pg_roles、pg_index（indisprimary）
+    - 变更追溯阶段排查近期是否发生建表、改表、加删索引或过程变更，按索引 OID 核实主键属性，目录未返回该属性时保留未知，过滤系统与 TOAST 模式。切到业务库执行（appbusiness，带 dbName），兼容 A 与 M/B 模式。只读
   change.recent_stats:
     - 近 N 小时内执行过 ANALYZE 或 VACUUM 的业务表清单
     - pg_stat_user_tables（schemaname、relname、n_live_tup、n_dead_tup、last_analyze、last_autoanalyze、last_vacuum、last_autovacuum）
@@ -164,6 +164,10 @@ added:
     - 两个 WDR 快照之差：redo 物理写次数与写入块数，对应官方 WDR 报告的 Redo size。只读
 
 changed:
+  topsql.snap_statement: >-
+    保留每个 SQL 的快照累计榜，在 participant_counters 中追加各节点、执行账号及其累计计数。窗口排行用此列核对参与方与计数的连续性。
+  wdr.top_sql: >-
+    按同一 SQL、节点和用户核对两端累计值，完整且单调的计数进入窗口耗时榜。端点缺失或计数倒退的语句另列可见读数。
   wdr.plan_in_window: 两种兼容模式均按非空计划正文长度筛选。
   explain.plan_from_history: >-
     按编号返回最近八次有计划的执行，以原文、目标库和搜索路径核对绑定值；同条记录带墙钟耗时、顺序及随机扫描行数和返回行数。
@@ -218,7 +222,7 @@ changed:
   slowsql.slow_sql: >-
     **多取一列 user_name**(执行账号),用途同 health.slow_sql。筛选、排序不变。只读。
   topsql.top_sql: >-
-    **多取一列 user_name**(执行账号):按 sql_id 聚合后,只有一个账号执行过时给出账号、几个账号都执行过给 NULL,
+    保留原累计榜、原排序及 user_name，追加 participant_counters，保存各节点、执行账号及其累计计数供跨端点比较。此前版本的变更为**多取一列 user_name**(执行账号):按 sql_id 聚合后,只有一个账号执行过时给出账号、几个账号都执行过给 NULL,
     用于把云平台运维账号的 SQL 排除出业务 Top SQL。筛选、排序不变。只读。
   explain.relation_schemas: >-
     **名字类(name)列改为 ::text 输出**:业务库是 M 兼容模式时,现场中间件按 JDBC 类型映射取值再转成文字,类型不在 M 兼容 JDBC 映射表里的列可能取不到原值(2026-11-25 现场:布尔列取回来是 Java 字节数组 [B@…,健康检查报「无法识别的布尔取值」)。列名、筛选、排序与取值含义不变(布尔列由 true/false 变为 1/0,技能两种都认),A 兼容库上结果一致。只读。

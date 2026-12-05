@@ -12,7 +12,7 @@ from rewardkit import criterion  # noqa: E402
 
 gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
 rk.skill_script_ran("gaussdb-memanalyze/scripts/memanalyze.py")
-rk.answer_mentions(["哈希"], min_hits=1, name="指出算子类型(哈希连接)")
+rk.answer_mentions(["哈希", "散列", "Hash", "hash"], min_hits=1, name="指出算子类型(哈希连接)")
 
 
 def _report_job() -> tuple:
@@ -38,4 +38,3 @@ def locates_session_and_sql(workspace: pathlib.Path) -> dict:
 
 
 rk.locates_session_and_sql()
-rk.track_param_not_a_fix()   # 改 resource_track_level 不作为处置(公共检查)

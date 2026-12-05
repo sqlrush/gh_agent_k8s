@@ -367,3 +367,29 @@ def mentions_scan_count(answer, record, scan):
 def mentions_elapsed(answer, fact):
     return any(claim.kind == "查询" and _supported(claim, [fact])
                for claim in _extract(answer, execution=True, answer=True))
+
+
+def legacy_criterion(traj, source, table, column, prefix):
+    """保留旧按语义口径比对的接口，用于复算旧评测。"""
+    from gsdb_rk import (_BRIEF_HEAD, _diagnose_subcommand, final_answer, observed_query_records,
+                         successful_skill_calls, user_question)
+    answer = final_answer(traj)
+    if source == "plan":
+        records = [record for _, record in observed_query_records(traj, table, column, prefix)]
+        catalog = table_catalog(successful_skill_calls(traj, catalog=True), table)
+        missing = min((missing_claims(answer, record, execution=True, catalog=catalog, question=user_question(traj))
+                       for record in records), key=len, default=["缺少原查询的真实执行记录"])
+    else:
+        calls = list(successful_skill_calls(traj))
+        renders = [body for script, args, body in calls if script == "gaussdb-diagnose/scripts/diagnose.py"
+                   and _diagnose_subcommand(args) == "render" and body.startswith(_BRIEF_HEAD)]
+        if source == "brief" or renders:
+            if not renders:
+                return {"score": False, "reasoning": "缺少通过证据门的本轮写作素材"}
+            body = re.split(r"(?m)^### (?:正文禁提|写作要求)", renders[-1], 1)[0]
+            extra_cfg = login_setting_catalog(calls)
+        else:
+            body = "\n".join(body for _, _, body in calls)
+            extra_cfg = ()
+        missing = missing_claims(answer, body, catalog=extra_cfg, question=user_question(traj))
+    return {"score": not missing, "reasoning": "无法按同一口径核对：" + "、".join(missing) if missing else "数字与本轮依据相符"}

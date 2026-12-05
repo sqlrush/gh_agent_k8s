@@ -25,7 +25,7 @@ import json
 
 import aggregate
 import render
-from model import ENV_DIMS, HealthEvidence, dim_label
+from model import DIM_LOCKS, DIM_WIN_COVER, DIM_XACT, ENV_DIMS, HealthEvidence, dim_label
 from util import HINT_MARK
 
 from common import limits
@@ -146,6 +146,9 @@ def health_dict(ev: HealthEvidence, sub_results=()) -> dict:
     d["uncovered_capabilities"] = list(aggregate.NEEDS_TARGET)
     d["kb_refs"] = kb_section(ev.findings)[1]
     d["unavailable"] = _unavailable_dict(ev, sub_results)
+    idle = _idle_transaction_context(ev, sub_results)
+    if idle:
+        d["idle_transaction_context"] = idle
     return d
 
 
@@ -239,6 +242,51 @@ def _collection_notes(dims, sub_results) -> str:
     return "## Collection Notes\n\n" + "\n".join(lines or ["- 全部维度采集成功。"]) + "\n"
 
 
+def _idle_lock_coverage(ev, sub_results):
+    live = next((r for r in sub_results if r.skill == "gaussdb-lockwait"), None)
+    if live is None:
+        lines = ["未纳入同期锁采集，当前阻塞关系未知。"]
+    elif not live.ok:
+        lines = ["同期锁采集失败，当前阻塞关系未知。"]
+    elif not live.findings:
+        lines = ["同期锁采集已完成，汇总未报告同期阻塞关系。"]
+    else:
+        lines = ["同期锁采样的发现按各自会话和对象解释。与空闲事务的关联须核对会话标识。"]
+        lines.extend(f"{metric_text(f.metric)} {f.value}：{metric_text(f.evidence)}"
+                     for f in live.findings if f in ev.findings)
+    window = any(d.dimension == DIM_WIN_COVER for d in ev.dims)
+    history = next((d for d in ev.dims if window and d.dimension == DIM_LOCKS), None)
+    if history is None:
+        lines.append("未提供故障时段的锁样本，此前卡顿的根因尚待核实。请按实际发生时段核对等待方、持锁方和冲突对象。")
+    elif history.available:
+        lines.append("时段锁采样：" + metric_text(history.headline))
+    else:
+        lines.append("该时段的阻塞关系尚无法确认。" + (history.note or history.headline))
+    return lines
+
+
+def _idle_transaction_context(ev, sub_results):
+    idle = [f for f in ev.findings if f.dimension == DIM_XACT and f.code == "XACT_IDLE"]
+    if not idle:
+        return []
+    queries = {f"pid {row[0]} {row[2]}": str(row[4]) for d in ev.dims if d.dimension == DIM_XACT and d.available
+               for row in d.rows if len(row) >= 5 and row[2] == "idle in transaction"}
+    lines = []
+    for finding in idle:
+        line = f"{finding.metric}，从进入空闲状态至采样经过 {finding.value}。"
+        query = queries.get(finding.metric)
+        if query:
+            label = "最后语句可见片段（已截断）" if query.endswith("…") else "最后可见语句"
+            line += f"{label}：{query}"
+        lines.append(line)
+    lines.extend(_idle_lock_coverage(ev, sub_results))
+    lines.append("最后语句是请求文本，不含执行结果或受影响行数。即使能读到 UPDATE，也无法仅凭这段文本确认匹配了行、改变了哪些行或仍持有行锁。")
+    lines.append("空闲事务的状态时长只说明事务尚未结束。两个会话的锁请求确实冲突时才可能等待。具体冲突行、锁粒度及持锁时长按对应锁采样说明，是否复现取决于当时的锁请求。")
+    lines.append("登录建档的超时设置取自建档连接。给某个业务会话认定生效值或给后来请求计算等待上限，须有该会话的参数实测。")
+    lines.append("先请应用负责人核对连接归属和这笔业务事务，决定提交或回滚，再复查空闲事务和阻塞链。只有应用侧无法处理、核实目标仍在阻塞、评估回滚影响并取得本次明确授权后，DBA 才可人工中断。")
+    return lines
+
+
 def _nothing_collected_text(ev: HealthEvidence, sub_results) -> str:
     """一项都没查到:只给实例级一句话,不出空的维度小节、空的发现表。"""
     local, subs = unavailable_items(ev, sub_results)
@@ -272,4 +320,7 @@ def render_health(ev: HealthEvidence, sub_results=(), no_sub_note: str = "") -> 
     out += _block(limits.unavailable_section(unavailable_items(ev)[0]))
     out += _findings_section(ev.findings, exempted=getattr(ev, "exempted", ()))
     out += _collection_notes(ev.dims, sub_results)
+    idle = _idle_transaction_context(ev, sub_results)
+    if idle:
+        out += "\n## 空闲事务的实测与处置\n\n" + "\n".join(idle) + "\n"
     return out

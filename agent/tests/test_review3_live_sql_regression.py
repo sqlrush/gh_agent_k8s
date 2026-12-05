@@ -61,6 +61,8 @@ def test_live_r3_config_diff_real_yaml_handles_null_node():
         sql = fixture + raw_sql.replace("snapshot.snap_global_config_settings", "mock_cfg")
         rows = _query_dicts(conn, sql)
         assert [r["param_name"] for r in rows] == ["archive_command"], f"未变参数产生假变更或漏检: {rows}"
+        absent_begin = raw_sql.replace("snapshot_id = 1", "snapshot_id = 99")
+        assert _query_dicts(conn, fixture + absent_begin.replace("snapshot.snap_global_config_settings", "mock_cfg")) == []
     finally:
         conn.close()
 
@@ -81,13 +83,17 @@ def test_live_r3_sql_plan_drift_hyphen_digit_and_quoted_identifiers():
             (202, 'Index Scan using "2025" on orders (cost=0.1..5 rows=1)', 1000),
             (202, 'Index Scan using "2026" on orders (cost=0.1..5 rows=1)', 600000),
             (203, 'Index Scan using "orders-filter-2025" on orders\n  Index Cond: (id = 2025)', 1000),
-            (203, 'Index Scan using "orders-filter-2025" on orders\n  Index Cond: (id = 2026)', 600000)
+            (203, 'Index Scan using "orders-filter-2025" on orders\n  Index Cond: (id = 2026)', 600000),
+            (204, 'Index Scan using "orders-by-key" on orders', 1000),
+            (204, 'Index Scan using "orders_by-key" on orders', 600000),
+            (205, 'Index Scan using idx on orders\n  Index Cond: (id = -6.4e+3)', 1000),
+            (205, 'Index Scan using idx on orders\n  Index Cond: (id = 25.5e+2)', 600000)
           ) AS v(sid, plan, elapsed)
         )"""
         q = sql.replace("WITH samples AS", "WITH " + fixture + ", samples AS").replace(
             "dbe_perf.statement_history", "fixture")
         got = {r["unique_query_id"]: r["distinct_plans"] for r in _query_dicts(conn, q)}
-        assert got == {201: 2, 202: 2, 203: 1}, f"计划归一化异常: {got}"
+        assert got == {201: 2, 202: 2, 203: 1, 204: 2, 205: 1}, f"计划归一化异常: {got}"
     finally:
         conn.close()
 
@@ -118,8 +124,12 @@ def test_live_r3_recent_ddl_package_and_b_compat():
                 raise
         if bconn is not None:
             try:
-                for rel, p in (("change/recent_ddl.yaml", {"hours": 1, "limit": 10}), ("env/top_tables.yaml", {"limit": 10})):
-                    assert isinstance(_query_dicts(bconn, _render_yaml_sql(rel, p)), list)
+                ddl = _render_yaml_sql("change/recent_ddl.yaml", {"hours": 1, "limit": 100})
+                assert _query_dicts(bconn, ddl) == []
+                with bconn.cursor() as cur:
+                    cur.execute("CREATE TABLE public.r4_user_table (n int)")
+                assert any(row["object_name"] == "r4_user_table" for row in _query_dicts(bconn, ddl))
+                assert isinstance(_query_dicts(bconn, _render_yaml_sql("env/top_tables.yaml", {"limit": 10})), list)
             finally:
                 bconn.close()
         with conn.cursor() as cur:
@@ -174,5 +184,47 @@ def test_live_r3_missing_samples_return_null_and_scheduled_jobs_clean():
              .replace("snapshot.snap_summary_stat_database", "mock_db"))
         rows = _query_dicts(conn, q)
         assert len(rows) == 1 and rows[0]["db_time"] is None and rows[0]["xact_commit"] is None
+    finally:
+        conn.close()
+
+
+def test_live_sql_baseline_requires_complete_windows_and_preserves_a_new_sql():
+    from common.triage.sql_delta import analyze_sql_deltas
+
+    q = _render_yaml_sql("diag/sql_baseline_compare.yaml", dict(cur_b=10, cur_e=12, base_b=1, base_e=3, limit=20))
+    fixture = """input(snapshot_id, snap_node_name, snap_unique_sql_id, snap_user_name, snap_n_calls,
+      snap_db_time, snap_cpu_time, snap_data_io_time, snap_query) AS (
+        SELECT snapshot_id, NULL::text, 42, 'user'::text, calls, db_us, 0, 0, 'new sql'::text
+        FROM (VALUES (1,0,0),(3,0,0),(10,0,0),(12,3,15000)) v(snapshot_id,calls,db_us))"""
+    conn = _connect()
+    try:
+        sql = q.replace("WITH cur AS", "WITH " + fixture + ", cur AS").replace("snapshot.snap_summary_statement", "input")
+        assert _query_dicts(conn, sql.replace("(10,0,0)", "(9,0,0)")) == []
+        reset, = _query_dicts(conn, sql.replace("(1,0,0)", "(1,5,1000)"))
+        assert reset["cur_db_ms"] == 15 and reset["base_calls"] is None and reset["delta_db_ms"] is None
+        received = _query_dicts(conn, sql)
+        assert len(received) == 1 and received[0]["base_avg_ms"] is None
+        observed, = analyze_sql_deltas(received)
+        assert observed.is_new_sql and observed.delta_db_ms == 15 and observed.base_avg_ms is None
+        without_cpu = _query_dicts(conn, sql.replace("db_us, 0, 0, 'new sql'", "db_us, NULL::int, 0, 'new sql'"))
+        assert without_cpu[0]["cur_cpu_ms"] is None and without_cpu[0]["cur_db_ms"] == 15
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("baseline_key", [(73, "app", "a"), (42, "other", "a"), (42, "app", "b")])
+def test_live_sql_baseline_requires_the_same_visible_statement_user_and_node(baseline_key):
+    q = _render_yaml_sql("diag/sql_baseline_compare.yaml", dict(cur_b=10, cur_e=12, base_b=1, base_e=3, limit=20))
+    sid, user, node = baseline_key
+    source = f"""samples(snapshot_id, snap_node_name, snap_unique_sql_id, snap_user_name,
+        snap_n_calls, snap_db_time, snap_cpu_time, snap_data_io_time, snap_query) AS (VALUES
+        (10,'a'::text,42,'app'::text,5,8000,0,0,'orders'::text),(12,'a',42,'app',8,23000,0,0,'orders'),
+        (1,'{node}',{sid},'{user}',7,9000,0,0,'other'),(3,'{node}',{sid},'{user}',7,9000,0,0,'other'))"""
+    sql = q.replace("WITH cur AS", "WITH " + source + ", cur AS").replace("snapshot.snap_summary_statement", "samples")
+    conn = _connect()
+    try:
+        row, = _query_dicts(conn, sql)
+        assert (row["cur_calls"], row["cur_db_ms"], row["cur_avg_ms"]) == (3, 15, 5)
+        assert all(row[key] is None for key in ("base_calls", "base_db_ms", "base_avg_ms", "delta_db_ms", "is_new_sql"))
     finally:
         conn.close()

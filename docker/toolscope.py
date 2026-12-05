@@ -330,7 +330,7 @@ class Scope:
             self.workdir = Path(out[1])
         return out
 
-    def shell(self, command):
+    def shell(self, command, *, classify=False):
         if len(command.encode()) > 65000:
             raise ScopeError("命令过长")
         # 仅接受技能的单个字面 heredoc；正文中的 SQL 与 JSON 从不重新分词或展开。
@@ -377,7 +377,21 @@ class Scope:
             if (self.skill(words[1]) != IMAGE_SKILLS / DIAGNOSE_ENTRY or "--query-stdin" not in args
                     or "triage" not in args[:args.index("--query-stdin")]):
                 raise ScopeError("题面输入块只供主诊 triage --query-stdin 使用")
-        return " ".join([*parts, shlex.join(self.command(words))]) + tail
+        return _shell_result(parts, self.command(words), tail, classify)
+
+
+def _shell_result(parts, final, tail, classify):
+    if classify:
+        target = ["/usr/local/bin/python3", "-E", "-s", str(IMAGE_SKILLS / DIAGNOSE_ENTRY)]
+        args = final[len(target):]
+        if args[:1] == ["--session"]:
+            args = args[2:]
+        elif args and args[0].startswith("--session="):
+            args = args[1:]
+        if not parts and final[:len(target)] == target and args[:1] in (["render"], ["triage"]):
+            return "diagnose-" + args[0]
+        return ""
+    return " ".join([*parts, shlex.join(final)]) + tail
 
 
 def main():
@@ -388,6 +402,9 @@ def main():
             return 0
         if sys.argv[1:2] == ["check"] and len(sys.argv) == 3:
             Scope(os.environ, sys.argv[2]).shell(sys.stdin.read(65001))
+            return 0
+        if sys.argv[1:2] == ["classify"] and len(sys.argv) == 3:
+            print(Scope(os.environ, sys.argv[2]).shell(sys.stdin.read(65001), classify=True))
             return 0
         if len(sys.argv) != 3 or sys.argv[1] != "-c":
             return 2

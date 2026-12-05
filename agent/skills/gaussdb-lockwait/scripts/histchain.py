@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from math import isfinite
 from typing import Dict, List, Optional, Tuple
 
 from common.finding import Finding, Severity
@@ -38,7 +39,6 @@ SCRIPTS = (STATUS_SCRIPT, PAIRS_SCRIPT, SESSIONS_SCRIPT)
 
 GAP_LIMIT = "asp_recent_gap"   # 最近还没落表的那段:common/limits.py
 TS_FMT = "%Y-%m-%d %H:%M:%S"
-DEFAULT_STEP_S = 10.0          # openGauss 默认 asp_sample_interval=1 × asp_flush_rate=10
 MAX_CHAINS = 50                # 链的条数上限(防止病态数据把输出撑爆)
 # 阻塞对要**取全**再连链:只取前 20 对时,被截掉的那一对会把链从中间断开,断点被当成「根」——
 # 2026-10-22 实测第二轮:5560(fl:K1/wait0,自己也在等)被报成根。展示条数另由 --limit 控制。
@@ -80,12 +80,12 @@ class Session:
 
 @dataclass(frozen=True)
 class Status:
-    enabled: bool
-    step_s: float
+    enabled: Optional[bool]
+    step_s: Optional[float]
     sample_interval: str
     flush_rate: str
     retention_days: str
-    samples: int                # 时段内落表样本数
+    samples: Optional[int]      # 时段内落表样本数
     db_now: str
     table_first: str = ""       # gs_asp 里样本最早 / 最新到哪(空 = 表里一个样本都没有)
     table_last: str = ""
@@ -96,7 +96,7 @@ class Status:
 @dataclass(frozen=True)
 class Chain:
     path: Tuple[int, ...]       # 等待者 → … → 根
-    wait_s: float               # 链头(最末端的等待者)的估算等待
+    wait_s: Optional[float]     # 有实测采样间隔时估算链头等待
     first: str
     last: str
     lock: str                   # 等待事件 / 请求的锁模式
@@ -107,7 +107,7 @@ class Chain:
 
 @dataclass(frozen=True)
 class Gap:
-    """时段里看不到的一段。kind:recent = 还没落表(在内存里);early = 早于落表样本(过了保留期等)。"""
+    """时段里看不到的一段。recent 在落表覆盖之后，early 在落表覆盖之前。"""
     begin: str
     end: str
     kind: str
@@ -153,15 +153,19 @@ def _int(v, default: int = 0) -> int:
 def parse_status(rows) -> Status:
     kv = {str(r.get("item") or ""): _text(r.get("value")) for r in rows or []}
     try:
-        step = float(kv.get("asp_sample_interval") or 0) * float(kv.get("asp_flush_rate") or 0)
+        interval = float(kv.get("asp_sample_interval") or 0)
+        flush_rate = float(kv.get("asp_flush_rate") or 0)
+        step = interval * flush_rate if min(interval, flush_rate) > 0 else 0.0
     except ValueError:
         step = 0.0
-    return Status(enabled=kv.get("enable_asp", "").lower() in ("on", "true", "1"),
-                  step_s=step if step > 0 else DEFAULT_STEP_S,
+    enabled = {"on": True, "true": True, "1": True, "off": False, "false": False, "0": False}
+    count = kv.get("samples_in_window", "")
+    return Status(enabled=enabled.get(kv.get("enable_asp", "").lower()),
+                  step_s=step if isfinite(step) and step > 0 else None,
                   sample_interval=kv.get("asp_sample_interval", ""),
                   flush_rate=kv.get("asp_flush_rate", ""),
                   retention_days=kv.get("asp_retention_days", ""),
-                  samples=_int(kv.get("samples_in_window")),
+                  samples=int(count) if count.isascii() and count.isdigit() else None,
                   db_now=kv.get("now", ""),
                   table_first=kv.get("table_first", ""), table_last=kv.get("table_last", ""),
                   flush_mode=kv.get("asp_flush_mode", "").lower(),
@@ -189,8 +193,8 @@ def parse_sessions(rows) -> Tuple[Session, ...]:
 
 # ---------------------------------------------------------------- 连链
 
-def est_seconds(p: Pair, step_s: float) -> float:
-    return p.samples * step_s
+def est_seconds(p: Pair, step_s: Optional[float]) -> Optional[float]:
+    return p.samples * step_s if step_s is not None else None
 
 
 def _overlap(a: Pair, b: Pair) -> bool:
@@ -212,7 +216,7 @@ def _walk(cur: Pair, by_waiter: Dict[int, List[Pair]], seen: Tuple[int, ...]) ->
     return out
 
 
-def _as_chain(edges: Tuple[Pair, ...], step_s: float) -> Chain:
+def _as_chain(edges: Tuple[Pair, ...], step_s: Optional[float]) -> Chain:
     locked = next((e for e in edges if e.lock_object), None)
     head = edges[0]
     return Chain(path=tuple(e.waiter for e in edges) + (edges[-1].holder,),
@@ -227,7 +231,7 @@ def _contains(big: Tuple[int, ...], small: Tuple[int, ...]) -> bool:
     return any(big[i:i + n] == small for i in range(len(big) - n + 1))
 
 
-def build_chains(pairs: Tuple[Pair, ...], step_s: float) -> Tuple[Chain, ...]:
+def build_chains(pairs: Tuple[Pair, ...], step_s: Optional[float]) -> Tuple[Chain, ...]:
     """链头 = 只在等、不挡别人的会话(时段内);从它往上走到根。去掉被更长的链包含的。"""
     holders = {p.holder for p in pairs}
     by_waiter: Dict[int, List[Pair]] = {}
@@ -239,7 +243,7 @@ def build_chains(pairs: Tuple[Pair, ...], step_s: float) -> Tuple[Chain, ...]:
         paths += _walk(p, by_waiter, (p.waiter, p.holder))
         if len(paths) >= MAX_CHAINS:
             break
-    chains = sorted((_as_chain(e, step_s) for e in paths), key=lambda c: (-len(c.path), -c.wait_s, c.path))
+    chains = sorted((_as_chain(e, step_s) for e in paths), key=lambda c: (-len(c.path), -(c.wait_s or 0), c.path))
     kept: List[Chain] = []
     for c in chains:
         if not any(_contains(k.path, c.path) for k in kept):
@@ -275,10 +279,7 @@ def _retention_floor(st: Status) -> Optional[datetime]:
 
 
 def gaps(st: Status, begin: str, end: str) -> Tuple[Gap, ...]:
-    """时段里 gs_asp 覆盖不到的段:early(早于表里最早的样本)、recent(晚于表里最新的样本,还在内存里)。
-
-    gs_asp 一个样本都没有时整段算 recent(样本要么还在内存里没落表,要么刷到了文件,原因由调用方按参数说)。
-    中间的空洞(实例重启丢掉还没落表的样本)从表里看不出来,不在这里猜。"""
+    """按 gs_asp 首末落表时间划分覆盖边界。表内记录不能证明空档的成因。"""
     b, e = _dt(begin), _dt(end)
     if b is None or e is None or e <= b:
         return ()
@@ -304,8 +305,8 @@ def gap_label(g: Gap) -> str:
 
 
 def memory_gap(st: Optional[Status]) -> bool:
-    """「最近那段在内存里、没落表」这个说法成立吗:采样开着、样本落表(不是刷文件)。"""
-    return bool(st and st.enabled and st.flush_mode != "file")
+    """本次配置是否启用采样并写表，据此附上最近窗口的查询限制。"""
+    return bool(st and st.enabled and st.flush_mode in ("table", "all"))
 
 
 def limit_items(rep: HistReport) -> tuple:
@@ -332,11 +333,11 @@ def flush_text(st: Status) -> str:
 def _no_samples_reason(st: Status, begin: str, end: str) -> str:
     """时段内 gs_asp 一个样本都没有:说清是哪种情况,只陈述参数与覆盖范围,不猜。"""
     if st.flush_mode == "file":
-        return ("活跃会话采样刷到文件（asp_flush_mode=file，不进 gs_asp 表），本工具只读 gs_asp，"
-                "这段时间的锁阻塞回看不了")
+        return ("当前活跃会话采样刷到文件（asp_flush_mode=file），本工具只读 gs_asp。"
+                "这段时间没有落表样本，锁阻塞回看不了")
     in_recent = any(g.kind == "recent" and g.begin == begin for g in gaps(st, begin, end))
-    if not st.enabled and (in_recent or not st.table_last):
-        return "数据库没开活跃会话采样（enable_asp=off），这段时间没有样本，锁阻塞回看不了；是否开启由 DBA 评估"
+    if st.enabled is False and (in_recent or not st.table_last):
+        return "数据库当前没开活跃会话采样（enable_asp=off），这段时间没有落表样本，锁阻塞回看不了。是否开启由 DBA 评估"
     floor, e, lo = _retention_floor(st), _dt(end), _dt(st.table_first)
     if floor and e and e <= floor:
         return ("这段时间已超过活跃会话采样的保留期（asp_retention_days=%s 天），样本已清理，锁阻塞回看不了"
@@ -346,7 +347,7 @@ def _no_samples_reason(st: Status, begin: str, end: str) -> str:
                 % coverage_text(st))
     if in_recent:
         newest = "gs_asp 最新的样本到 %s" % st.table_last if st.table_last else "gs_asp 里还没有样本"
-        return ("这段时间的活跃会话样本还在数据库内存里、没有落进 gs_asp（%s；%s），锁阻塞回看不了；"
+        return ("gs_asp 中没有这段时间的落表样本（%s；%s），这段时间的锁阻塞回看不了。"
                 "原因与替代办法见限制说明" % (newest, flush_text(st)))
     return ("这段时间里有落表样本覆盖的部分一个样本也没有（%s）：当时没有活跃会话，或实例在这批样本落表之前"
             "重启过（还没落表的样本会随重启丢失），分不清是哪一种" % coverage_text(st))
@@ -358,6 +359,8 @@ def collect(runner, begin: str, end: str) -> HistReport:
     """取数并连链。没样本时 unavailable 写明原因 —— 不和「没有锁等待」混为一谈。"""
     win = {"begin_time": begin, "end_time": end}
     st = parse_status(runner.run(STATUS_SCRIPT, win))
+    if st.samples is None:
+        return HistReport(begin, end, st, "本次未取得时段内的落表样本数，无法核对历史锁阻塞")
     if st.samples <= 0:
         return HistReport(begin, end, st, _no_samples_reason(st, begin, end))
     pairs = parse_pairs(runner.run(PAIRS_SCRIPT, dict(win, limit=FETCH_LIMIT)))
@@ -393,6 +396,11 @@ def judge(rep: HistReport, dim: str, warn_s: float, crit_s: float) -> List[Findi
     step = rep.status.step_s
     top = max(rep.pairs, key=lambda p: (p.samples, p.first))
     longest = est_seconds(top, step)
+    if longest is None:
+        seen = Finding(dim, "LOCK_BLOCKED", Severity.NOTICE, "时段内采到锁阻塞", "已采到", "有阻塞记录",
+                       "会话 %d 等待会话 %d，采到 %d 次。本次缺少完整采样间隔，无法估算等待时长。"
+                       % (top.waiter, top.holder, top.samples))
+        return [seen] + _idle_root_finding(rep, dim)
     if longest >= crit_s:
         code, sev, thr = "LOCK_WAIT_LONG", Severity.CRITICAL, ">=%.0fs" % crit_s
     elif longest >= warn_s:

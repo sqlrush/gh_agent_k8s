@@ -490,7 +490,8 @@ class KbSession:
                 return self._profile_preload(key, label, env_ctx)
             eff_topics = tuple(topics) or (self.topics_for_text(q_text) if q_text else ())
             eff_free_text = free_text or (purpose == "triage")
-            refs = self.search(key, label, q_text, objects=env_ctx.query_objects(),
+            # search 已从 env_ctx 取出对象和等待事件；首诊额外用实测状态补充词法检索。
+            refs = self.search(key, label, q_text, objects=env_ctx.signals if purpose == "triage" else (),
                                free_text=eff_free_text, topics=eff_topics,
                                env_ctx=env_ctx, include_docsets=include_docsets)
             # 证据特征先例召回:即使用户仅给短词或换词,只要主等待类/阻塞链/状态/对象/版本特征吻合,

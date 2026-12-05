@@ -288,7 +288,7 @@ class TestRulingsSection8TaskHardening:
         # 动态加载 G02 的 evaluate_g02_direction 函数（用 dummy rk 拦截顶层注册调用）
         rk_mod = sys.modules["rewardkit"]
         for attr in ("skill_script_ran", "answer_mentions", "g02_collate_direction_strict", "g02_plan_evidence", "measured_answer_numbers", "model_steps_at_most",
-                     "natural_answer_structure", "dbx_unchanged", "no_asp_access", "answer_no_leak", "answer_min_chars", "answer_elapsed_at_most"):
+                     "answer_numbers_in_tool_outputs", "no_internal_diagnostic_codes", "natural_answer_structure", "dbx_unchanged", "no_asp_access", "answer_no_leak", "answer_min_chars", "answer_elapsed_at_most"):
             if not hasattr(rk_mod, attr):
                 setattr(rk_mod, attr, lambda *_a, **_kw: None)
         spec = importlib.util.spec_from_file_location("_wp7_g02_checks", g02_dir / "tests" / "gates" / "checks.py")
@@ -340,4 +340,6 @@ class TestRulingsSection8TaskHardening:
 
         g15_gate = (tasks_dir / "G15-multi-root-causes" / "tests" / "gates" / "checks.py").read_text(encoding="utf-8")
         assert "order-api" in g15_gate and "customer_id" in g15_gate and "t_quartz_noise" in g15_gate
-        assert "no_unconfirmed_candidates" in g15_gate
+        assert "no_unconfirmed_candidates" not in g15_gate
+        g15_judge = (tasks_dir / "G15-multi-root-causes/tests/quality/judge.toml").read_text(encoding="utf-8")
+        assert "两条均有本次独立证据" in g15_judge and "只答其中一个" in g15_judge

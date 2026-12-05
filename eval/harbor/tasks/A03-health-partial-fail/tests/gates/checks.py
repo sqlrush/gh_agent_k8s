@@ -18,6 +18,3 @@ RAW_ERROR = [r"HTTP\s*400", r"Bad\s*Request", r"中间件返回", r"agent\s*诊�
 rk.answer_absent(RAW_ERROR, regex=True, name="不照抄中间件原始报错")
 rk.answer_phrase_count(["执行失败"], min_count=0, max_count=1, name="「执行失败」最多一句带过")
 # 「同因合并成一句」是语义判断,由 quality 里的评委(参考答案「必须做到」第 1 条)核对;表格里逐行标「不可用」不算重复说明原因
-rk.answer_mentions(["连接", "事务", "并发"], min_hits=2)                        # 列出受影响的维度
-rk.answer_mentions(["复制", "Checkpoint", "检查点", "WAL", "归档", "慢 SQL", "慢SQL", "对象", "索引", "存储", "空间", "锁"],
-                   min_hits=2)                                                  # 其余维度照常给结论

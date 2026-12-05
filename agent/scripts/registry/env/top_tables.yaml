@@ -10,32 +10,40 @@ params:
     description: 返回表条数上限
 sql: |
   WITH base AS (
-      SELECT c.oid,
+      SELECT c.oid, c.parttype,
              n.nspname::text AS schema_name,
              c.relname::text AS table_name,
              c.reltuples::bigint AS est_rows,
              CASE WHEN c.parttype IN ('p', 's')
-                  THEN COALESCE((
+                  THEN GREATEST(c.relpages, COALESCE((
                     SELECT sum(p.relpages) FROM pg_partition p
                      WHERE p.parentid = c.oid
                         OR p.parentid IN (SELECT p1.oid FROM pg_partition p1 WHERE p1.parentid = c.oid)
-                  ), 0)::bigint
+                  ), 0))::bigint
                   ELSE c.relpages::bigint END AS relpages,
              (COALESCE(st.n_live_tup, 0) + COALESCE(st.n_dead_tup, 0) + COALESCE(st.n_tup_ins, 0))::bigint AS stat_tups,
-             CASE WHEN c.parttype IN ('p', 's') THEN pg_total_relation_size(c.oid)::bigint ELSE 0::bigint END AS part_bytes,
              COALESCE(array_to_string(c.reloptions, ','), '') AS reloptions
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
         LEFT JOIN pg_stat_user_tables st ON st.relid = c.oid
        WHERE c.relkind IN ('r', 'p')
-         AND n.nspname NOT IN ('pg_catalog','information_schema','dbe_perf','snapshot','sys','pkg_service','cstore','db4ai','dbe_pldebugger','dbe_pldeveloper','pkg_util','blockchain','sqladvisor','dbe_sql_util')
+         AND n.nspname NOT IN ('pg_catalog','information_schema','dbe_perf','snapshot','sys','pkg_service','cstore','db4ai','dbe_pldebugger','dbe_pldeveloper','pkg_util','blockchain','sqladvisor','dbe_sql_util','dolphin_catalog','performance_schema')
          AND n.nspname NOT LIKE 'pg_toast%'
+         AND NOT EXISTS (
+             SELECT 1 FROM pg_depend dep WHERE dep.classid = 'pg_catalog.pg_class'::regclass
+               AND dep.objid = c.oid AND dep.deptype = 'e' AND dep.refclassid = 'pg_catalog.pg_extension'::regclass)
+  ),
+  candidates AS (
+      (SELECT oid FROM base
+        ORDER BY GREATEST(relpages * 8192, COALESCE(est_rows, 0) * 128, stat_tups * 128) DESC, oid DESC
+        LIMIT GREATEST({{limit}} * 3, 50))
+      UNION
+      (SELECT oid FROM base WHERE parttype IN ('p', 's') AND relpages = 0
+        ORDER BY GREATEST(COALESCE(est_rows, 0), stat_tups) DESC, oid DESC
+        LIMIT GREATEST({{limit}} * 3, 50))
   ),
   cand AS (
-      SELECT oid, schema_name, table_name, est_rows, relpages, reloptions
-        FROM base
-       ORDER BY GREATEST(relpages * 8192, COALESCE(est_rows, 0) * 128, stat_tups * 128, part_bytes) DESC
-       LIMIT GREATEST({{limit}} * 3, 50)
+      SELECT base.* FROM candidates JOIN base ON base.oid = candidates.oid
   )
   SELECT cand.schema_name,
          cand.table_name,

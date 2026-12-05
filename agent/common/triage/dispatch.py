@@ -160,7 +160,8 @@ def sql_needs_check(item, *, sampled_load=False):
         return False
     if item.delta_db_ms is not None:
         return item.delta_db_ms >= 1000 and (item.driver != "stable" or item.plan_drifted)
-    return item.cur_avg_ms >= 1000 or (sampled_load and item.cur_db_ms >= 1000 and item.delta_share_pct >= 30)
+    return item.cur_avg_ms >= 1000 or (item.driver == "cumulative" and sampled_load
+                                       and item.cur_db_ms >= 1000 and item.delta_share_pct >= 30)
 
 
 def related_change(*, locks, biz_sqls, chg, rel, query_text):

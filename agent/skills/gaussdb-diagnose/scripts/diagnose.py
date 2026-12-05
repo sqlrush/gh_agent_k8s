@@ -45,7 +45,6 @@ from common.evidence import (  # noqa: E402
     needs_peer_review,
     prepare_submission,
     render_degraded_inconclusive,
-    render_judgment,
     render_trace,
     save_ledger,
     save_pack,
@@ -54,6 +53,7 @@ from common.evidence import (  # noqa: E402
 )
 from common.grmp.safe_call import SafeResult, format_unavailable, safe_run  # noqa: E402
 from common.evidence.corrections import Correction  # noqa: E402
+from common.evidence import renderer  # noqa: E402
 from common.kb import catalog as kbcatalog  # noqa: E402
 from common.kb import config as kbconfig  # noqa: E402
 from common.memory import store as mem_store  # noqa: E402
@@ -168,6 +168,10 @@ def _cmd_triage(args: argparse.Namespace) -> int:
         }, ensure_ascii=False, indent=2))
     else:
         print(tsummary.render_triage_stdout(pack, str(ledger_path)), end="")
+    call = os.environ.get("GSDB_RENDER_CALL")
+    if call:
+        clock = {"call": call, "ledger_id": ledger.ledger_id, "deadline_ms": _deadline_ms(ledger, DEFAULT_RENDER_DEADLINE_S)}
+        print("GSDB_TRIAGE_CLOCK " + json.dumps(clock, separators=(",", ":")), flush=True)
     return 0
 
 
@@ -363,14 +367,23 @@ def _cmd_render(args: argparse.Namespace) -> int:
             checklist = build_critic_checklist(ledger, judgment, force=args.peer_review)
             print(checklist.render_markdown(), file=sys.stderr, end="")
             return 3
-        md = render_judgment(ledger, judgment, catalog=cat, corrections=submission.corrections)
+        md, sections = renderer.render_writing_views(ledger, submission, catalog=cat)
         pack = build_pack(ledger, md, judgment=judgment, degraded=False, corrections=submission.corrections)
         save_pack(pack)
         mem_store.record_conclusion(ledger.instance_key, pack)
-        print(md, end="")
+        print(md, end="", flush=True)
+        _print_render_receipt("GSDB_RENDER_WRITING ", pack, sections=sections)
         return 0
 
     return _return_judgment(args, ledger, res.violations)
+
+
+def _print_render_receipt(prefix, conclusion, **data):
+    """使用运行时识别的完整行前缀，后接此次回执的 JSON。"""
+    call = os.environ.get("GSDB_RENDER_CALL")
+    if call:
+        receipt = {"call": call, "ledger_id": conclusion.ledger_id, "pack_id": conclusion.pack_id, **data}
+        print(prefix + json.dumps(receipt, ensure_ascii=False, separators=(",", ":")), flush=True)
 
 
 def _degrade(ledger, violations, reason):
@@ -380,7 +393,14 @@ def _degrade(ledger, violations, reason):
     mem_store.record_conclusion(ledger.instance_key, pack)
     print(md, end="", flush=True)
     print("本次采证已收口，请现在根据以上已知事实和缺口写给用户。用户补充了下一步所需信息后再开新一轮。", file=sys.stderr)
+    _print_render_receipt("GSDB_RENDER_FINAL ", pack, markdown=md)
     return 0
+
+
+def _deadline_ms(ledger, limit):
+    now = time.time()
+    started = min(now, ledger.started_at) if ledger.started_at > 0 else now
+    return int((started + min(float(limit), DEFAULT_RENDER_DEADLINE_S)) * 1000)
 
 
 def _return_judgment(args, ledger, violations):
@@ -395,13 +415,25 @@ def _return_judgment(args, ledger, violations):
         bumped.retry_count, attempts - bumped.retry_count)]
     for v in violations:
         lines.append("- [%s] %s: %s" % (v.rule, v.field, v.message))
-    lines.append("按退回项直接修改判断并再次 render；去掉缺乏现场依据的断言。可核对下列台账原文：")
+    lines.append("沿用原候选和目标，按退回字段修改。把选定且有据的处置单独成句，再次 render。"
+                 "需要条款或风险采样时用对应技能，无需查阅脚本源码。以下是本次台账原文：")
     for item in bumped.items:
         if item.kind == "measured" and item.confirmed:
             lines.append(f"[{item.id}] {item.summary[:210]}")
         if sum(len(line) for line in lines) >= 1350:
             break
-    print("\n".join(lines), file=sys.stderr)
+    repair = "\n".join(lines)
+    print(repair, file=sys.stderr, flush=True)
+    call = os.environ.get("GSDB_RENDER_CALL")
+    if call:
+        reason = "首诊采集时间已到"
+        md = render_degraded_inconclusive(bumped, violations, reason=reason)
+        snapshot = build_pack(bumped, md, degraded=True, degrade_reason=reason)
+        # 每个工具调用单独命名，避免同秒内的其他有效结论与备选包共用物理文件。
+        from dataclasses import replace
+        snapshot = replace(snapshot, pack_id=snapshot.pack_id + "-" + call)
+        _print_render_receipt("GSDB_RENDER_RETRY ", snapshot, pack=snapshot.to_dict(),
+                              deadline_ms=_deadline_ms(bumped, args.deadline), repair=repair)
     return 2
 
 

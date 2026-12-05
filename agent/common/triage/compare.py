@@ -31,17 +31,17 @@ def _flt(row: Mapping[str, Any], *keys: str) -> Optional[float]:
 @dataclass(frozen=True)
 class WaitDelta:
     wait_class: str
-    cur_ms: float
-    base_ms: float
-    delta_ms: float
+    cur_ms: Optional[float]
+    base_ms: Optional[float]
+    delta_ms: Optional[float]
     ratio: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "wait_class": self.wait_class,
-            "cur_ms": round(self.cur_ms, 2),
-            "base_ms": round(self.base_ms, 2),
-            "delta_ms": round(self.delta_ms, 2),
+            "cur_ms": round(self.cur_ms, 2) if self.cur_ms is not None else None,
+            "base_ms": round(self.base_ms, 2) if self.base_ms is not None else None,
+            "delta_ms": round(self.delta_ms, 2) if self.delta_ms is not None else None,
             "ratio": round(self.ratio, 2) if self.ratio is not None else None,
         }
 
@@ -142,6 +142,26 @@ def _agg_waits(rows: Sequence[Mapping[str, Any]], window: Tuple[int, int]) -> Di
     return totals
 
 
+def _sql_window_evidence(sqls: Sequence[tsql.SqlDeltaItem]) -> List[EvidenceItem]:
+    business = [s for s in sqls if not s.is_maintenance]
+    top = next((s for s in business if s.delta_db_ms is not None and s.delta_db_ms > 0), None)
+    facts = []
+    if top is not None:
+        facts.append(EvidenceItem(
+            id="", source="compare.sql_delta", kind="measured", category="sql_delta",
+            metric="sql_delta", value=round(top.delta_db_ms, 1), contribution_pct=top.delta_share_pct,
+            objects=(top.sql_id,), summary="头号增量 SQL %s：增量占比 %.1f%%（驱动=%s）"
+            % (top.sql_id, top.delta_share_pct, top.driver), confirmed=True))
+    partial = next((s for s in business if s.driver == "baseline_unobserved"), None)
+    if partial is not None:
+        facts.append(EvidenceItem(
+            id="", source="compare.sql_window_current", kind="measured", category="sql",
+            metric="sql_window_current", value=partial.cur_db_ms, objects=(partial.sql_id,),
+            summary="SQL %s 在故障窗口实测 %d 次、累计 %.1fms，可见基线缺少同对象的完整计数。"
+            % (partial.sql_id, partial.cur_calls, partial.cur_db_ms), confirmed=True))
+    return facts
+
+
 def _build_compare_evidence(
     cur_db: Optional[float],
     base_db: Optional[float],
@@ -160,7 +180,7 @@ def _build_compare_evidence(
             summary="数据库总耗时：故障段 %.1fms vs 基线段 %.1fms，变化 %+.1fms%s"
             % (cur_db, base_db, delta_db, ratio_txt), confirmed=True,
         ))
-    if w_deltas and w_deltas[0].delta_ms > 0:
+    if w_deltas and w_deltas[0].delta_ms is not None and w_deltas[0].delta_ms > 0:
         top_w = w_deltas[0]
         evs.append(EvidenceItem(
             id="", source="compare.wait", kind="measured", category="wait",
@@ -168,16 +188,7 @@ def _build_compare_evidence(
             summary="最大增量等待类 %s：%.1fms vs 基线 %.1fms（%+.1fms）"
             % (top_w.wait_class, top_w.cur_ms, top_w.base_ms, top_w.delta_ms), confirmed=True,
         ))
-    biz_sqls = [s for s in sql_deltas if not s.is_maintenance]
-    if biz_sqls:
-        s0 = biz_sqls[0]
-        evs.append(EvidenceItem(
-            id="", source="compare.sql_delta", kind="measured", category="sql_delta",
-            metric="sql_delta", value=round(s0.delta_db_ms, 1), contribution_pct=s0.delta_share_pct,
-            objects=(s0.sql_id,) if s0.sql_id else (),
-            summary="头号增量 SQL %s：增量占比 %.1f%%（驱动=%s）" % (s0.sql_id or "?", s0.delta_share_pct, s0.driver),
-            confirmed=True,
-        ))
+    evs.extend(_sql_window_evidence(sql_deltas))
     if cfg_diffs:
         names = [str(r.get("param_name") or r.get("name") or r.get("param") or "")
                  for r in cfg_diffs[:4] if r.get("param_name") or r.get("name") or r.get("param")]
@@ -209,16 +220,15 @@ def compute_compare(
 
     cur_w = _agg_waits(cur_wait_rows, cur_window)
     base_w = _agg_waits(base_wait_rows, base_window)
-    cur_default = 0.0 if any(v is not None for v in cur_w.values()) else None
-    base_default = 0.0 if any(v is not None for v in base_w.values()) else None
     w_deltas: List[WaitDelta] = []
     for cls in sorted(cur_w.keys() | base_w.keys()):
-        c_ms, b_ms = cur_w.get(cls, cur_default), base_w.get(cls, base_default)
-        if c_ms is None or b_ms is None:
+        c_ms, b_ms = cur_w.get(cls), base_w.get(cls)
+        if c_ms is None and b_ms is None:
             continue
-        w_deltas.append(WaitDelta(wait_class=cls, cur_ms=c_ms, base_ms=b_ms,
-                                  delta_ms=c_ms - b_ms, ratio=(c_ms / b_ms) if b_ms > 0 else None))
-    w_deltas.sort(key=lambda w: w.delta_ms, reverse=True)
+        delta = c_ms - b_ms if c_ms is not None and b_ms is not None else None
+        ratio = c_ms / b_ms if c_ms is not None and b_ms else None
+        w_deltas.append(WaitDelta(cls, c_ms, b_ms, delta, ratio))
+    w_deltas.sort(key=lambda w: (w.delta_ms is not None, w.delta_ms or 0), reverse=True)
 
     sql_deltas = tsql.analyze_sql_deltas(sql_compare_rows, (), ())
     cfg_diffs = tuple(dict(r) for r in config_diff_rows if isinstance(r, Mapping))
@@ -273,6 +283,19 @@ def collect_compare(
     )
 
 
+def _render_sql_windows(sqls: Sequence[tsql.SqlDeltaItem]) -> List[str]:
+    business = [s for s in sqls if not s.is_maintenance][:3]
+    lines = ["- **Top SQL 窗口计时**："] if business else []
+    for item in business:
+        if item.delta_db_ms is None:
+            lines.append("  - sql_id=%s：故障窗口实测 %d 次、累计 %.1fms，可见基线缺少同对象的完整计数。"
+                         % (item.sql_id, item.cur_calls, item.cur_db_ms))
+        else:
+            lines.append("  - sql_id=%s：增量占比 %.1f%%，驱动=%s%s" % (item.sql_id, item.delta_share_pct,
+                         item.driver, "（计划跳变）" if item.plan_drifted else ""))
+    return lines
+
+
 def render_compare_markdown(report: CompareReport) -> str:
     """将时段对比渲染为精简 Markdown 概要(≤2 KB)。"""
     ratio_s = ("（%.2fx）" % report.db_time_ratio) if report.db_time_ratio is not None else ""
@@ -282,19 +305,19 @@ def render_compare_markdown(report: CompareReport) -> str:
         (("- **数据库总耗时**：%.1fms vs %.1fms（%+.1fms%s）" % (report.cur_db_time_ms, report.base_db_time_ms,
            report.db_time_delta_ms, ratio_s)) if report.db_time_delta_ms is not None else "- 时间模型差值缺少可比的完整快照"),
     ]
-    if report.wait_deltas:
-        top_w = report.wait_deltas[:3]
+    top_w = [w for w in report.wait_deltas if w.delta_ms is not None][:3]
+    if top_w:
         lines.append("- **等待类变化**：" + "；".join(
             "%s %+.1fms（%.1f→%.1f）" % (w.wait_class, w.delta_ms, w.base_ms, w.cur_ms) for w in top_w
         ))
     else:
         lines.append("- 两个窗口缺少可比较的等待计时")
-    biz_sqls = [s for s in report.sql_deltas if not s.is_maintenance][:3]
-    if biz_sqls:
-        lines.append("- **Top SQL 变化拆解**：")
-        for s in biz_sqls:
-            lines.append("  - sql_id=%s：增量占比 %.1f%%，驱动=%s%s"
-                         % (s.sql_id or "?", s.delta_share_pct, s.driver, "（计划跳变）" if s.plan_drifted else ""))
+    for w in report.wait_deltas:
+        if w.delta_ms is None:
+            cur = "未取得" if w.cur_ms is None else "%.1fms" % w.cur_ms
+            base = "未取得" if w.base_ms is None else "%.1fms" % w.base_ms
+            lines.append(f"- {w.wait_class} 的故障段计时{cur}，基线段计时{base}。")
+    lines.extend(_render_sql_windows(report.sql_deltas))
     if report.config_diffs:
         names = [str(r.get("param_name") or r.get("name") or r.get("param") or "?") for r in report.config_diffs[:5]]
         lines.append("- **快照间参数变更（%d 项）**：%s" % (len(report.config_diffs), "、".join(names)))

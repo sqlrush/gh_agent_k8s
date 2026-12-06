@@ -12,7 +12,7 @@
 # 每道题的标准解放在 tasks/<题>/oracle/:
 #   solve.sh    智能体该执行的技能命令,一行一条({session} 会换成登录得到的会话句柄)
 #   answer.md   标准回答(满足本题的门槛与程序检查;评委那部分不在这里判)
-# 判分:rewardkit 跑 tests/gates/ 与 tests/quality/ 里的 checks.py(不带评委 toml)。gates 全过、程序检查全过 = 题目自检通过。
+# 判分时加载硬门和所有 Python 质量项，排除评委配置。全部程序判据通过即自检通过。
 set -euo pipefail
 exec < /dev/null   # docker compose exec 会读标准输入:放在 while read 循环里调用时会把后面的题目名吃掉
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -109,7 +109,7 @@ _OG_TAG=""
 
 if [ "$solve_rc" -ne 0 ]; then exit "$solve_rc"; fi
 
-# 只跑程序化部分:把 gates/ 与 quality/ 的 checks.py(和 reward.toml)连同公共件放进一个临时目录,不带评委 toml
+# 只装入程序判据及硬门权重，排除质量目录里的评委配置。
 verify_rc=0
 "${DC[@]}" exec -T "${EXEC_ENV[@]}" main bash -c '
 set -e
@@ -117,7 +117,7 @@ V=/tmp/vt; rm -rf $V; mkdir -p $V/gates $V/quality
 cp /oracle/tests/*.py /oracle/tests/*.sql $V/ 2>/dev/null || true
 install -m 0444 /oracle/tests/gsdb_health_thresholds.md "$V/gsdb_health_thresholds.md"
 cp /oracle/tests/gates/checks.py /oracle/tests/gates/reward.toml $V/gates/
-cp /oracle/tests/quality/checks.py $V/quality/
+cp /oracle/tests/quality/*.py "$V/quality/"
 /opt/rk/bin/python -m rewardkit $V --workspace /data/workspace --output /logs/verifier/reward.json >/dev/null 2>/tmp/rk.err \
   || { tail -20 /tmp/rk.err; exit 1; }
 /opt/rk/bin/python -I -c "

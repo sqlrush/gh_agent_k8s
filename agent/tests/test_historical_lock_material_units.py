@@ -1,10 +1,13 @@
 """时段锁回看的覆盖信息经首诊和提交保留到写作素材。"""
 import json
 
-from test_wp5_memory_diagnose_cli_units import _FakeRunner, _load_diagnose_module
+from pathlib import Path
 
 
 def test_historical_lock_gap_survives_render_when_other_history_exists(tmp_path, monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent))
+    from test_wp5_memory_diagnose_cli_units import _FakeRunner, _load_diagnose_module
+
     monkeypatch.setenv("GSDB_HOME", str(tmp_path))
     cli = _load_diagnose_module()
     runner = _FakeRunner({"env.obs_coverage": [

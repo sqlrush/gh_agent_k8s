@@ -409,7 +409,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
         mem_store.record_conclusion(ledger.instance_key, pack)
         print(md, end="", flush=True)
         if os.environ.get("GSDB_RENDER_CALL"):
-            _print_render_receipt("GSDB_RENDER_WRITING ", pack, sections=sections, fallback=render_public_answer(submission))
+            _print_render_receipt("GSDB_RENDER_WRITING ", pack, sections=sections,
+                                  environment=renderer.ledger_environment(ledger), fallback=render_public_answer(submission))
         return 0
 
     return _return_judgment(args, ledger, res.violations)

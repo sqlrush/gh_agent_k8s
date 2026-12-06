@@ -8,6 +8,7 @@ from .assessment import HISTORY_COVERAGE_SOURCES, WINDOW_EVIDENCE_GAP, WINDOW_FO
 from .candidates import action_candidates
 from .dispatch import branch_command
 from .knowledge import lock_comparisons
+from .lock_chain import estimated_lock_seconds
 from .pack import TriagePack
 
 MAX_SUMMARY_BYTES = 2048
@@ -51,7 +52,8 @@ def _lock_sample_line(item):
                  and r.get("holder_sessionid") == sample["holder_sessionid"]), {})
     details = ["等待方会话 " + sample["sessionid"]]
     if pair.get("locktype"):
-        details.append("锁记录 " + " ".join(str(pair[k]) for k in ("locktype", "lock_object", "locktag") if pair.get(k)))
+        fields = ("locktype",) if pair["locktype"] == "transactionid" else ("locktype", "lock_object", "locktag")
+        details.append("锁记录 " + " ".join(str(pair[k]) for k in fields if pair.get(k)))
     details.append("等待方当前语句 " + _brief(sample["query"], 200))
     return "，".join(details)
 
@@ -63,6 +65,7 @@ def _evidence_lines(pack: TriagePack) -> List[str]:
                 if ev.source in sources and ev.confirmed and ev.kind == "measured"]
     lines = []
     shown = set()
+    by_id = {ev.id: ev for ev in pack.evidence}
     for group in pack.candidate_causes:
         lines.append("候选 %s %s｜已核实证据组 %s" % (
             group["candidate_id"], group["title"], "、".join(group["evidence_ids"])))
@@ -70,7 +73,14 @@ def _evidence_lines(pack: TriagePack) -> List[str]:
             lines.append("该根会话的回滚风险已采样。分支回包后直接 render，选用此候选即可带入。")
         for fact in group["facts"]:
             if fact["id"] not in shown:
-                lines.append("- [%s] %s" % (fact["id"], fact["summary"]))
+                summary = fact["summary"]
+                item = by_id.get(fact["id"])
+                if item and item.metric == "root_waiters" and len(item.waiter_statements) == 1:
+                    age = estimated_lock_seconds(item, item.waiter_statements[0])
+                    if age is not None:
+                        clock = f"等待方语句最长已运行 {age:.1f}s"
+                        summary = summary.replace(clock + "）", clock + "，这段时间基本都在等锁）", 1)
+                lines.append("- [%s] %s" % (fact["id"], summary))
                 shown.add(fact["id"])
     for ev in pack.evidence:
         if ev.id in shown and ev.metric == "root_waiters":

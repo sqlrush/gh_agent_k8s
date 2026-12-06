@@ -130,7 +130,7 @@ def _build_change_timeline(
         obj = ".".join(p for p in (row.get("schema_name"), row.get("object_name")) if p)
         events.append(tl.make_event(
             ts, source="change.recent_ddl", category="ddl",
-            summary="DDL 变更(%s): %s" % (_ddl_kind(row), obj or "未知对象"),
+            summary="DDL 对象目录(%s): %s" % (_ddl_kind(row), obj or "未知对象"),
             objects=(obj,) if obj else (),
         ))
     for row in stats:
@@ -221,25 +221,55 @@ def _trim_utf8(text: str, max_bytes: int) -> str:
     return cut + suffix
 
 
-def render_changes_markdown(report: ChangesReport, *, detail: bool = False) -> str:
+def _catalog_chronology(events: Sequence[tl.TimelineEvent]) -> str:
+    """在统一时区的秒级时间线上分别比较目录、统计记录与两个时间基准。"""
+    seconds = {event.ts for event in events if event.category in ("ddl", "stats")}
+    if not seconds:
+        return ""
+    first, last = min(seconds), max(seconds)
+    anchor_names = {"restart": "实例启动", "stats_reset": "统计重置"}
+    anchors: Dict[str, List[str]] = {}
+    for event in events:
+        if event.category in anchor_names:
+            anchors.setdefault(event.ts, []).append(anchor_names[event.category])
+    facts = []
+    for ts, names in anchors.items():
+        anchor = "和".join(names)
+        relations = [phrase for observed, phrase in (
+            (first < ts, f"早于{anchor}"), (ts in seconds, f"与{anchor}同秒"), (last > ts, f"晚于{anchor}"),
+        ) if observed]
+        if len(relations) == 1:
+            facts.append("有时间戳的记录均" + relations[0] + "。")
+        else:
+            facts.append("，".join("有记录" + relation for relation in relations) + "。")
+    return "".join(facts)
+
+
+def render_changes_markdown(report: ChangesReport, *, detail: bool = False, environment: str = "") -> str:
     """渲染变更追溯输出:概要模式硬控 ≤1.5 KB,明细模式展开全量对象与参数差异。"""
     lines: List[str] = [
+        *(["- 实例环境：" + environment] if environment else []),
         "## 近期变更追溯（近 %d 小时）" % report.hours,
         "- 重启/重置：启动 `%s`%s ｜ 统计重置 `%s`" % (
             report.start_time or "未知",
             "（窗口内重启）" if report.restarted_within_window else "",
             report.stats_reset or "未知",
         ),
-        "- 变更汇总：" + report.count_summary(),
+        "- 采集结果：" + report.count_summary(),
     ]
-    reset_seconds = {event.ts for event in report.timeline if event.category in ("restart", "stats_reset")}
     if report.ddl_items or report.stats_items:
-        overlap = any(event.ts in reset_seconds for event in report.timeline if event.category in ("ddl", "stats"))
-        observation = "部分目录或统计记录与启动或统计重置记录落在同一秒。" if overlap else "目录与统计时间只用于核对先后。"
-        lines.append("- " + observation + "操作原因待核对同一对象、该时段的审计或变更记录。")
+        chronology = _catalog_chronology(report.timeline)
+        if chronology:
+            lines.append("- 时间先后：" + chronology)
+        sources = []
+        if report.ddl_items:
+            sources.append("数据库 DDL 审计")
+        if report.stats_items:
+            sources.append("统计维护作业日志")
+        lines.append("- 核实操作及事由时，按对象名和记录时间查阅相应的" + "、".join(sources) + "或已执行的变更单。")
     ddl_cap = len(report.ddl_items) if detail else 5
     if report.ddl_items:
-        lines.append("### DDL 变更")
+        lines.append("### DDL 对象目录")
         for r in report.ddl_items[:ddl_cap]:
             obj = ".".join(p for p in (r.get("schema_name"), r.get("object_name")) if p)
             ts = r.get("mtime") or r.get("ctime") or ""

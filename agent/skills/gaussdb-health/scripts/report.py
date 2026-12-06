@@ -280,9 +280,9 @@ def _idle_transaction_context(ev, sub_results):
             line += f"{label}：{query}"
         lines.append(line)
     lines.extend(_idle_lock_coverage(ev, sub_results))
-    lines.append("最后语句是请求文本，不含执行结果或受影响行数。即使能读到 UPDATE，也无法仅凭这段文本确认匹配了行、改变了哪些行或仍持有行锁。")
-    lines.append("空闲事务的状态时长只说明事务尚未结束。两个会话的锁请求确实冲突时才可能等待。具体冲突行、锁粒度及持锁时长按对应锁采样说明，是否复现取决于当时的锁请求。")
-    lines.append("登录建档的超时设置取自建档连接。给某个业务会话认定生效值或给后来请求计算等待上限，须有该会话的参数实测。")
+    lines.append("最后可见语句未记录执行结果和受影响行数，具体冲突行以同期锁样本为准。")
+    lines.append("空闲事务仍未结束，后来的请求若与它持有的锁冲突便会等待。")
+    lines.append("登录画像给出了已采到的超时参数，个别会话可能单独设置。")
     lines.append("先请应用负责人核对连接归属和这笔业务事务，决定提交或回滚，再复查空闲事务和阻塞链。只有应用侧无法处理、核实目标仍在阻塞、评估回滚影响并取得本次明确授权后，DBA 才可人工中断。")
     return lines
 

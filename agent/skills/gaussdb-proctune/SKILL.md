@@ -1,7 +1,7 @@
 ﻿---
 name: gaussdb-proctune
 version: 2.5.2
-description: "通过内置脚本对 OpenGauss/GaussDB 存储过程做深度调优和证据化验证。仅在用户要定位慢过程根因、分析并优化过程里的游标 SELECT、验证索引或改写是否真的有效、拿到可落地且带收益证明的过程优化建议时使用，包括“优化这个存储过程”“调一下这个过程”“看看游标 SQL 怎么优化”“这个过程有没有可验证的优化方案”“这个过程改哪里最值”“帮我验证这个优化思路有没有收益”等请求。触发后运行 scripts/proctune.py 和 scripts/verify.py，输出带证据链、可解释原因和已验证收益的过程调优结论；如果用户只是想看过程源码、找热点、判断是不是循环里查库，不要优先使用本 skill，应先走 gaussdb-procinfo。"
+description: "通过内置脚本对 OpenGauss/GaussDB 存储过程做深度调优和证据化验证。仅在用户要定位慢过程根因、分析并优化过程里的游标 SELECT、验证索引或改写是否真的有效、拿到可落地且带收益证明的过程优化建议时使用，包括“优化这个存储过程”“调一下这个过程”“看看游标 SQL 怎么优化”“这个过程有没有可验证的优化方案”“这个过程改哪里最值”“帮我验证这个优化思路有没有收益”等请求。先运行 scripts/proctune.py collect；动态目标缺少实参时先追问，只在有游标改写待验证时运行 scripts/verify.py；如果用户只是想看过程源码、找热点、判断是不是循环里查库，不要优先使用本 skill，应先走 gaussdb-procinfo。"
 allowed-tools: ["exec", "read"]
 compatibility: opencode
 metadata:
@@ -43,12 +43,13 @@ metadata:
    登录之后本 skill **不需要传 `-c`** —— 省略时自动用登录选定的那条连接；只有要临时换一个库时才显式传 `-c <连接名>`。
    **api 模式下每条命令都要带 `--session <句柄>`**：句柄是 gaussdb-login 在**本对话里**登录成功时输出的那一串（平台也可能按用户注入环境变量 `GSDB_SESSION`）。不带句柄的命令会被拒绝并提示「本对话未登录」——这时让用户先 gaussdb-login 登录，**不要自己挑一个**、不要猜、不要去看会话目录；别人的会话对本对话不可见，换一个对话要重新登录。
    **不要自己去读 config.yaml 挑名字**：不同应用下可能有同名连接，猜错会在另一个库上做诊断，而输出看起来完全正常。口令在 `{baseDir}/../common/credentials/*.enc`，由脚本解密，**你不要去读/解密它**。
-2. **采集证据——两条命令，中途不停。**
+2. **先采集目标过程，再按结果决定下一步。**
 
    ```bash
-   python3 {baseDir}/scripts/proctune.py collect      -c <conn> --summary <schema.proc | schema.package.proc>   # 结构发现 + 运行时归因（≤2 KB 摘要与调度计划，全量落盘）
-   python3 {baseDir}/scripts/proctune.py tune-cursor  -c <conn> <schema.proc | schema.package.proc>             # 每个合规游标的证据 + 索引硬验证
+   python3 {baseDir}/scripts/proctune.py collect -c <conn> --summary <schema.proc | schema.package.proc>
    ```
+   若出现「需要用户提供的信息」，且用户尚未指明慢调用实际使用的参数或目标，把摘要中的形参名、候选取值和问句直接写入本轮答复，到此停手。源码列出的取值只说明可以调用哪些目标；确认慢的那一个后，只采那个目标。用户已经指明时直接接着查。
+   发现可验证的只读游标时，才对该过程运行 `proctune.py tune-cursor -c <conn> <过程名>`。
    若 `collect --summary` 输出 `mode=fanout` 调度计划（含 ≥2 条独立热点嵌套语句），可在同一步并发派发 `gsdb-worker` 子代理（最多 3 支，每支返回 ≤1 KB JSON）查证执行计划后汇总，严控 60 秒响应；最终回答按「## 回答模板」聚焦最该改的一段与一条主方案。
 
    **包（Package）内的过程照样能分析**：GaussDB/openGauss 把包体里的过程登记在 pg_proc 里，脚本联 gs_package 取源码。慢 SQL 里
@@ -153,6 +154,8 @@ JSON
 ### 本技能的正文：存储过程优化（聚焦关键热点，有骨架不填表）
 
 可用 `**根因**` / `**优化建议**`（或不需要改时用 `**结论**`）做轻量骨架，自然段落说清建议改、不需要改还是需要补充信息（慢在被调用子过程时直说本过程不用改）：
+
+当动态目标取决于实参且慢调用取值未知时，本轮正文只需说明该过程如何分派，点名形参和源码里可见的取值，直接问用户平时传哪些值、哪一个最慢。收到后再针对该次调用调优。
 
 1. **核心热点**：聚焦真正耗时的关键片段或被调子过程，把实测耗时与库内机制讲透；若脚本提示多条独立热点嵌套 SQL 且给出 `fanout` 调度计划，一步并发派 `gsdb-worker` 验证后收敛。
 2. **最可靠的主做法**：给出最优改法、理由、收益依据（实测 / 估算 / 推断，未实测写「需实测」，不拿 cost 换算耗时）、风险与落地顺序（含「需人工执行」）；动态 SQL 缺入参时直接向用户提问，限制说明原样转告。

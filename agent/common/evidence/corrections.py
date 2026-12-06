@@ -9,7 +9,7 @@ from difflib import SequenceMatcher
 from .. import guc_policy
 from ..kb.text import normalize
 from . import action_policy, grounding, kb_policy, lock_scope
-from .schema import FollowupItem
+from .schema import DbNormalInfo, FollowupItem
 from ..triage.assessment import HISTORY_COVERAGE_SOURCES, WINDOW_FOLLOWUP
 from ..triage.candidates import candidate_causes
 
@@ -186,6 +186,8 @@ def _verbatim(value, rows, context=()):
     text = normalize(value).strip(" 。；;")
     if not text:
         return False
+    if grounding.sampled_wait_clause(text, rows):
+        return True
     boundary = re.compile(r"(?<![a-z0-9_$])" + re.escape(text) + r"(?![a-z0-9_$])", re.I)
     for source in (*_source_strings(context), *(grounding.item_text(r) for r in rows)):
         normalized = normalize(source)
@@ -775,6 +777,11 @@ def _status_material(m, judgment, rows):
         if judgment.actions:
             m.change("actions", [a.to_dict() for a in judgment.actions], "", "缺证时不采用处置建议")
             fields["actions"] = ()
+    elif status == "db_normal" and judgment.db_normal is None and m.ledger.stop_code == "STOP_DB_NORMAL":
+        metrics = tuple(it.summary for it in rows if it.source in (
+            "triage.time_model", "triage.top_sql", "triage.sql_window_current"))
+        if metrics:
+            fields["db_normal"] = DbNormalInfo("本次采样范围内未观察到数据库侧瓶颈。", metrics)
     elif status == "db_normal" and judgment.db_normal:
         dn = judgment.db_normal
         metrics = tuple(s for i, v in enumerate(dn.key_metrics) if (s := m.fact(f"db_normal.key_metrics[{i}]", v, rows)))

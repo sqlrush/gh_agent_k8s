@@ -362,6 +362,8 @@ def test_successful_render_identifies_only_the_current_writing_material(tmp_path
             assert block and block in remaining
             remaining = remaining.split(block, 1)[1]
         writer = "\n".join(receipt["sections"])
+        assert receipt["sections"][0].splitlines()[1] == "- 实例环境：" + receipt["environment"]["sentence"]
+        assert receipt["environment"]["kernel"] == "505.2" and "第一句话" in receipt["sections"][-1]
         assert "pid=1001" in writer and "回收持锁连接" in writer
         assert "### 正文禁提" not in writer and "以下提交原文未作为写作依据" not in writer
         fallback = receipt["fallback"]
@@ -369,6 +371,29 @@ def test_successful_render_identifies_only_the_current_writing_material(tmp_path
         assert "写作" not in fallback and "正文禁提" not in fallback
     else:
         assert not marker
+
+
+@pytest.mark.parametrize("status,expected", [
+    ("db_normal", "本次采样范围内未观察到数据库侧瓶颈"),
+    ("inconclusive", "当前还不能确定根因"),
+])
+def test_render_compact_status_returns_the_validated_receipt(tmp_path, monkeypatch, capsys, status, expected):
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path))
+    monkeypatch.setenv("GSDB_RENDER_CALL", "compact-render")
+    ledger = _make_ledger()
+    measured = replace(ledger.items[0], metric="realtime_active_sessions", value=0,
+                       contribution_pct=None, summary="活跃会话 0 个，等锁会话 0 个")
+    ledger = replace(ledger, items=(measured,), stop_code="STOP_DB_NORMAL")
+    path = save_ledger(ledger)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"status": status})))
+    assert _load_diagnose_module().main(["render", "--ledger", str(path), "--judgment=-"]) == 0
+    out = capsys.readouterr().out
+    material, receipt = out.split("GSDB_RENDER_WRITING ")
+    payload = json.loads(receipt)
+    assert payload["ledger_id"] == ledger.ledger_id and expected in payload["fallback"]
+    assert all(section in material for section in payload["sections"])
+    if status == "db_normal":
+        assert measured.summary in payload["fallback"]
 
 
 def test_diagnose_cli_render_past_45s_deadline_degrades_immediately(tmp_path, monkeypatch, capsys):

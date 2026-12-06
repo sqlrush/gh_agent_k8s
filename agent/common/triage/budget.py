@@ -95,6 +95,7 @@ def evaluate_stop_rules(
     top_cause_confirmed: bool = False,
     share_measure: str = "异常增量占比",
     db_normal_signal: bool = False,
+    historical_lock_confirmed: bool = False,
     evidence_gap: str = "",
     dominant_wait_class: str = "",
     steps_used: int = 1,
@@ -131,11 +132,13 @@ def evaluate_stop_rules(
         )
 
     # 规则 1: 主因解释增量 >= 70% 且已证实
-    if top_cause_confirmed and top_cause_share_pct >= EXPLAINED_SHARE_THRESHOLD:
+    if historical_lock_confirmed or (top_cause_confirmed and top_cause_share_pct >= EXPLAINED_SHARE_THRESHOLD):
         triggered.append(STOP_EXPLAINED)
+        reason = ("所问时段的落表采样已还原持锁方与等待方" if historical_lock_confirmed else
+                  "原因已确证，%s %.1f%%，停止扩展" % (share_measure, top_cause_share_pct))
         return StopDecision(
             should_stop=True, code=STOP_EXPLAINED,
-            reason="原因已确证，%s %.1f%%，停止扩展" % (share_measure, top_cause_share_pct),
+            reason=reason,
             dominant_wait_only=dominant_wait_class, elapsed_s=elapsed_s,
             steps_used=steps_used, budget=spec, triggered_rules=tuple(triggered),
         )

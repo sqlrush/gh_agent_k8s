@@ -293,7 +293,7 @@ def dim_waits(wd: Dict[str, Dict], th: WinThresholds, idle: bool) -> DimResult:
 # 终点在过去时,报告顶部「本次未采集到的维度」的说明(子 skill 只看此刻,不是被 --include 排除的)。
 # 2026-12-01 v1.5.5:锁阻塞从落表的活跃会话采样(gs_asp)回看;碰到最近还没落表的那段时,lockwait 给出的
 # 限制说明(common/limits.py 的 asp_recent_gap)由 past_sub_note(dims) 接在这段后面,没碰到就不出。
-PAST_SUB_NOTE = ("回看过去的时段：锁阻塞改从落表的活跃会话采样（gs_asp）回看，见「%s」；膨胀这类子 skill 只能看此刻，"
+PAST_SUB_NOTE = ("回看过去的时段：按你要求的起止时间从落表的活跃会话采样（gs_asp）回看锁阻塞，见「%s」；膨胀这类子 skill 只能看此刻，"
                  "本次没有运行 —— 对应的维度标了「回看不了」，原因见下面「无法查询的部分」；等待分布见「%s」。"
                  % (DIM_LOCKS, DIM_WIN_WAITS))
 
@@ -407,8 +407,8 @@ LOCK_CHAIN_ROWS = 8
 def _lockwait_json(cov: timewin.Coverage, script_path, timeout: int, conn: str):
     """(lockwait --from/--to 的 JSON 或 None, 出错时的最后一行报错)。"""
     argv = [sys.executable, str(script_path), "--format", "json",
-            "--from", cov.start.at.strftime("%Y-%m-%d %H:%M:%S"),
-            "--to", cov.end.at.strftime("%Y-%m-%d %H:%M:%S")]
+            "--from", cov.want_from.strftime("%Y-%m-%d %H:%M:%S"),
+            "--to", cov.want_to.strftime("%Y-%m-%d %H:%M:%S")]
     if conn:
         argv += ["-c", conn]
     try:
@@ -421,7 +421,7 @@ def _lockwait_json(cov: timewin.Coverage, script_path, timeout: int, conn: str):
 
 
 def lock_dim(cov: timewin.Coverage, script_path, timeout: int, conn: str = "") -> DimResult:
-    """过去时段的锁阻塞:交给 gaussdb-lockwait --from/--to 读落表的活跃会话采样(gs_asp),同一个评估窗口。
+    """过去时段的锁阻塞按用户给的起止读落表采样；锁记录毋须把时段放宽到累计计数器的快照。
 
     2026-12-01 v1.5.5:生产环境禁止查询 ASP 内存视图(厂商说明:dbe_perf.local_active_session 等概率触发死循环、
     内存耗尽、主备倒换),lockwait 只读落表的 gs_asp(lockwait.hist_*)。最近还没落表的那段看不到:标题里点名

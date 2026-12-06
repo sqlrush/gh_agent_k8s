@@ -146,6 +146,7 @@ export const GsdbToolScope = async ({ client, directory }) => {
         }
         if (kind === "diagnose-triage") await turns.required(input)
         if (kind === "diagnose-render") await turns.checkLedger(input, detail)
+        if (kind === "changes-environment") return turns.changes(input)
         if (kind) turns.render(input, kind)
         return
       }

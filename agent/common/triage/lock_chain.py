@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Dict, Tuple
@@ -110,6 +111,10 @@ def _edge_samples(links, pairs, snapshots, pid_sessions, root_id, root_pid):
             query, age = _sql(snapshot["query_sample"]), _age(snapshot.get("query_sec"))
         app = str(_first(matched, "waiter_app") or snapshot.get("app_name") or "")
         sample = {"sessionid": waiter, "holder_sessionid": holder, "app": app, "query": query}
+        if snapshot.get("wait_status"):
+            sample["wait_status"] = str(snapshot["wait_status"])
+        if holder != root_id and (holder_age := _age(_first(matched, "holder_xact_age_s"))) is not None:
+            sample["holder_xact_age_s"] = holder_age
         if age is not None:
             sample["query_age_s"] = str(age)
         if holder == root_id:
@@ -168,6 +173,27 @@ def analyze_lock_chain(chain_rows, long_xact_rows=(), pair_rows=(), snapshot_row
                   for sid, links in sorted(by_root.items(), key=lambda kv: (-len(kv[1]), kv[0])))
     return LockChainSummary(edge_count=len(edges), root_sessions=roots, total_waiters=len(edges),
                             has_cycle=cycle, long_xact_count=len(long_xact_rows))
+
+
+def estimated_lock_seconds(row, sample):
+    """同一条锁等待边上，用当前语句年龄作近似；不早于持锁事务开始。"""
+    age = _age(sample.get("query_age_s"))
+    if not age or not sample.get("sessionid") or not sample.get("holder_sessionid"):
+        return None
+    status = (sample.get("wait_status") or "").strip().lower()
+    if status and status != "acquire lock":
+        return None
+    matched = [p for p in (*row.waiter_pairs, *sample.get("locks", ()))
+               if p.get("waiter_sessionid") == sample["sessionid"]
+               and p.get("holder_sessionid") == sample["holder_sessionid"] and p.get("locktype")]
+    if not matched and status != "acquire lock":
+        return None
+    bound = _age(sample.get("holder_xact_age_s"))
+    if bound is None and (sample["holder_sessionid"] in row.objects or
+                          any(p.get("holder_sessionid") == sample["holder_sessionid"] for p in row.waiter_pairs)):
+        clock = re.search(r"事务已持续\s*([0-9.]+)\s*(?:s|秒)", row.summary.partition("持锁方语句")[0])
+        bound = _age(clock[1]) if clock else None
+    return age if bound is None or age <= bound else None
 
 
 def lock_evidence_fields(root):

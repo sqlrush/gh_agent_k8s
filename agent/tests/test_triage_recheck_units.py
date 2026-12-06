@@ -152,6 +152,35 @@ def test_user_incident_range_is_resolved_in_database_timezone_only_when_unambigu
         assert assessment.relative_window(ambiguous, "UTC", now) == ("", "")
 
 
+def test_recent_blocker_is_collected_once_and_rendered_from_the_historical_chain(tmp_path):
+    from common.evidence import from_triage_pack
+    from common.evidence.public_answer import render_public_answer
+    from common.evidence.submission import prepare_submission
+
+    query = "几分钟前卡住，现在已恢复，当时谁挡了谁？"
+    now = dt.datetime(2025, 8, 12, 10, 10, tzinfo=dt.timezone.utc)
+    begin, end = assessment.relative_window(query, "UTC", now)
+    assert (begin, end) == ("2025-08-12 10:00:00", "2025-08-12 10:10:00")
+    rows = {"lockwait.hist_status": [{"item": k, "value": v} for k, v in (
+                ("samples_in_window", "32"), ("asp_sample_interval", "1"), ("asp_flush_rate", "2"))],
+            "lockwait.hist_pairs": [{"waiter_sessionid": 71, "holder_sessionid": 42, "wait_event": "transactionid",
+                "waiter_mode": "ShareLock", "waiter_query": "update app.demo set n = ?",
+                "samples": 8, "first_seen": "2025-08-12 10:09:00", "last_seen": "2025-08-12 10:09:14"}],
+            "lockwait.hist_sessions": [{"sessionid": 71, "application_name": "writer-demo"},
+                {"sessionid": 42, "application_name": "holder-demo", "state": "idle in transaction"}]}
+    result = _triage(tmp_path, query, rows, begin_time=begin, end_time=end)
+    assert result.stop_decision.code == "STOP_EXPLAINED" and not result.dispatch_plan.branches
+    compact = json.loads(summary.render_triage_stdout(result).splitlines()[-1])
+    ledger = from_triage_pack(result, query_text=query)
+    validated = prepare_submission(ledger, compact)
+    assert validated.result.ok, validated.result.violations
+    assert [a.role for a in validated.judgment.actions] == ["根治"]
+    answer = render_public_answer(validated)
+    assert all(v in answer for v in ("holder-demo", "writer-demo", "71", "42", "约 16 秒", "app.demo", "事务边界"))
+    later = _triage(tmp_path, query, rows, begin_time="2025-08-12 10:11:00", end_time="2025-08-12 10:12:00")
+    assert not later.candidate_causes
+
+
 def test_direct_facts_and_sql_plans_group_by_object_and_keep_measured_comparisons(tmp_path):
     query = "下单更新卡住，报表查询变慢：select id from app.invoice where due = 3"
     data = {
@@ -237,7 +266,7 @@ def test_idle_blocker_keeps_both_application_actions_in_writing_material(tmp_pat
         assert action["text"] not in section
         assert all(clause in section for clause in action["text"].rstrip("。").split("，"))
     assert "用自己的话讲" in instructions and "没采到等待方语句" in instructions
-    assert "双方语句" not in instructions and "推断" in instructions
+    assert "双方语句" not in instructions and "同一行更新冲突" not in instructions
 
 
 def test_compact_template_keeps_applicable_rule_when_many_causes_use_space(tmp_path):

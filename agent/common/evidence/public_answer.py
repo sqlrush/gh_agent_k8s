@@ -4,9 +4,10 @@ import re
 from ..kb import citestyle
 from ..reports import metric_text
 from ..triage.knowledge import knowledge_guidance
+from ..triage.history import SOURCE as HISTORICAL_LOCK
 from .grounding import entries
 from .lock_scope import session_lock_total
-from .renderer import _format_kb_cite, _requested_plan_observation, change_review, environment_fields
+from .renderer import _format_kb_cite, _requested_plan_observation, change_review, environment_window, ledger_environment
 
 
 def _sentence(text):
@@ -14,17 +15,9 @@ def _sentence(text):
 
 
 def _setting(ledger):
-    alias, profile, window = environment_fields(ledger)
-    where = f"{alias}（{profile}）" if alias and profile else alias or profile
-    if not where:
-        return ""
-    if window == "当前采样":
-        version = re.fullmatch(r"([^，]+)，([^，]+ 兼容)，(主库|备机)", profile)
-        if version:
-            instance = f" {alias} " if alias else ""
-            return f"当前采样的{version[3]}{instance}运行 {version[1]}，采用 {version[2]}模式。"
-        return f"当前采样来自 {where}。"
-    return _sentence("本次核对的是 " + where + ("，评估时段为 " + window if window != "时段未记录" else ""))
+    environment = ledger_environment(ledger)
+    window = environment_window(ledger)
+    return environment.get("sentence", "") + ("评估时段为" + window + "。" if window != "时段未记录" else "")
 
 
 def _lock_finding(row):
@@ -49,6 +42,9 @@ def _root_paragraph(root, ledger):
     rows = entries(root.evidence_ids + root.confirm_check.all_ids(), ledger)
     finding = _sentence(root.title + subject)
     for item in rows:
+        if item.source == HISTORICAL_LOCK:
+            finding = _sentence(item.summary)
+            break
         if item.source == "triage.lock_chain" and item.metric == "root_waiters":
             observation = _lock_finding(item)
             finding = observation if root.title in ("空闲事务持锁阻塞后续请求", "根会话持锁阻塞后续请求") else finding + observation
@@ -152,12 +148,14 @@ def render_public_answer(submission):
         lines.append(_changes_paragraph(ledger, judgment))
     elif judgment.status == "inconclusive":
         inc = judgment.inconclusive
-        lines.append("当前还不能确定根因。" + "".join(_sentence(v) for v in (
-            inc.confirmed_so_far, inc.missing_evidence, inc.next_step)))
+        details = (inc.confirmed_so_far, inc.missing_evidence, inc.next_step) if inc else ()
+        lines.append("当前还不能确定根因。" + "".join(_sentence(v) for v in details))
     elif judgment.status == "db_normal":
         data = judgment.db_normal
-        lines.append("数据库侧正常。" + "".join(_sentence(v) for v in (
-            data.summary, *data.key_metrics, data.handoff_direction)))
+        if data:
+            lines.append("".join(_sentence(v) for v in (data.summary, *data.key_metrics, data.handoff_direction)))
+        else:
+            lines.append("本次缺少可用于说明数据库负载的采样指标。")
     elif judgment.status == "healthy":
         lines.append("本次巡检未发现需要处理的异常。")
     else:

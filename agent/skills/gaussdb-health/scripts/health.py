@@ -335,7 +335,7 @@ def _as_current_value(d):
 def _run_window(runner, args) -> int:
     """时段体检。能回看的维度两端相减;瞬时维度终点是此刻时给当前值,否则明列回看不了。"""
     try:
-        cov, _ck = window_mod.plan(runner, args.from_, args.to, args.window)
+        cov, clock = window_mod.plan(runner, args.from_, args.to, args.window)
     except ValueError as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
@@ -349,7 +349,8 @@ def _run_window(runner, args) -> int:
     ev.dims.append(window_mod.topsql_dim(cov, args.top, aggregate.script_path("gaussdb-topsql"),
                                          timeout, args.conn))
     subs = []
-    if cov.end.kind == "live":
+    past = cov.want_to < clock.db_now
+    if not past:
         # 终点是此刻:瞬时维度给当前值,标明是当前值 —— 它们回答「现在怎么样」,
         # 不回答「那段时间里怎么样」
         # 只传用户给的 --timeout(没给是 None,不往子 skill 传 —— 2026-12-01 v1.5.5 N4,见 aggregate.sub_skill_argv)
@@ -379,7 +380,6 @@ def _run_window(runner, args) -> int:
     d["span_note"] = cov.note
     # 2026-12-01 v1.5.5:限制说明(锁维回看碰到 gs_asp 还没落表的那段时才有)也进 JSON,与文字输出顶部那段
     # 同一份(只加字段)。终点是此刻时锁维给的是当前值,空串
-    past = cov.end.kind != "live"
     d["limits"] = window_mod.span_limits(ev.dims) if past else ""
     # 存档索引按它筛时间段(common/reports._window_summary)
     d["window"] = {"begin_ts": cov.start.at.strftime("%Y-%m-%d %H:%M:%S"),
@@ -420,9 +420,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--format", choices=["markdown", "json"], default="markdown")
     ap.add_argument("--timeout", type=int, default=None)
     # 时段体检:回看「某个时间段 / 最近 N 分钟」。不带这三个 = 原来的「此刻」巡检。
-    ap.add_argument("--from", dest="from_", default="", metavar="'YYYY-MM-DD HH:MM'",
-                    help="时段体检起点(数据库所在时区)。窗口取包住这段时间的快照 / 此刻,并说明实际评估的是哪一段")
-    ap.add_argument("--to", default="", metavar="'YYYY-MM-DD HH:MM'", help="时段体检终点;不给 = 到此刻")
+    ap.add_argument("--from", dest="from_", default="", metavar="时间",
+                    help="时段体检起点，支持数据库本地时间 YYYY-MM-DD HH:MM 或相对数据库此刻的 30m-ago")
+    ap.add_argument("--to", default="", metavar="时间", help="时段体检终点，如 2m-ago；省略时截至数据库此刻")
     ap.add_argument("--window", default="", metavar="10m", help="时段体检:最近这么久(10m / 2h / 1d)")
     args = ap.parse_args(argv)
     cli.apply_session_arg(args)

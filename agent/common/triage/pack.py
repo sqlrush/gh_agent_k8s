@@ -10,13 +10,13 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .. import action_risk, config as gconfig
+from .. import action_risk, config as gconfig, histchain
 from .. import timeline as tl
 from ..env_profile.parsers import build_summary_line
 from ..grmp.safe_call import SafeResult, collect_stale_findings, format_unavailable, safe_run
 from ..kb import env_weight as kbenv
 from ..kb import query as kbquery
-from . import assessment, budget as tbudget
+from . import assessment, budget as tbudget, history
 from .candidates import action_candidates, candidate_causes, case_action_material, fact_question, historical_question, kb_action_conditions, runbook_action_material
 from .dispatch import _CHANGE_CORROBORATION_RE, _SYS_OBJ_PREFIXES, _extract_sql_objects, _has_lock_conflict_signals
 from . import changes as tchanges
@@ -403,6 +403,7 @@ def _extract_triage_kb_features(
 def _build_triage_tasks(
     runner: Any,
     *,
+    query_text: str = "",
     begin_snap: Optional[int],
     end_snap: Optional[int],
     base_begin_snap: Optional[int],
@@ -434,6 +435,9 @@ def _build_triage_tasks(
                  "base_b": int(base_begin_snap), "base_e": int(base_end_snap), "limit": 15},
             )
     if begin_time and end_time:
+        if history.LOCK_QUESTION.search(query_text):
+            begin, end = (str(v) + ":00" if len(str(v)) == 16 else str(v) for v in (begin_time, end_time))
+            tasks["historical_locks"] = lambda: histchain.collect(runner, begin, end)
         tasks.update({} if has_snap else assessment.history_tasks(runner))
         tasks["diag.sql_plan_drift"] = lambda: safe_run(
             runner, "diag.sql_plan_drift", {"begin_time": begin_time, "end_time": end_time, "limit": 15},
@@ -511,6 +515,7 @@ def _collect_observations(runner, request, raw, skipped, env_profile, kb_dir, de
         kb_hits=kb_hits, root_share=root_share, snapshots=snapshots, skipped=skipped, stale_findings=stale,
         history_gap=assessment.history_gap(raw, request) if not rows("diag.sql_plan_drift") else "",
         lock_history_gap=assessment.lock_history_gap(raw, request),
+        historical_locks=tuple(history.evidence(raw.get("historical_locks"))),
         live_queries_ok=all(isinstance(raw.get(key), SafeResult) and raw[key].ok
                             for key in ("lockwait.chain", "topsql.top_sql")),
     )
@@ -520,9 +525,12 @@ def _finish_triage(runner, request, obs, *, instance_key, env_summary, env_profi
                    started_wall, started_mono, timeout_s, env):
     observed_at = "" if request.has_snap or request.begin_time else tl.format_ts(_dt.datetime.now(tl.TZ_SHANGHAI))
     evidence = _build_evidence(obs.time_model, obs.locks, obs.sqls, obs.changes, observed_at, env_profile)
-    if obs.history_gap:
+    if obs.historical_locks:
+        evidence = (*evidence, *(TriageEvidence(f"E{i}", history.SOURCE, "lock", **fields)
+                                 for i, fields in enumerate(obs.historical_locks, len(evidence) + 1)))
+    elif obs.history_gap:
         evidence = (TriageEvidence("E1", "triage.history_coverage", "environment", obs.history_gap),)
-    if obs.lock_history_gap:
+    if obs.lock_history_gap and not obs.historical_locks:
         # 简短的未确证提交只展示前几条实测，所问锁链的覆盖边界优先，已有证据编号照旧。
         coverage = TriageEvidence("E%d" % (len(evidence) + 1), "triage.lock_history_coverage",
                                   "environment", obs.lock_history_gap)
@@ -586,7 +594,7 @@ def collect_triage(
         env_summary = build_summary_line(env_profile.version_layer, env_profile.config_layer, env_profile.monitor_layer)
     env_summary = str(env_summary or "未建档实例")
     tasks, has_snap = _build_triage_tasks(
-        runner, begin_snap=begin_snap, end_snap=end_snap, base_begin_snap=base_begin_snap,
+        runner, query_text=query_text, begin_snap=begin_snap, end_snap=end_snap, base_begin_snap=base_begin_snap,
         base_end_snap=base_end_snap, begin_time=begin_time, end_time=end_time,
     )
     request = assessment.TriageRequest(

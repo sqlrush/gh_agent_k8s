@@ -52,9 +52,9 @@ def test_claims_come_from_the_cited_rows_and_changes_survive_round_trip(ledger):
     raw["data_interpretation"] = "调度器昨天启动了灾备切换；锁等待超时上限 lockwait_timeout=1800s"
     raw["actions"][0].update(risk_reason="业务已全量切换到异地，操作只需 3 秒")
     result, positive, excluded = material(ledger, raw)
-    for fact in ("21.3s", "lockwait_timeout=1800s", "采样 pid=139871", "需人工执行"):
+    for fact in ("21.3s", "库级配置 lockwait_timeout = 1800 秒", "采样 pid=139871", "需人工执行"):
         assert fact in positive
-    for wrong in ("800 秒", "约 21 秒", "灾备切换", "全量切换到异地", "3 秒"):
+    for wrong in ("锁等待 800 秒", "约 21 秒", "灾备切换", "全量切换到异地", "3 秒"):
         assert wrong not in positive and wrong in excluded
     assert not result.judgment.actions[0].why and not result.judgment.actions[0].verify
     assert result.judgment.actions[0].text == raw["actions"][0]["text"]
@@ -101,7 +101,7 @@ def test_candidate_expands_only_the_selected_group(ledger):
     assert not prepare_submission(ledger, raw).result.ok
 
 
-def test_statement_age_is_never_reported_as_time_waiting_for_that_lock(ledger):
+def test_statement_age_without_a_matched_edge_is_not_used_as_lock_wait(ledger):
     direct = replace(ledger.items[0], summary="09:12 根会话 pid=139871 持锁阻塞 app.orders 更新，"
                      "等待方语句最长已运行 23.4s")
     ledger = replace(ledger, items=(direct,) + ledger.items[1:])
@@ -136,9 +136,9 @@ def test_writer_finishes_on_the_measured_clocks_and_keeps_action_ownership(ledge
         assert first.executor == "DBA" and second.executor == "应用侧"
         assert first.owner == second.owner == "" and second.text == raw["actions"][1]["text"]
         assert "idle_in_transaction_session_timeout" not in positive and "36 秒" not in positive
-        source = excluded.partition("### 写作要求")[-1]
+        source = positive + excluded.partition("### 写作要求")[-1]
         assert "事务已持续 35.1s，等待方语句最长已运行 33.1s" in source and "36 秒" not in source
-        assert ("没有测得实际等锁时长" in source) == (not measured_wait)
+        assert "没有测得实际等锁时长" not in source and ("锁等待耗时 4 秒" in source) == bool(measured_wait)
 
 
 def test_measured_lock_and_separate_query_objects_use_their_own_causal_chains(ledger):
@@ -321,9 +321,9 @@ def test_writer_sections_preserve_only_the_selected_lock_facts(ledger, has_detai
     trusted = "\n".join(sections)
     assert "回收后所有业务已恢复" in full and "维护耗时 871 秒" in full
     assert all(x not in trusted for x in ("回收后所有业务已恢复", "维护耗时 871 秒", "### 正文禁提", "行锁"))
-    assert all(x in trusted for x in ("22.9s", "20.9s", "等待方语句开始计时", "只约束等待方", "回收对应的持锁连接"))
+    assert all(x in trusted for x in ("事务已持续 22.9s", "等待方语句最长已运行 20.9s", "库级配置 lockwait_timeout = 1800 秒", "回收对应的持锁连接"))
     assert ("ExclusiveLock" in trusted and "3.7 秒" in trusted) == has_detail
-    assert ("没有测得实际等锁时长" in trusted) == (not has_detail)
+    assert "基本都在等锁" not in trusted and "没有测得实际等锁时长" not in trusted
     assert render_writing_views(replace(sample, ledger_id="other"), submission)[1] == []
 
 
@@ -386,14 +386,15 @@ def test_configuration_values_keep_the_connection_that_sampled_them(ledger, metr
     sample = replace(ledger, items=(chain, profile, *ledger.items[2:], direct))
     for has_session_reading in (False, True):
         raw = judgment()
+        raw["data_interpretation"] = profile.summary
         ids = ["E1", "E2"] + (["E6"] if has_session_reading else [])
         raw["root_causes"][0]["evidence_ids"] = raw["actions"][0]["evidence_ids"] = ids
         sub = prepare_submission(sample, raw)
         assert sub.result.ok, sub.result.violations
         _, parts = render_writing_views(sample, sub)
         profile_lines = [line for line in parts[0].splitlines() if "1800" in line]
-        assert len(profile_lines) == 1 and "建档连接" in profile_lines[0]
-        assert "业务会话" in "\n".join(parts) and "生效值" in "\n".join(parts)
+        assert len(profile_lines) == 1 and f"库级配置 {metric} = 1800 秒（个别会话可能单独设置）" in profile_lines[0]
+        assert "建档连接" not in "\n".join(parts) and profile.summary not in "\n".join(parts)
         assert (direct.summary in parts[0]) == has_session_reading
 
 
@@ -508,8 +509,8 @@ def test_writing_separates_idle_duration_and_trend_from_a_point_in_time(ledger):
     selected = prepare_submission(ledger, judgment())
     assert selected.result.ok
     _, (_, instructions) = render_writing_views(ledger, selected)
-    assert "空闲时长从进入当前状态时算" in instructions
-    assert "另有时序样本才判断是否反复发生" in instructions
+    assert "持锁方已空闲" not in instructions and "反复发生" not in instructions
+    assert "没采到等待方语句" in instructions and "基本都在等锁" not in instructions
 
 
 def test_approved_facts_and_public_fallback_have_different_readers(ledger):

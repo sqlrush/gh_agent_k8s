@@ -17,7 +17,8 @@ function frames(raw, stream) {
 
 function inspect(raw, stream) {
   let text = "", finish, usage, invalid = false
-  for (const packet of frames(raw, stream)) {
+  const packets = frames(raw, stream)
+  for (const packet of packets) {
     usage = packet.usage || usage
     if (packet.error || !Array.isArray(packet.choices)) invalid = true
     for (const choice of packet.choices || []) {
@@ -28,7 +29,50 @@ function inspect(raw, stream) {
       if (choice.finish_reason != null) finish = choice.finish_reason
     }
   }
-  return { valid: !invalid && finish === "stop" && Boolean(text.trim()) && !TOOL_MARKER.test(text), usage }
+  return { valid: !invalid && finish === "stop" && Boolean(text.trim()) && !TOOL_MARKER.test(text), usage, packets, text }
+}
+
+function mentions(text, name, boundary) {
+  const term = name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")
+  return new RegExp("(?<![" + boundary + "])" + term + "(?![" + boundary + "])", "iu").test(text)
+}
+
+function hasEnvironment(text, {kernel, identifiers}) {
+  const first = text.split(/\n\s*\n|[。！？!?]|\.(?=\s|$)/u, 1)[0].normalize("NFKC").replace(/[`*]/gu, "")
+  const normalized = value => value.toLowerCase().replace(/[-\s]/gu, "")
+  const knownKernel = /^\d/u.test(kernel) ? Array.from(first.matchAll(/\d+(?:\.\d+)*(?:[- ](?:RC|SPC?)\d+|-[a-z0-9]+)?(?:\.SPC\d+)?/giu),
+    match => normalized(match[0])).includes(normalized(kernel)) : mentions(first, kernel, "A-Za-z0-9")
+  return knownKernel && (!identifiers.length || identifiers.some(name => mentions(first, name, "A-Za-z0-9_.-")))
+}
+
+function finishEnvironment(raw, response, stream, result, environment) {
+  if (!environment || !result.valid) return nativeResponse(raw, response)
+  // 跳过标题，核对首句。后面段落的版本或另一条历史记录不能代替本次环境。
+  const text = result.text.trim()
+  const prose = text.replace(/^(?:(?:#{1,6}\s+[^\n]+|\*\*[^*\n]{1,24}\*\*)\s*\n)+/u, "")
+  if (hasEnvironment(text, environment) || (prose !== text && hasEnvironment(prose, environment))) {
+    return nativeResponse(raw, response)
+  }
+  for (const packet of result.packets) {
+    const choice = packet.choices?.[0]
+    const part = stream ? choice?.delta : choice?.message
+    if (part?.content) {
+      part.content = environment.sentence + "\n\n" + part.content
+      break
+    }
+  }
+  const body = stream ? result.packets.map(p => "data: " + JSON.stringify(p) + "\n\n").join("") +
+    "data: [DONE]\n\n" : JSON.stringify(result.packets[0])
+  return nativeResponse(body, response)
+}
+
+// 专项查询仍可继续正常调用工具，只有完整的终答有环境补句。
+export async function changesResponse(response, stream, environment) {
+  if (!response.ok || !environment) return response
+  const raw = await response.text()
+  let result
+  try { result = inspect(raw, stream) } catch { return nativeResponse(raw, response) }
+  return finishEnvironment(raw, response, stream, result, environment)
 }
 
 function nativeResponse(raw, response) {
@@ -81,7 +125,7 @@ export async function awaitingSubmission(send, request, localReply, pending) {
 
 // 原始正文可能跨多个 SSE 事件，连最后一个事件也可能是调用标记。
 // 在交给引擎前核对整条回复，保留正常回复的原始事件、用量和结束原因。
-export async function writingResponse(send, request, fallback, localReply, signal) {
+export async function writingResponse(send, request, fallback, localReply, signal, environment) {
   let usage
   let reason = "写作正文为空、未完成或含工具协议"
   try {
@@ -90,7 +134,7 @@ export async function writingResponse(send, request, fallback, localReply, signa
       const raw = await response.text()
       const result = inspect(raw, Boolean(request.stream))
       if (result.valid) {
-        return nativeResponse(raw, response)
+        return finishEnvironment(raw, response, Boolean(request.stream), result, environment)
       }
       usage = result.usage
     } else {

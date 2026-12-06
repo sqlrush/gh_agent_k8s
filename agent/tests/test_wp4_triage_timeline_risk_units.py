@@ -603,14 +603,26 @@ def test_changes_cli_json_and_md_output(monkeypatch, capsys):
                                "creator": "dba", "mtime": "2026-12-04 09:30:00"}],
         "change.recent_stats": [],
     })
-    monkeypatch.setattr(mod.access, "for_conn", lambda _c, **_kw: fake)
+    conn = mod.config.Connection(name="demo", type="opengauss", host="demo", port=5432, database="inventory", user="")
+    profile = EnvProfile(instance_key=mod.instance_key_for(conn), built_at=_dt.datetime.now().isoformat(),
+                         summary_line="demo｜openGauss 7.0.0-RC3，主库")
+    monkeypatch.setattr(mod.config, "resolve", lambda _c: conn)
+    monkeypatch.setattr(mod.access, "runner_for", lambda _c, **_kw: fake)
+    monkeypatch.setattr(mod, "load_profile", lambda key: profile if key == profile.instance_key else None)
+    monkeypatch.setenv("GSDB_ENV_QUESTION", "demo 实例 inventory 库近期有哪些变更？")
     rc = mod.main(["--hours", "12", "--format", "json"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["hours"] == 12 and payload["ddl_count"] == 1
+    assert all(fact in payload["environment"] for fact in ("demo", "inventory", "7.0.0-RC3", "主库"))
+    assert any("DDL 对象目录" in event["summary"] for event in payload["timeline"])
 
     rc2 = mod.main(["--hours", "12", "--detail"])
-    assert rc2 == 0 and "idx_orders_dt" in capsys.readouterr().out
+    text = capsys.readouterr().out
+    assert rc2 == 0 and "`app.idx_orders_dt`" in text
+    assert payload["environment"] in text.splitlines()[0]
+    assert "均晚于实例启动和统计重置" in text
+    assert "DDL 审计或已执行的变更单" in text
 
 
 def test_triage_concurrency_env_clamping():

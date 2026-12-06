@@ -1,12 +1,13 @@
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { awaitingSubmission, writingResponse } from "./writing-response.js"
+import { awaitingSubmission, changesResponse, writingResponse } from "./writing-response.js"
 import { diagnosisQuestion, directCommand, MISSING_MATERIAL, submitTool, triageCommand } from "./diagnosis-submission.js"
 
 const FINAL_RECEIPT = "GSDB_RENDER_FINAL "
 const WRITING_RECEIPT = "GSDB_RENDER_WRITING "
 const RETRY_RECEIPT = "GSDB_RENDER_RETRY "
 const TRIAGE_CLOCK = "GSDB_TRIAGE_CLOCK "
+const CHANGES_ENV = "GSDB_CHANGES_ENV "
 const LOCAL_REPLY = "x-gsdb-diagnosis-final"
 
 // 本地交付已校验的原文，只有实际发起过写作请求且收到用量时才回传用量。
@@ -34,11 +35,27 @@ function verifiedSections(output, sections) {
   return sections
 }
 
+function verifiedEnvironment(output, value) {
+  if (!value || typeof value.sentence !== "string" || !value.sentence || /[\r\n]/u.test(value.sentence) ||
+      typeof value.kernel !== "string" || !value.kernel || !value.sentence.includes(value.kernel) ||
+      !Array.isArray(value.identifiers) || !value.identifiers.every(name =>
+        typeof name === "string" && name && value.sentence.includes(name))) return
+  if (output.split("\n").includes("- 实例环境：" + value.sentence)) return value
+  try { if (JSON.parse(output).environment === value.sentence) return value } catch {}
+}
+
+function rememberNames(session, environment) {
+  if (/^[a-f0-9]{64}$/u.test(environment?.target || "") && environment.identifiers.length) {
+    session.knownNames.set(environment.target, environment.identifiers)
+  }
+}
+
 function verifiedResult(result, call) {
   if (typeof result.output !== "string") return
   const lines = result.output.split("\n")
   for (const line of lines) {
-    const markers = call.kind === "diagnose-triage" ? [TRIAGE_CLOCK] : [FINAL_RECEIPT, WRITING_RECEIPT, RETRY_RECEIPT]
+    const markers = call.kind === "changes-environment" ? [CHANGES_ENV] :
+      call.kind === "diagnose-triage" ? [TRIAGE_CLOCK] : [FINAL_RECEIPT, WRITING_RECEIPT, RETRY_RECEIPT]
     const prefix = markers.find(prefix => line.startsWith(prefix))
     if (!prefix) continue
     let receipt
@@ -48,6 +65,8 @@ function verifiedResult(result, call) {
     if (typeof result.metadata?.output === "string") {
       result.metadata.output = result.metadata.output.split("\n").filter(row => row !== line).join("\n")
     }
+    if (prefix === CHANGES_ENV) return result.metadata?.exit === 0 ?
+      { environment: verifiedEnvironment(result.output, receipt.environment) } : undefined
     if (!receipt.ledger_id) return
     if (prefix === TRIAGE_CLOCK) {
       if (result.metadata?.exit === 0 && Number.isSafeInteger(receipt.deadline_ms)) return {
@@ -70,7 +89,8 @@ function verifiedResult(result, call) {
     if (result.metadata?.exit !== 0) return
     if (prefix === WRITING_RECEIPT) {
       const sections = verifiedSections(result.output, receipt.sections)
-      if (sections) return { sections, fallback: receipt.fallback, ledger: receipt.ledger_id }
+      if (sections) return { sections, fallback: receipt.fallback, ledger: receipt.ledger_id,
+        environment: verifiedEnvironment(sections[0], receipt.environment) }
     } else {
       const markdown = receipt.markdown
       if (typeof markdown === "string" && markdown.trim() && result.output.includes(markdown.trimEnd())) {
@@ -152,7 +172,8 @@ export class DiagnosisTurns {
   user({ sessionID, agent }, output) {
     const id = output?.message?.id
     if (!id || output.message.role !== "user" || !output.parts?.some(part => !part.synthetic)) return
-    const session = this.sessions.get(sessionID) || { calls: new Map(), closed: new Map(), pending: new Map(), tickets: new Map(), users: 0 }
+    const session = this.sessions.get(sessionID) || { calls: new Map(), closed: new Map(), pending: new Map(),
+      environments: new Map(), knownNames: new Map(), tickets: new Map(), users: 0 }
     if (session.user !== id) session.users += 1
     session.user = id
     session.agent = output.message.agent || agent
@@ -168,7 +189,8 @@ export class DiagnosisTurns {
     session.tickets.clear()
     for (const user of session.closed.keys()) if (user !== session.user) session.closed.delete(user)
     for (const user of session.pending.keys()) if (user !== session.user) session.pending.delete(user)
-    if (!session.closed.size && !session.pending.size) this.sessions.delete(id)
+    for (const user of session.environments.keys()) if (user !== session.user) session.environments.delete(user)
+    if (!session.closed.size && !session.pending.size && !session.environments.size && !session.knownNames.size) this.sessions.delete(id)
   }
 
   deleted(id) {
@@ -179,6 +201,14 @@ export class DiagnosisTurns {
   render({ sessionID, callID }, kind = "diagnose-render") {
     const s = this.sessions.get(sessionID)
     if (s && callID) s.calls.set(callID, { user: s.user, agent: s.agent, nonce: randomUUID(), kind })
+  }
+
+  async changes(input) {
+    const context = await this.context(input)
+    if (!context) return
+    this.render(input, "changes-environment")
+    const call = context.s.calls.get(input.callID)
+    if (call) call.question = context.parts.map(part => part.text || "").join("\n").slice(0, 8192)
   }
 
   async context(input) {
@@ -216,8 +246,13 @@ export class DiagnosisTurns {
   }
 
   shell({ sessionID, callID }, { env }) {
-    const call = this.sessions.get(sessionID)?.calls.get(callID)
+    const session = this.sessions.get(sessionID)
+    const call = session?.calls.get(callID)
     if (call) env.GSDB_RENDER_CALL = call.nonce
+    if (call?.question) env.GSDB_ENV_QUESTION = call.question
+    if (call && ["diagnose-render", "changes-environment"].includes(call.kind) && session.knownNames.size) {
+      env.GSDB_ENV_NAMES = JSON.stringify(Object.fromEntries(session.knownNames))
+    }
   }
 
   transport(config) {
@@ -238,6 +273,9 @@ export class DiagnosisTurns {
       if (final.compact) return localReply("", request)
       if (final.answer) return localReply(final.answer, request)
       headers.delete("content-length")
+      if (final.changes) {
+        return changesResponse(await upstream(url, {...init, headers}), Boolean(request.stream), final.environment)
+      }
       if (final.require) {
         if (final.direct) {
           const command = final.direct
@@ -251,17 +289,18 @@ export class DiagnosisTurns {
       }
       const writing = writingRequest(request, final, id)
       return writingResponse(() => upstream(url, { ...init, headers, body: JSON.stringify(writing) }),
-        writing, final.fallback, localReply, init?.signal || url?.signal)
+        writing, final.fallback, localReply, init?.signal || url?.signal, final.environment)
     }
   }
 
   async headers({ sessionID, message, model, agent }, output) {
     const s = this.sessions.get(sessionID)
-    if ((!s?.closed.size && !s?.pending.size) || !message?.id || !this.provider || model?.providerID !== this.provider) return
-    const source = s.closed.has(message.id) || s.pending.has(message.id) ? { user: message.id } : originalTurn(await this.history(sessionID), message.id)
+    if ((!s?.closed.size && !s?.pending.size && !s?.environments.size) || !message?.id || !this.provider || model?.providerID !== this.provider) return
+    const source = s.closed.has(message.id) || s.pending.has(message.id) || s.environments.has(message.id) ?
+      { user: message.id } : originalTurn(await this.history(sessionID), message.id)
     const closed = this.active(s, source.user)
     const pending = s.pending.get(source.user)
-    const final = closed || (pending?.require ? pending : undefined)
+    const final = closed || (pending?.require ? pending : s.environments.get(source.user))
     const compact = source.compact && agent === "compaction"
     if (compact && !closed) return
     if (!final || (!compact && final.agent && final.agent !== agent)) return
@@ -277,15 +316,24 @@ export class DiagnosisTurns {
     if (!call) return
     s.calls.delete(callID)
     const final = verifiedResult(result, call)
-    if (!final && call.kind !== "diagnose-triage") return
+    if (!final && !["diagnose-triage", "changes-environment"].includes(call.kind)) return
     // 同会话可能已排入下一条用户消息，工具 part 所属助手的 parentID 才是实际发起回合。
     const messages = await this.history(sessionID)
     const owner = this.assistant(messages, undefined, callID)
     const user = originalTurn(messages, owner?.parentID).user || (s.users === 1 ? call.user : undefined)
+    if (!user && call.kind === "changes-environment") return
     if (!user) throw new Error("无法关联本次诊断回执与原用户消息")
     if (s.closed.has(user)) return
     const prev = s.pending.get(user)
     const agent = owner?.agent || call.agent
+    if (call.kind === "changes-environment") {
+      rememberNames(s, final?.environment)
+      const previous = s.environments.get(user)
+      // 一个问题若查了不同实例或有一次没有环境资料，不能拿其中某个实例概括全部结果。
+      const single = !s.environments.has(user) || previous?.environment?.sentence === final?.environment?.sentence
+      s.environments.set(user, single && final?.environment ? {changes: true, agent, environment: final.environment} : null)
+      return
+    }
     if (!final) {
       const source = messages.find(message => message.info.role === "user" && message.info.id === user)
       const parts = source ? questionParts(source.parts) : user === s.user ? s.question : []
@@ -297,6 +345,7 @@ export class DiagnosisTurns {
       if (typeof result.metadata?.output === "string") result.metadata.output = result.output
       return
     }
+    rememberNames(s, final.environment)
     if (final.deadline !== undefined) {
       const deadline = Math.min(prev?.deadline ?? Infinity, final.deadline)
       const require = prev?.require || final.require

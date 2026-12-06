@@ -39,6 +39,8 @@ metadata:
    **不要自己去读 config.yaml 挑名字**：不同应用下可能有同名连接，猜错会在另一个库上做诊断，而输出看起来完全正常。口令在 `{baseDir}/../common/credentials/*.enc`，由脚本解密，**你不要去读/解密它**。
 2. **采集证据——一条命令，中途不停。**
 
+   历史时段直接按用户给的两个端点运行一次。例如“半小时前到十分钟前”传 `--from 30m-ago --to 10m-ago`，脚本以同一次数据库时钟读数换算。只有终点就是现在才用 `--window`。报告已经给出窗口、各项判定及采样缺口，直接据此回答，当前的 vacuum、锁和连接情况不能补证过去。
+
    ```bash
    python3 {baseDir}/scripts/health.py -c <conn>
    ```
@@ -53,13 +55,14 @@ metadata:
 
    `## Slow SQL` 与 `## Window Top SQL` **只列业务 SQL**（内核与数据字典、会话设置与事务控制、运维管理、中间件自身的语句都已排除），标题行写着「已排除 N 条非业务 SQL」，转告这一句即可，不要列出或复述系统 SQL。
    `## Slow SQL` 的表只有**已完成**的执行；**还在跑的长 SQL** 由 `SLOWSQL_RUNNING` 报（标题里「执行中超过 5m0s 的 SQL …」，证据带 pid 与 SQL 摘要）。用户问「为什么卡」时先看这一条；标题里「另有 N 条…在等锁」的不是 SQL 慢，是被锁挡住，去锁阻塞那几条找根。
-   发现空闲事务时，先看报告末尾的「空闲事务的实测与处置」。报告给出会话、从进入该状态算起的时长、最后语句的可见范围和同期锁采集情况。具体行、锁模式、持锁经过及此前卡顿的原因，都要核对对应对象和故障时段的锁样本。若现场只见一条截断的更新，只说明冲突操作可能等待。登录画像中的超时参数只在建档连接上采得，业务会话需另有实测才能确定生效值。
+   发现空闲事务时，先看报告末尾的「空闲事务的实测与处置」。报告给出会话、从进入该状态算起的时长、最后语句的可见范围和同期锁采集情况。具体行、锁模式、持锁经过及此前卡顿的原因，都要核对对应对象和故障时段的锁样本。若现场只见一条截断的更新，只说明冲突操作可能等待。超时参数沿用登录画像中的库级配置或具体会话设置。
    选项：`--include/--exclude <dims>` 裁剪维度。本地维度名：`overview,slowsql,xact,conn,logs,wal,repl,schema,storage,concurrency`；另外 `locks`、`waits`、`lwlock`、`bloat` 这四个名字继续有效，只是不再对应本地 collector，而是路由到子 skill（`locks`→`gaussdb-lockwait`，`waits`/`lwlock`→`gaussdb-waitevent`，`bloat`→`gaussdb-vacuum`）——已有的命令行不受影响。`--top N` 调列表条数；`--format json` 取结构化（额外带 `sub_skills`、`uncovered_capabilities` 两个字段）。**不要**为某一维度单独多跑命令；也不要看到 `--include locks` 就自己再单独跑一遍 lockwait——health 已经替你跑过了。
 
    **时段体检（用户说了时间：「最近 30 分钟」「昨天 10 点到 11 点」「10:46 到 11:07」）：**
 
    ```bash
    python3 {baseDir}/scripts/health.py -c <conn> --window 30m
+   python3 {baseDir}/scripts/health.py -c <conn> --from 30m-ago --to 10m-ago
    python3 {baseDir}/scripts/health.py -c <conn> --from '2026-10-17 10:46' --to '2026-10-17 11:07'
    ```
 
@@ -85,7 +88,7 @@ metadata:
      终点是此刻时归不到语句，脚本会说明，这时引导用户对那段时间跑 WDR。
    - 窗口几乎空闲时（`Window Load` 写「窗口几乎空闲」）脚本不判任何比例，**不要自己拿表里的数去算占比再下结论**。
 
-3. **加载方法论。** 阅读 `{baseDir}/references/gaussdb-health-methodology.md`，核对采集到的异常与豁免条件，只关联能证明业务影响的记录。阈值口径查 `{baseDir}/references/health-thresholds.md`。涉及具体慢 SQL 深调时导向 `/gaussdb-sqltune`，存储过程导向 `/gaussdb-proctune`。
+3. **按需核对方法论。** 报告已给出判定和覆盖范围时直接作答。遇到未解释的异常或豁免条件再查 `{baseDir}/references/gaussdb-health-methodology.md`，需要核实阈值时查 `{baseDir}/references/health-thresholds.md`。
 
 4. **三档分级与降噪（核心）**：按先后顺序把 `## Deterministic Findings` 分为三档，不再强制全覆盖罗列：
    - **已豁免 / 环境事实不告警**：命中本地或共享豁免清单的静默处理；单机无备库、未开归档、保留位置无效的复制槽（`restart_lsn=0/0` 等）属环境事实，不进异常问题。

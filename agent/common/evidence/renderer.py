@@ -18,6 +18,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Union
 
 from ..action_risk import assess_terminate_session
 from ..reports import metric_text
+from ..env_profile.store import public_environment
 from ..triage.candidates import candidate_causes, historical_question
 from ..triage.dispatch import explicit_select
 from ..kb import catalog as kbcatalog
@@ -26,7 +27,7 @@ from . import kb_policy
 from .corrections import _verbatim, change_coverage
 from .submission import Submission, prepare_submission
 from .gate import GateViolation, _condition_parts, _declared_conditions, _extract_kernel_version_str, _today_str
-from .grounding import _wait_times, duration_basis, entries, resolve_action_root, root_ids
+from .grounding import _wait_times, duration_basis, entries, recorded_summary, resolve_action_root, root_ids
 from .ledger import EvidenceItem, EvidenceLedger
 from .lock_scope import lock_sample_material, session_lock_total, supports_table_lock_claim
 from .schema import ActionItem, RootCause, StructuredJudgment
@@ -63,16 +64,15 @@ def _window_str(ledger: EvidenceLedger) -> str:
     return begin or end or "时段未记录"
 
 
-def environment_fields(ledger):
-    """按建档格式拆出别名和环境；旧档案的自由文本保持原值。"""
-    alias, separator, profile = ledger.env_summary.partition("｜")
-    if not separator:
-        profile, alias = alias, ""
+def environment_window(ledger):
     window = _window_str(ledger)
     if window == "now ~ now" or (window == "时段未记录" and (ledger.eval_window or {}).get("mode") == "realtime"):
         window = "当前采样"
-    alias = alias.strip() or (ledger.instance_key if not profile else "")
-    return (alias if alias and alias in ledger.query_text else ""), profile.strip(), window
+    return window
+
+
+def ledger_environment(ledger):
+    return public_environment(ledger.env_summary, ledger.instance_key, ledger.query_text)
 
 
 def _kb_source(ref_id, ledger, catalog):
@@ -110,10 +110,7 @@ def _sample_summary(item):
             subject = item.value.get("pid") or item.value["sessionid"]
             summary = "会话 %s 的事务与持锁采样。%s。%s" % (subject, card.rollback_cost, card.lock_level)
         return summary + " 写锁数为该会话合计，本条采样未按表统计。"
-    if item.source == "env.profile" and (item.category == "configuration" or item.metric.endswith("_timeout_seconds")):
-        summary = item.summary if "建档连接" in item.summary else "建档连接采样：" + item.summary
-        return summary + "（业务会话的生效值需单独采样）"
-    return item.summary
+    return recorded_summary(item)
 
 
 def _format_evidence_detail(ev_ids: Sequence[str], ev_map: Dict[str, EvidenceItem]) -> List[str]:
@@ -198,12 +195,11 @@ def _format_action_brief(act: ActionItem, ledger: EvidenceLedger, *, cause_title
 
 
 def _env_brief_lines(ledger: EvidenceLedger, status_label: str) -> List[str]:
-    alias, profile, window = environment_fields(ledger)
+    environment = ledger_environment(ledger)
     lines = [
         "【证据门校验通过｜写作素材】结论状态：%s" % status_label,
-        *(["- 实例环境（别名）：" + alias] if alias else []),
-        *(["- 实例环境：" + profile] if profile else []),
-        "- 评估时段：" + window,
+        *(["- 实例环境：" + environment["sentence"]] if environment else []),
+        "- 评估时段：" + environment_window(ledger),
     ]
     if ledger.reliability_warnings:
         lines.append("- 数据可信度提醒：%s" % "；".join(ledger.reliability_warnings[:2]))
@@ -434,38 +430,13 @@ def _root_brief(rc, ev_map):
     return lines
 
 
-_LOCK_AGE = re.compile(r"(?:事务已持续|持锁方已空闲|等待方语句(?:最长)?已运行)\s*\d+(?:\.\d+)?\s*(?:毫秒|分钟|小时|秒|ms|s)(?![a-z])", re.I)
-
-
 def _sample_wording(ledger, judgment):
-    """从每条锁链本轮原文取值，把主体、计时起点和单位一起交给写作者。"""
     lines = []
     for root in judgment.confirmed_root_causes():
         rows = entries(root.evidence_ids + root.confirm_check.all_ids(), ledger)
-        lock_rows = [row for row in rows if row.source == "triage.lock_chain" or row.category in ("lock", "lockwait")]
-        if not lock_rows:
-            continue
-        timed_locks = []
-        for item in lock_rows:
-            lines.extend(lock_sample_material(item))
-            ages = _LOCK_AGE.findall(item.summary)
-            if ages:
-                target = item.objects[0] if item.objects else root.primary_object
-                timed_locks.append("- 会话 %s 的计时读数：%s" % (target, "，".join(ages)))
-        lines.extend(timed_locks)
-        if any("持锁方语句 " in row.summary and any(s.get("query") for s in row.waiter_statements) for row in lock_rows):
-            lines.append("用 SQL 推断同一行，须在同一条等待边上核对两端语句的表和键值；锁模式只取实测锁记录。")
-        else:
-            lines.append("单端语句不足以推断锁粒度，只写实测阻塞关系和采到的锁对象。")
-        if timed_locks:
-            lines.append("事务年龄从持锁方事务开始计时，语句运行时间从等待方语句开始计时，空闲时长从进入当前状态时算。")
-        if any(row.metric == "root_waiters" for row in lock_rows):
-            lines.append("当前阻塞链反映采样当刻的情况，另有时序样本才判断是否反复发生。")
-        if (timed_locks or any(row.metric == "root_waiters" for row in lock_rows)) and not _wait_times(rows):
-            lines.append("这组记录没有测得实际等锁时长。")
-        if any("lockwait_timeout" in (row.metric, *row.objects) or row.metric == "lockwait_timeout_seconds"
-               or "lockwait_timeout" in row.summary for row in rows):
-            lines.append("锁等待超时只约束等待方。参数值须紧跟采样连接，等待会话的生效值需该会话实测。")
+        measured_wait = bool(_wait_times(rows))
+        for item in rows:
+            lines.extend(lock_sample_material(item, measured_wait=measured_wait))
     return list(dict.fromkeys(lines))
 
 
@@ -545,7 +516,7 @@ def _confirmed_instructions(judgment):
         lines.append("本次通过的处置优先级为 %s。每项审批只适用于这一动作、执行人和目标。"
                      "正文沿用原配对，另一个执行人或操作须有自己通过的记录。" % "、".join(priorities))
     lines.append("- 口吻：像资深 DBA 跟同事讲明白，每块内写连贯的自然段落；严禁出现「怎么做：」「为什么是它：」「做完看：」「风险：」这类逐项标签。")
-    lines.append("- 内容：把上面实测数字、基线/预期对比、因果链与机制讲透；按通过的建议顺序写，理由、复查和风险仅使用上面有依据的要素；事务年龄、等待方语句运行时间和实际等锁时长应各按原口径书写。数字多需对比可用小表，合法维护语句用代码块。")
+    lines.append("- 内容：把上面实测数字、基线/预期对比、因果链与机制讲透；按通过的建议顺序写，理由、复查和风险仅使用上面有依据的要素。数字多需对比可用小表，合法维护语句用代码块。")
     lines.append("- 严禁：不写未确证猜测（「可能是」/候选列表）；排除项留给「看排查过程」，不提与本次问题无关的其他发现或全景表；严禁写系统 SQL（如 pg_terminate_backend / pg_* / gs_*）。")
     if judgment.followup_prompt:
         followup = re.sub(r"[，,]?\s*(?:大约|约需|预计|约)\s*\d+(?:\.\d+)?\s*(?:分钟|秒)", "", judgment.followup_prompt)
@@ -681,6 +652,8 @@ def render_writing_views(
     if history:
         audit.extend(["", "### 旧案原文（保留供查证）", *history])
     instructions.extend(_sample_wording(ledger, judgment))
+    if ledger_environment(ledger):
+        instructions.append("第一句话带出素材首项的实例与环境，可和结论合写。")
     instructions.append("取证已结束，直接用自己的话讲给用户。把同一处置的审批、执行人、风险和复查融入做法；"
                         "保留实测数字、条件与知识出处。只输出正文。")
     trusted = [metric_text("\n".join(part).strip()) for part in (facts, instructions)]
@@ -775,13 +748,13 @@ def render_degraded_inconclusive(
         missing = "还缺少能将具体对象与故障时段、影响联系起来的实测依据"
         next_step = "请补充故障时段对应对象的运行记录，以便核对因果关系。"
 
-    env_str = metric_text(ledger.env_summary or ledger.instance_key)
-    win_str = _window_str(ledger)
+    environment = ledger_environment(ledger)
+    observed = environment.get("sentence", "").removeprefix("本次核对的是").rstrip("。") or "实例环境未记录"
     lines = [
         "**结论**",
         "",
         "当前还不能确定根因（%s，评估时段 %s）。已确认到这一步：%s；目前还差关键证据：%s。"
-        % (env_str, win_str, confirmed_so_far, missing),
+        % (metric_text(observed), environment_window(ledger), confirmed_so_far, missing),
         "",
         "**下一步**",
         "",

@@ -63,7 +63,7 @@ from common.lockmodes import conflicts  # noqa: E402
 import chain  # noqa: E402
 import deadlocklog  # noqa: E402
 import deadlockreport  # noqa: E402
-import histchain  # noqa: E402
+from common import histchain  # noqa: E402
 import histrender  # noqa: E402
 import locktypes  # noqa: E402
 import recovery  # noqa: E402

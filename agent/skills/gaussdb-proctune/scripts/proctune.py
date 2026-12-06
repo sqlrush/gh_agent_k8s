@@ -577,7 +577,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                         tasks = [tdispatch.branch_command(br, plan) for br in plan.branches]
                         full_md = "调度计划：mode=fanout\n" + "\n".join(tasks) + "\n" + full_md
                     detail = {"proc": args.proc, "markdown": full_md, "dispatch_plan": plan.to_dict()}
-                    out = output_split.emit_split("gaussdb-proctune", full_md, detail).summary
+                    summary = full_md
+                    if pe.dynamic and not pe.embedded and all(f.kind == "dynamic_sql" for f in pe.structure):
+                        summary = (f"# 过程 {_proc_name(pe.proc)}\n"
+                                   + dyncall.ask_section(pe.dynamic)
+                                   + "\n本轮到此。用户已给出慢调用取值时，直接查对应目标；缺少时，把上面的问题和取值转给用户。")
+                    out = output_split.emit_split("gaussdb-proctune", summary, detail).summary
                 else:
                     out = full_md
         else:

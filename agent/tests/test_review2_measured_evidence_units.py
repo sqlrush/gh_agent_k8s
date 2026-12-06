@@ -136,7 +136,7 @@ def test_config_timeout_keeps_snapshot_time_and_is_not_current_wait():
     time_model.add_lock_timeout(record, profile)
     source, category, summary, values = rows[0]
     assert (source, category, values["ts"], values["value"]) == ("env.profile", "configuration", profile.built_at, 1800)
-    assert "配置上限" in summary and "等待了" not in summary
+    assert summary == "库级配置 lockwait_timeout = 1800 秒（个别会话可能单独设置）"
 
 def test_second_reported_query_keeps_its_plan_when_the_model_omits_backticks():
     from common.evidence.grounding import _question_matches
@@ -304,8 +304,12 @@ def test_query_limit_supports_requested_cap_only(claim, expected):
     assert ungrounded_number(claim, [evidence]) == expected
 
 
-@pytest.mark.parametrize(('change_time', 'coincident'), [('2026-12-05 09:07:18', True), ('2026-12-05 09:07:19', False)])
-def test_change_timestamps_separate_coincidence_from_the_operation(change_time, coincident):
+@pytest.mark.parametrize(('change_time', 'ordering'), [
+    ('2026-12-05 09:07:17', '均早于实例启动和统计重置'),
+    ('2026-12-05 09:07:18', '均与实例启动和统计重置同秒'),
+    ('2026-12-05 09:07:19', '均晚于实例启动和统计重置'),
+])
+def test_change_timestamps_separate_coincidence_from_the_operation(change_time, ordering):
     started = '2026-12-05 09:07:18'
     rows = ({'schema_name': 'app', 'object_name': 'orders', 'mtime': change_time, 'creator': 'example_owner'},)
     stats = ({'schema_name': 'app', 'table_name': 'orders', 'last_analyze': change_time},)
@@ -313,6 +317,26 @@ def test_change_timestamps_separate_coincidence_from_the_operation(change_time, 
     report = changes.ChangesReport(hours=24, start_time=started, stats_reset=started, ddl_items=rows, stats_items=stats, timeline=events)
     for detail in (False, True):
         output = changes.render_changes_markdown(report, detail=detail)
-        assert ('记录落在同一秒' in output) is coincident
-        assert '同一对象、该时段的审计或变更记录' in output
-        assert all(word not in output for word in ('更可能', '重建', '首次装载', '启动后首次统计'))
+        assert ordering in output
+        assert '对象名和记录时间' in output and 'DDL 审计、统计维护作业日志或已执行的变更单' in output
+        assert all(word not in output for word in ('很可能', '更像是', '更可能', '重建', '首次装载', '首次统计'))
+
+
+def test_catalog_order_handles_distinct_anchors_and_mixed_records():
+    started, reset = '2026-12-05 09:07:17', '2026-12-05 09:07:18'
+    rows = ({'object_name': 'one', 'mtime': started}, {'object_name': 'two', 'mtime': '2026-12-05 09:07:19'})
+    events = changes._build_change_timeline(started, reset, rows, (), ())
+    report = changes.ChangesReport(hours=24, start_time=started, stats_reset=reset, ddl_items=rows, timeline=events)
+    output = changes.render_changes_markdown(report)
+    assert '有记录与实例启动同秒，有记录晚于实例启动' in output
+    assert '有记录早于统计重置，有记录晚于统计重置' in output
+    assert '与统计重置同秒' not in output and '统计维护作业日志' not in output
+
+
+def test_catalog_order_requires_a_parseable_record_and_anchor():
+    rows = ({'table_name': 'one', 'last_analyze': '未知'},)
+    events = changes._build_change_timeline('', '', (), rows, ())
+    report = changes.ChangesReport(hours=24, stats_items=rows, timeline=events)
+    output = changes.render_changes_markdown(report)
+    assert '时间先后' not in output and 'DDL 审计' not in output
+    assert '统计维护作业日志或已执行的变更单' in output

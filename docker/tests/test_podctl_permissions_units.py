@@ -131,6 +131,9 @@ def test_only_a_single_installed_diagnosis_render_gets_a_completion_receipt(root
         assert scope.shell(f"python3 {script} {suffix}", classify=True) == "diagnose-render"
     for command in (f"python3 {script} trace", f"python3 {script} render --help | wc -l", "echo GSDB_RENDER_FINAL"):
         assert scope.shell(command, classify=True) == ""
+    changes = f"python3 {root}/gaussdb-changes/scripts/changes.py --hours 24"
+    assert scope.shell(changes, classify=True) == "changes-environment"
+    assert scope.shell(changes + " | wc -l", classify=True) == ""
 
 
 @pytest.mark.parametrize("root", ["$GSDB_SKILLS_DIR", "/data/config/opencode/skills", str(podctl.toolscope.IMAGE_SKILLS)])

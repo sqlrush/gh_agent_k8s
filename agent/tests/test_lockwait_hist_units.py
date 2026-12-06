@@ -106,8 +106,10 @@ def test_history_names_only_the_waiter_sampled_on_the_same_chain():
     pair = PAIRS[:1]
     rep = hc.collect(FakeRunner(pairs=pair), BEGIN, END)
     assert "等待应用：fl:K1/mid1（会话 5142）" in hr.render_chains(rep)
+    assert hr.to_dict(rep)["chains"][0]["waiter_app"] == "fl:K1/mid1"
     missing = hc.collect(FakeRunner(pairs=pair, sessions=SESSIONS[:1]), BEGIN, END)
     assert "等待应用" not in hr.render_chains(missing)
+    assert hr.to_dict(missing)["chains"][0]["waiter_app"] == ""
     assert "fl:K1/root" in hr.render_roots(missing)
 
 

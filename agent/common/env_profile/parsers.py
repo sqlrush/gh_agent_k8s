@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..config import Connection
 from ..grmp.safe_call import SafeResult
-from .expectations import parse_memory_mb, sampled_timeouts
+from .expectations import connection_setting, parse_memory_mb, sampled_timeouts
 from .schema import (
     VERIFIED_ON_NOTE,
     AccountPrivs,
@@ -149,7 +149,7 @@ def build_param_layer(res: SafeResult) -> ParamLayer:
         if source and source != "default":
             nondefault.append({
                 "name": name, "setting": setting, "boot_val": boot,
-                "context": str(r.get("context") or ""), "kb_spec": None, "deviates_kb": False,
+                "context": str(r.get("context") or ""), "source": source, "kb_spec": None, "deviates_kb": False,
             })
     return ParamLayer(groups={g: v for g, v in groups.items() if v}, nondefault_params=tuple(nondefault))
 
@@ -380,6 +380,49 @@ def build_summary_line(
     return env_core
 
 
+def _public_profile(raw: str) -> tuple[str, str]:
+    """只复用已知的内核、版本、兼容模式和角色字段，旧摘要的自由文字不上屏。"""
+    fields = [part.strip() for part in re.split(r"[,，]", raw)]
+    release = r"\d+(?:\.\d+)*(?:-[A-Za-z0-9]+)?(?:\.SPC\d+)?"
+    kernel = re.match(r"(?:GaussDB(?: Kernel)?|openGauss(?:-lite)?|MogDB|PostgreSQL)"
+                      rf"(?:\s+({release}))?(?=$|[\s（(])", fields[0], re.I)
+    facts = [kernel[0]] if kernel else []
+    version = kernel[1] if kernel else None
+    if re.fullmatch(r"\d+(?:\.\d+)+(?:-(?:RC|SP)\d+)?", fields[0], re.I):
+        version = fields[0]
+        facts.append(version)
+    facts += [part for part in fields if re.fullmatch(r"(?:[A-Za-z]{1,12} 兼容|主库|备机|备库)", part)]
+    if kernel and (older := re.fullmatch(r"[（(](?:集中式|分布式)/([A-Z]+)模式[)）]\s*(主库|备机|备库)",
+                                        fields[0][kernel.end():])):
+        facts.extend((older[1] + " 兼容", older[2]))
+    return ("，".join(facts), version or facts[0]) if facts else ("", "")
+
+
+def answer_environment(summary: str, instance_key: str, question: str, *, previous_names: Sequence[str] = ()) -> dict:
+    """公开资料只引用建档环境和本题已经指明的目标，不把内部存储键当实例名。"""
+    parts = re.split(r"[｜|]", summary, maxsplit=1)
+    alias, profile = parts if len(parts) == 2 else ("", parts[0])
+    if profile.strip() == instance_key:
+        return {}
+    profile, kernel = _public_profile(profile)
+    if not profile:
+        return {}
+    target, _, database = instance_key.rpartition("__")
+    # 直连的键另带端口；只识别原样出现在题面里的 IP，不从键名还原主机名。
+    address = re.fullmatch(r"((?:\d{1,3}\.){3}\d{1,3})(?:-\d+)?", target)
+    identifiers = []
+    for name in (alias.strip(), address[1] if address else "", database if target else ""):
+        if name and name not in identifiers and (name in previous_names or
+                re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])", question, re.ASCII)):
+            identifiers.append(name)
+    names = [name for name in identifiers if name != database]
+    subject = "实例 " + "、".join(names) if names else "该实例"
+    if database in identifiers:
+        subject += " 的 " + database + " 库"
+    sentence = "本次核对的是" + subject + "（" + profile + "）。"
+    return {"sentence": sentence, "identifiers": identifiers, "kernel": kernel}
+
+
 def _instance_summary(profile: EnvProfile) -> str:
     extra_bits: List[str] = []
     os_rt = profile.config_layer.os_runtime
@@ -422,7 +465,8 @@ def format_login_summary(profile: EnvProfile, *, from_cache: bool = False) -> st
             mem_txt = "%.2fMB" % mb
         qmem = profile.param_layer.get("query_mem")
         qnote = ("（受 query_mem=%s 联动限制）" % qmem) if (qmem and qmem not in ("0", "0kB", "0MB")) else ""
-        beh_parts.append("建档连接的排序落盘线 work_mem≈%s%s" % (mem_txt, qnote))
+        scope = "当前连接" if connection_setting(profile.param_layer, "work_mem") else "库级配置"
+        beh_parts.append("%s work_mem≈%s%s" % (scope, mem_txt, qnote))
     if exp.conn_queue_threshold is not None:
         beh_parts.append("连接上限 %d" % exp.conn_queue_threshold)
     if exp.like_prefix_btree_usable is not None:

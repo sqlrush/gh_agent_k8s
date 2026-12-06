@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import List
 
-import histchain as hc
+from common import histchain as hc
 from common import limits
 from common.finding import Finding
 
@@ -158,6 +158,7 @@ def to_dict(rep: hc.HistReport) -> dict:
                         if st else {}),
             "gaps": [dict(g.__dict__) for g in rep.gaps],
             "truncated": rep.truncated,
-            "chains": [dict(c.__dict__, path=list(c.path)) for c in rep.chains],
+            "chains": [dict(c.__dict__, path=list(c.path), waiter_app=w.app if (w := rep.session(c.path[0])) else "")
+                       for c in rep.chains],
             "roots": roots,
             "pairs": [dict(p.__dict__, wait_s=hc.est_seconds(p, st.step_s)) for p in rep.pairs]}

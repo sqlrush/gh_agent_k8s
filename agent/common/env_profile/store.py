@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import json
 import os
 import pathlib
@@ -10,6 +11,7 @@ from typing import Optional
 
 from .. import io_util, session
 from ..config import Connection, state_dir
+from .parsers import answer_environment
 from .schema import SCHEMA_VERSION, EnvFingerprint, EnvProfile
 
 _DIRNAME = "env_profiles"
@@ -32,6 +34,19 @@ def instance_key_for(conn: Connection) -> str:
     target = session.target_of(conn)
     db = conn.route_db or conn.database or "postgres"
     return "%s__%s" % (_slug(target), _slug(db))
+
+
+def public_environment(summary: str, instance_key: str, question: str) -> dict:
+    """运行时只传同一对话已经公开过的目标名称，仍须与本次实际实例及数据库相符。"""
+    target = hashlib.sha256(instance_key.encode()).hexdigest()
+    try:
+        history = json.loads(os.environ.get("GSDB_ENV_NAMES") or "{}")
+    except ValueError:
+        history = {}
+    previous = history.get(target) if isinstance(history, dict) else None
+    environment = answer_environment(summary, instance_key, question,
+                                     previous_names=previous if isinstance(previous, list) else ())
+    return {**environment, "target": target} if environment else {}
 
 
 def profile_path(instance_key: str) -> pathlib.Path:

@@ -149,27 +149,40 @@ def _derive_autovacuum(params: ParamLayer, config: ConfigLayer) -> Tuple[Autovac
     )
 
 
+_SESSION_SOURCES = {"session", "client", "user", "database user", "interactive", "test", "override"}
+SESSION_OVERRIDE_NOTE = "（个别会话可能单独设置）"
+
+
+def connection_setting(params: ParamLayer, name: str) -> bool:
+    """pg_settings 明确报告连接、用户覆盖时，保留这次读数的作用域。"""
+    return any(row.get("name") == name and row.get("source") in _SESSION_SOURCES
+               for row in getattr(params, "nondefault_params", ()))
+
+
+def timeout_setting(name: str, seconds: float, *, connection: bool = False) -> str:
+    value = f"{name} = {seconds:g} 秒"
+    if seconds == 0:
+        value += "（关闭）"
+    return ("当前连接配置 " + value if connection else "库级配置 " + value + SESSION_OVERRIDE_NOTE)
+
+
 def sampled_timeouts(params: ParamLayer) -> str:
-    """只解释建档连接实际返回的超时参数。其他连接可以采用不同设置。"""
-    lock_s = parse_timeout_sec(params.get("lockwait_timeout"), "ms")
-    upd_s = parse_timeout_sec(params.get("update_lockwait_timeout"), "ms")
-    idle_s = parse_timeout_sec(params.get("idle_in_transaction_session_timeout"), "ms")
-    sess_s = parse_timeout_sec(params.get("session_timeout"), "s")
-    stmt_s = parse_timeout_sec(params.get("statement_timeout"), "ms")
-    parts: List[str] = []
-    if lock_s is not None:
-        parts.append(f"锁等待上限 {lock_s:.15g}s" if lock_s > 0 else "无锁等待超时")
-    if upd_s is not None and upd_s != lock_s:
-        parts.append(f"行更新等锁 {upd_s:.15g}s" if upd_s > 0 else "无行更新等锁超时")
-    if idle_s is not None:
-        parts.append(f"空闲事务超时 {idle_s:.15g}s" if idle_s > 0 else "空闲事务超时已关闭")
-    if sess_s is not None:
-        parts.append(f"session_timeout={sess_s:.15g}s")
-    if stmt_s is not None:
-        parts.append(f"单句超时 {stmt_s:.15g}s" if stmt_s > 0 else "单句超时已关闭")
-    if not parts:
-        return ""
-    return "建档连接的超时配置：" + "、".join(parts) + "。其他业务连接的生效值须独立采样，不能据此推算请求会等待多久或何时断开。"
+    scoped = {False: [], True: []}
+    labels = (("lockwait_timeout", "锁等待"), ("update_lockwait_timeout", "行更新等锁"),
+              ("idle_in_transaction_session_timeout", "空闲事务超时"), ("session_timeout", "会话超时"),
+              ("statement_timeout", "单句超时"))
+    for name, label in labels:
+        value = parse_timeout_sec(params.get(name), "s" if name == "session_timeout" else "ms")
+        if value is None:
+            continue
+        scoped[connection_setting(params, name)].append(
+            f"{name} = {value:g} 秒" + (f"（{label}已关闭）" if value == 0 else ""))
+    parts = []
+    if scoped[False]:
+        parts.append("库级配置 " + "、".join(scoped[False]) + SESSION_OVERRIDE_NOTE)
+    if scoped[True]:
+        parts.append("当前连接配置 " + "、".join(scoped[True]))
+    return "；".join(parts)
 
 
 def _derive_like_btree(version: VersionLayer, params: ParamLayer) -> Tuple[Optional[bool], str]:

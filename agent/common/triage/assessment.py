@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, 
 
 from .. import timeline as tl
 from ..grmp.safe_call import SafeResult, safe_run
-from . import budget, dispatch
+from . import budget, dispatch, history
 from .candidates import candidate_causes, fact_question
 from .changes import ChangesReport
 from .sql_delta import SqlDeltaItem
@@ -61,6 +61,7 @@ class Observations:
     stale_findings: Tuple[Dict[str, Any], ...]
     history_gap: str = ""
     lock_history_gap: str = ""
+    historical_locks: tuple = ()
 
 
 WINDOW_EVIDENCE_GAP = "本次未取得能够解释该时段故障的历史负载记录"
@@ -69,10 +70,15 @@ HISTORY_COVERAGE_SOURCES = ("triage.lock_history_coverage", "triage.history_cove
 
 
 def relative_window(query, db_timezone, now=None):
-    """只接受同一天、起止都明确的相对时段；多时段、跨日和含糊表述由调用方指定。"""
+    """日期时段按库时区解释；刚恢复的锁等待按最近十分钟搜索，以实际样本时间报告。"""
     day = r"(昨晚|昨夜|昨天|昨日|前天|今天|今日)"
     clock = r"([01]?\d|2[0-3])[:：]([0-5]\d)(?:[:：]([0-5]\d))?"
     matches = re.findall(day + r"\s*" + clock + r"\s*(?:到|至|[-~～—])\s*" + clock + r"(?![\d:：])", query)
+    if (history.LOCK_QUESTION.search(query) and re.search(r"几分钟前|刚才|刚刚", query)
+            and not re.search(day + r"|上周|\d+[年月日]|\d[-:]\d|仍在|一直到现在", query)):
+        zone = tl.resolve_tz(db_timezone)
+        end = (now or dt.datetime.now(zone)).astimezone(zone).replace(tzinfo=None, microsecond=0)
+        return str(end - dt.timedelta(minutes=10)), str(end)
     if len(matches) != 1 or len(re.findall(day, query)) != 1 or len(re.findall(clock, query)) != 2:
         return "", ""
     label, h1, m1, s1, h2, m2, s2 = matches[0]
@@ -102,8 +108,7 @@ def _outside_window(row, begin, end):
 
 def lock_history_gap(raw, request):
     """只就有明确时间范围的阻塞追问判定落表覆盖，不从其他计数推测谁挡了谁。"""
-    if not re.search(r"阻塞|锁等待|持锁|锁链|谁.{0,4}[挡堵拦]|谁.{0,4}被锁|\bblock(?:ed|ing)?\b",
-                     request.query_text, re.I):
+    if not history.LOCK_QUESTION.search(request.query_text):
         return ""
     begin, end = tl.parse_ts(request.begin_time), tl.parse_ts(request.end_time)
     coverage = raw.get("env.obs_coverage")
@@ -232,7 +237,7 @@ def plan_next(request: TriageRequest, obs: Observations, evidence, eval_window, 
     branches = _candidate_branches(request, obs, business_sqls, abnormal, roots, past, quiet_now)
     normal = (model.db_normal_signal or quiet_now) and not abnormal and not roots and not branches
     gap = ""
-    if (past or eval_window["mode"] == "window") and not (model.db_time_ms is not None or compared):
+    if (past or eval_window["mode"] == "window") and not (model.db_time_ms is not None or compared or roots):
         if any(sql.driver == "baseline_unobserved" for sql in business_sqls):
             if not (branches or roots):
                 gap = "已取得故障窗内的语句记录，基线缺少同一对象的完整样本，尚不能判断耗时变化或据此归因"
@@ -242,6 +247,8 @@ def plan_next(request: TriageRequest, obs: Observations, evidence, eval_window, 
         gap = "本次采样不足以将报告的现象与数据库对象建立因果联系"
     stop = budget.evaluate_stop_rules(
         tier=request.tier, mode=request.intent, top_cause_share_pct=share, share_measure=measure,
+        historical_lock_confirmed=bool(obs.historical_locks and roots and not branches and
+                                       all(root["facts"][0]["metric"] == "historical_root_waiters" for root in roots)),
         top_cause_confirmed=supported, db_normal_signal=normal, evidence_gap=gap,
         dominant_wait_class=model.dominant_wait_class, steps_used=1, elapsed_s=elapsed_s, skipped_items=obs.skipped,
     )

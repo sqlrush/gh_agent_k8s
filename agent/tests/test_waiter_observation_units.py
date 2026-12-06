@@ -125,8 +125,9 @@ def test_waiter_statement_and_locktag_survive_ledger_roundtrip_without_merging_t
     text = "\n".join(lock_sample_material(item))
     assert "事务已持续 91.0s" in item.summary and "持锁方已空闲 17.0s" in item.summary
     assert "等待方语句最长已运行 27.5s" in item.summary and not _wait_times([item])
-    assert input_pair["waiter_query"] in text and "transactionid" in text and input_pair["locktag"] in text
-    assert "锁记录中的表 app.orders" not in text and "锁记录未给出表或元组" in text
+    assert input_pair["waiter_query"] in text and "锁类型 transactionid" in text and "这段时间基本都在等锁" in text
+    assert item.waiter_pairs[0]["locktag"] == input_pair["locktag"] and input_pair["locktag"] not in text
+    assert "锁记录中的表 app.orders" not in text and "同一行更新冲突" not in text
     assert "语句涉及 app.orders" in item.summary and "没采到等待方语句" not in text
 
 
@@ -161,7 +162,7 @@ def test_emergency_waiter_sql_matches_the_same_stable_edge(tmp_path, blocked_by,
     assert (sample["query_sample"] in material) == visible
     assert ("没采到等待方语句" in material) != visible
     assert ("等待方语句最长已运行 0.0s" in item.summary) == visible
-    assert "持锁方本次空闲时长：未采到" in material and "持锁方已空闲" not in item.summary
+    assert "持锁方已空闲" not in item.summary + material and "基本都在等锁" not in material
 
 
 def test_legacy_ledger_never_claims_both_queries_or_idle_age():
@@ -171,7 +172,7 @@ def test_legacy_ledger_never_claims_both_queries_or_idle_age():
                                             summary="根会话 7(app, state=idle in transaction，事务已持续 90s)，持锁方语句 update app.t set x=2"))
     material = "\n".join(lock_sample_material(row))
     assert "没采到等待方语句" in material and "双方语句" not in material
-    assert "持锁方本次空闲时长：未采到" in material and "锁对象明细：未采到" in material
+    assert "持锁方已空闲" not in material and "基本都在等锁" not in material and "锁类型" not in material
 
 
 def test_root_lock_claim_accepts_its_own_direct_grant_only(tmp_path):
@@ -205,3 +206,62 @@ def test_compact_triage_shows_live_waiter_query_and_preserves_a_submittable_temp
     assert pair["waiter_query"] in text and "锁记录 transactionid" in text
     assert len(text.encode()) <= 2048 and "detail" in text
     assert json.loads(text.splitlines()[-1])["root_causes"][0]["candidate_id"]
+
+
+@pytest.mark.parametrize(("age", "holder_age", "status", "measured_wait", "approx"), [
+    (23.9, 26.1, "acquire lock", None, True),
+    (23.9, 1.0, "acquire lock", None, False),
+    (23.9, 26.1, "wait io", None, False),
+    (23.9, 26.1, "acquire lock", 3.7, False),
+])
+def test_approximate_wait_uses_the_same_edge_and_yields_to_a_direct_clock(
+        tmp_path, age, holder_age, status, measured_wait, approx):
+    from common.evidence.renderer import render_writing_views
+
+    pair = {**_pair("101", "21", "100", "20"), "waiter_wait_s": age,
+            "holder_xact_age_s": holder_age, "waiter_query": "update app.orders set price=5 where id=42"}
+    source = _rows([pair])
+    source["emergency.snapshot_capture"][0]["wait_status"] = status
+    case = _collect(tmp_path, source)
+    chain = next(i for i in case.items if i.metric == "root_waiters")
+    ids = [chain.id]
+    if measured_wait:
+        clock = ledger.EvidenceItem("E99", "lockwait.details", "等待方会话 101 实际等锁时长 3.7 秒",
+                                    category="lockwait", metric="wait_seconds", value=measured_wait, objects=("20", "101"))
+        case = replace(case, items=(*case.items, clock))
+        ids.append(clock.id)
+    allowed = ["等待方被挡了约 24 秒", "更新被阻塞 23.9 秒"] if approx else []
+    denied = ["等待方实际等锁时长 23.9 秒", "更新被阻塞约 25 秒"]
+    if not approx:
+        denied.append("等待方被挡了约 24 秒")
+    if measured_wait:
+        allowed.append("等锁 3.7 秒")
+    from common.evidence.grounding import ungrounded_number
+    for claim in allowed:
+        assert not ungrounded_number(claim, [i for i in case.items if i.id in ids])
+    for claim in (*allowed, *denied):
+        submission = prepare_submission(case, {"root_causes": [{"candidate_id": chain.id, "evidence_ids": ids,
+                                                                "evidence_points": [claim]}]})
+        assert submission.result.ok, submission.result.violations
+        _, (facts, writing) = render_writing_views(case, submission)
+        assert ("这段时间基本都在等锁" in writing) == approx
+        assert (claim in submission.judgment.root_causes[0].evidence_points) == (claim in allowed)
+        assert ("实际等锁时长 3.7 秒" in facts) == bool(measured_wait)
+
+
+@pytest.mark.parametrize(("waiter_sql", "same"), [
+    ("update app.orders set status='new', changed=now() where id=42;", True),
+    ("update app.orders set status='new' where id=43;", False),
+    ("update app.archive set status='new' where id=42;", False),
+    ("update app.orders set status='new' where id=42 or id=43;", False),
+    ("update app.orders set status='where id=42';", False),
+])
+def test_row_conflict_inference_needs_two_matching_update_targets_on_the_transaction_edge(tmp_path, waiter_sql, same):
+    from common.evidence.lock_scope import lock_sample_material
+
+    pair = {**_pair("101", "21", "100", "20"), "holder_query": "UPDATE app.orders SET status='old' WHERE id = 42;",
+            "waiter_query": waiter_sql}
+    case = _collect(tmp_path, _rows([pair]))
+    text = "\n".join(lock_sample_material(next(i for i in case.items if i.metric == "root_waiters")))
+    assert ("app.orders 的 id = 42，结合这条等待边可推断为同一行更新冲突" in text) == same
+    assert "锁类型 transactionid" in text and "锁记录中的表" not in text

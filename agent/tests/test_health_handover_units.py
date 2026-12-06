@@ -81,9 +81,9 @@ def test_idle_scope_survives_the_actual_observation_and_is_absent_without_it(cap
     end = _section(out, "空闲事务的实测与处置")
     assert "XACT_IDLE" not in end
     assert all(s in end for s in ("pid 81", "342s", "进入空闲状态", "update app.orders", "已截断",
-                                  "未报告同期阻塞关系", "故障时段", "建档连接", "业务会话", "本次明确授权"))
-    assert "具体冲突行" in end and "才可能等待" in end
-    assert "受影响行数" in end and "执行结果" in end and "改变了哪些行" in end
+                                  "未报告同期阻塞关系", "故障时段", "个别会话可能单独设置", "本次明确授权"))
+    assert "具体冲突行以同期锁样本为准" in end and "若与它持有的锁冲突便会等待" in end
+    assert "受影响行数" in end and "执行结果" in end
     assert "仍持有的锁" not in end
     assert "1800" not in end and "预计" not in end and "断开 pid" not in end
     assert report.health_dict(ev, [clean])["idle_transaction_context"] == end.strip().splitlines()

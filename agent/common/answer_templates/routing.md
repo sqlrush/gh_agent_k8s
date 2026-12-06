@@ -7,7 +7,7 @@
 | 复查 / 回放 | 「恢复了吗」「复查」「看排查过程」 | `gaussdb-diagnose recheck` / `trace`（`trace` 零连库） |
 | 变更追溯 | 「最近改了什么」「上线后有无 DDL / 参数变化」 | `gaussdb-changes` |
 | 日志解读 | 贴入或上传死锁、OOM、超时、重启等数据库日志 | `gaussdb-logparse`（纯本地解析，不连库） |
-| 健康检查 | 巡检、体检（此刻或某时段）、参数体检 | `gaussdb-health` / `gaussdb-config`（巡检写作要求） |
+| 健康检查 | 巡检、体检（此刻或某时段）、参数体检 | `gaussdb-health` / `gaussdb-config`。问过去的巡检时用两个端点，如 `--from 30m-ago --to 10m-ago`，直接按时段报告回答 |
 | WDR 解读 | 两快照间或某时段 WDR 分析 | `gaussdb-wdr`（脚本渲染；多支查证走 `fanout`） |
 | SQL / 过程优化 | 优化某条 SQL 或存储过程、只看执行计划 | `gaussdb-sqltune` / `gaussdb-proctune` / `gaussdb-explain` |
 | 榜单 / 问答 / 审查 | Top SQL / 慢 SQL 榜、知识问答、SQL 合规审查 | `gaussdb-topsql` / `gaussdb-slowsql` / `gaussdb-kb` / `gaussdb-sqlreview` |

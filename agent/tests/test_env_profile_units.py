@@ -248,7 +248,7 @@ def test_like_prefix_btree_expectation_by_collate(collate, want):
 
 def test_lock_wait_behavior_and_capability_boundaries():
     p = collector.collect_env_profile(_FakeRunner(_sample_rows()), _conn())
-    assert "建档连接" in p.expectations.lock_wait_behavior and "空闲事务超时已关闭" in p.expectations.lock_wait_behavior
+    assert "库级配置" in p.expectations.lock_wait_behavior and "空闲事务超时已关闭" in p.expectations.lock_wait_behavior
     assert p.expectations.sort_spill_threshold_mb == 64.0
     assert p.expectations.conn_queue_threshold == 200
     assert "wdr_window_compare" in p.expectations.can_answer
@@ -266,9 +266,9 @@ def test_idle_holder_configuration_does_not_predict_waiter_lifetime(session_limi
     behavior = expectations.derive_expectations(
         schema.VersionLayer(), params, schema.ConfigLayer(), schema.MonitorLayer()
     ).lock_wait_behavior
-    assert "建档连接" in behavior and "空闲事务超时已关闭" in behavior
-    assert "业务连接" in behavior and "持锁空闲事务不会自动断开" not in behavior
-    assert "锁等待上限 1.8s" in behavior and "单句超时 6s" in behavior
+    assert "库级配置" in behavior and "空闲事务超时已关闭" in behavior
+    assert "个别会话可能单独设置" in behavior and "持锁空闲事务不会自动断开" not in behavior
+    assert "lockwait_timeout = 1.8 秒" in behavior and "statement_timeout = 6 秒" in behavior
     assert "等待者会持续挂起" not in behavior
 
 
@@ -279,8 +279,8 @@ def test_login_profile_and_cached_status_use_recorded_connection_settings():
         for from_cache in (True, False):
             text = parsers.format_login_summary(profile, from_cache=from_cache)
             assert "700 秒" not in text
-            assert ("建档连接" in text and "锁等待上限 8.5s" in text and "session_timeout=17s" in text) == expected
-            assert ("业务连接" in text) == expected
+            assert ("库级配置" in text and "lockwait_timeout = 8.5 秒" in text and "session_timeout = 17 秒" in text) == expected
+            assert ("个别会话可能单独设置" in text) == expected
 
 
 def test_standby_and_disabled_wdr_update_cannot_answer():
@@ -443,3 +443,51 @@ def test_login_integrates_env_profile_cache_refresh_and_status(tmp_path, monkeyp
     out_st = capsys.readouterr().out
     assert "环境档案摘要（复用缓存" in out_st and "openGauss 7.0.0-RC3" in out_st
     session.use(None)
+
+
+def test_session_override_is_reported_separately_from_the_database_configuration():
+    from common.grmp.safe_call import SafeResult
+    from common.triage.time_model import add_lock_timeout
+
+    values = [{"name": "lockwait_timeout", "setting": "1800000", "unit": "ms", "source": "configuration file"},
+              {"name": "statement_timeout", "setting": "15000", "unit": "ms", "source": "session"}]
+    params = parsers.build_param_layer(SafeResult(script="config.settings", ok=True, rows=tuple(values)))
+    profile = schema.EnvProfile(param_layer=params)
+    summary = parsers.format_login_summary(profile)
+    assert "库级配置 lockwait_timeout = 1800 秒（个别会话可能单独设置）" in summary
+    assert "当前连接配置 statement_timeout = 15 秒" in summary
+    rows = []
+    add_lock_timeout(lambda source, category, text, **kwargs: rows.append(text), profile, include_statement_timeout=True)
+    assert rows == ["库级配置 lockwait_timeout = 1800 秒（个别会话可能单独设置）", "当前连接配置 statement_timeout = 15 秒"]
+
+
+def test_answer_environment_uses_only_a_recorded_profile_and_target_named_in_this_question():
+    from common.env_profile.parsers import answer_environment
+
+    key = "192.0.2.17__inventory"
+    summary = "route-demo｜openGauss 7.0.0-RC3，A 兼容，主库"
+    info = answer_environment(summary, key, "实例 192.0.2.17 的 inventory 库有哪些变更？")
+    assert info["identifiers"] == ["192.0.2.17", "inventory"]
+    assert info["kernel"] == "7.0.0-RC3" and "主库" in info["sentence"]
+    assert "route-demo" not in info["sentence"] and key not in info["sentence"]
+    other = answer_environment(summary, key, "查询 192.0.2.170 的 inventory_archive 库")
+    assert other["identifiers"] == [] and "192.0.2." not in other["sentence"]
+    assert answer_environment("route-demo | openGauss 5.0.3", key, "")["identifiers"] == []
+    assert not answer_environment("未建档实例", key, "inventory")
+    assert not answer_environment(key, key, "inventory")
+    assert not answer_environment("应用环境编号 98541.7", key, "")
+    mixed = answer_environment("openGauss 5.0.3，记录编号 76432，主库", key, "")
+    assert "5.0.3" in mixed["sentence"] and "76432" not in mixed["sentence"]
+
+
+def test_followup_can_reuse_a_public_instance_name_only_from_the_same_connection(monkeypatch):
+    from common.env_profile.store import public_environment
+    import json
+
+    summary = "demo-primary｜openGauss 5.0.3，PG 兼容，主库"
+    initial = public_environment(summary, "demo__inventory", "demo-primary 的近期变更")
+    monkeypatch.setenv("GSDB_ENV_NAMES", json.dumps({initial["target"]: initial["identifiers"]}))
+    followup = public_environment(summary, "demo__inventory", "还有其他变化吗？")
+    assert followup["identifiers"] == ["demo-primary"]
+    other = public_environment(summary, "other__inventory", "还有其他变化吗？")
+    assert other["identifiers"] == [] and "demo-primary" not in other["sentence"]

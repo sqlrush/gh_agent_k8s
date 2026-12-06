@@ -270,6 +270,15 @@ def test_the_lock_dimension_is_rebuilt_from_gs_asp(monkeypatch):
     assert "这一段没有落表样本" not in d.headline
 
 
+def test_lock_samples_use_requested_times_when_counters_need_wider_snapshots(monkeypatch):
+    seen = []
+    monkeypatch.setattr(W.subprocess, "run", lambda argv, **kw: seen.append(argv) or _proc(0, json.dumps(ASP_OUT)))
+    cov = FAULT_COV._replace(want_from=t("2026-10-17 10:50:30"), want_to=t("2026-10-17 11:01:00"))
+    W.lock_dim(cov, "/x/lockwait.py", 30, "og")
+    assert seen[0][seen[0].index("--from") + 1] == "2026-10-17 10:50:30"
+    assert seen[0][seen[0].index("--to") + 1] == "2026-10-17 11:01:00"
+
+
 def test_a_recent_gap_is_named_and_carries_the_limit(monkeypatch):
     out = dict(ASP_OUT, asp=dict(ASP_OUT["asp"], gaps=RECENT), limits=_gap_limits())
     monkeypatch.setattr(W.subprocess, "run", lambda argv, **k: _proc(0, json.dumps(out)))
@@ -376,6 +385,16 @@ def test_a_window_ending_now_adds_current_values_marked_as_current(rdir, monkeyp
     assert "快照 3020" in out and "此刻" in out
     span = json.loads(next((rdir / "health" / "og").glob("*.span.json")).read_text(encoding="utf-8"))
     assert span["limits"] == "", "终点是此刻:锁维给当前值,没有回看不了的限制说明"
+
+
+def test_past_relative_window_after_latest_snapshot_omits_live_sessions(rdir, monkeypatch, capsys):
+    runner = FakeRunner({3020: BASE}, {3020: IDLE_W0}, live=IDLE_END, live_waits=IDLE_W1)
+    monkeypatch.setattr(health.access, "for_conn", lambda *a, **kw: runner)
+    monkeypatch.setattr(health.aggregate, "run_sub_skill", lambda *a, **kw: pytest.fail("过去时段不能跑当前巡检"))
+    assert health.main(["-c", "og", "--from", "7m-ago", "--to", "2m-ago"]) == 0
+    out = capsys.readouterr().out
+    assert "20:17–20:22" in out and W.PAST_SUB_NOTE in out
+    assert "【当前值，不是时段内的】" not in out and "窗口几乎空闲" in out
 
 
 def test_window_mode_refuses_include_and_exclude(rdir, monkeypatch):

@@ -272,6 +272,71 @@ assert.equal(await turns.answer(call), undefined)
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("kind", ["diagnose-render", "changes-environment"])
+def test_environment_is_prepended_only_to_a_missing_opening_of_the_same_turn(kind):
+    source = r"""
+import assert from "node:assert/strict"
+const {DiagnosisTurns} = await import(process.argv[2])
+const kind = process.argv[3], changes = kind === "changes-environment"
+const call = {sessionID:"s", callID:"tool"}, user = {id:"u",role:"user",agent:"build"}
+const question = {type:"text",text:"请查 inventory 的变更记录。"}
+const history = [{info:user,parts:[question]}, {info:{role:"assistant",parentID:user.id,agent:"build"},
+  parts:[{type:"tool",callID:"tool"}]}]
+const turns = new DiagnosisTurns({session:{messages:async () => ({data:history})}}, "/tmp")
+turns.user(call,{message:user,parts:[question]})
+if (changes) await turns.changes(call)
+else turns.render(call)
+const env = {}; turns.shell(call,{env})
+if (changes) assert.equal(env.GSDB_ENV_QUESTION, question.text)
+const environment = {sentence:"本次核对的是 inventory 库（openGauss 7.0.0-RC3，A 兼容，主库）。",
+  kernel:"7.0.0-RC3",identifiers:["inventory"],target:"a".repeat(64)}
+const facts = "- 实例环境：" + environment.sentence
+const receipt = {call:env.GSDB_RENDER_CALL,environment,ledger_id:"L",pack_id:"C",sections:[facts]}
+const output = {metadata:{exit:0},output:facts+"\n"+(changes?"GSDB_CHANGES_ENV ":"GSDB_RENDER_WRITING ")+JSON.stringify(receipt)}
+await turns.completed(call,output)
+assert.equal(output.output,facts)
+let upstream
+const route = {baseURL:"http://localhost",fetch:async () => new Response(upstream)}
+turns.transport({model:"p/m",provider:{p:{npm:"@ai-sdk/openai-compatible",options:route}}})
+async function deliver(message, stream) {
+  const h = {headers:{}}
+  await turns.headers({...call,message,model:{providerID:"p"},agent:"build"},h)
+  return (await route.fetch("unused",{...h,body:JSON.stringify({stream,messages:[{role:"user",content:question.text}]})})).text()
+}
+const complete = text => JSON.stringify({choices:[{message:{content:text},finish_reason:"stop"}],usage:{completion_tokens:8}})
+const existing = "## 结论\n\ninventory 运行 openGauss 7.0.0 RC3，当前为主库。下文详述。"
+upstream = complete(existing)
+assert.equal(await deliver(user,false),upstream)
+const text = "**根因**\n\n本次是事务阻塞。\n\ninventory 运行 openGauss 7.0.0-RC3。"
+upstream = complete(text)
+const updated = JSON.parse(await deliver(user,false))
+assert.equal(updated.choices[0].message.content,environment.sentence+"\n\n"+text)
+assert.equal(updated.usage.completion_tokens,8)
+const event = data => "data: "+JSON.stringify(data)+"\n\n"
+upstream = event({choices:[{delta:{role:"assistant"}}]}) + event({choices:[{delta:{content:"会话"}}]}) +
+  event({choices:[{delta:{content:"等待。"},finish_reason:"stop"}]}) + event({choices:[],usage:{completion_tokens:3}})+"data: [DONE]\n\n"
+const streamed = await deliver(user,true)
+assert(streamed.includes(JSON.stringify(environment.sentence+"\n\n会话")))
+assert(streamed.includes('"completion_tokens":3') && streamed.includes("等待。"))
+if (changes) {
+  upstream = JSON.stringify({choices:[{message:{tool_calls:[{}]},finish_reason:"tool_calls"}]})
+  assert.equal(await deliver(user,false),upstream)
+}
+const later = {id:"later",role:"user",agent:"build"}, next = [{type:"text",text:"下一题。"}]
+history.push({info:later,parts:next})
+turns.user(call,{message:later,parts:next})
+upstream = complete("新问题的正文。")
+assert.equal(await deliver(later,false),upstream)
+turns.render({...call,callID:"next"})
+const nextEnv = {}
+turns.shell({...call,callID:"next"},{env:nextEnv})
+assert.deepEqual(JSON.parse(nextEnv.GSDB_ENV_NAMES),{["a".repeat(64)]:["inventory"]})
+"""
+    result = subprocess.run(["node", "--input-type=module", "-", _SRC.with_name("diagnosis-turn.js").as_uri(), kind],
+                            input=source, text=True, capture_output=True, timeout=8)
+    assert result.returncode == 0, result.stderr
+
+
 def test_only_approved_writing_disables_reasoning_on_the_configured_flash_route():
     source = r"""
 import assert from "node:assert/strict"

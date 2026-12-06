@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import sys
 from typing import Optional, Sequence
@@ -17,8 +18,10 @@ for _anc in _HERE.parents:
         sys.path.insert(0, str(_anc))
         break
 
-from common import access, cli  # noqa: E402
+from common import access, cli, config  # noqa: E402
 from common.config import ConfigError  # noqa: E402
+from common.env_profile import instance_key_for, load_profile  # noqa: E402
+from common.env_profile.store import is_expired, public_environment  # noqa: E402
 from common.triage.changes import collect_changes, render_changes_markdown  # noqa: E402
 
 
@@ -40,7 +43,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     cli.apply_session_arg(args)
     try:
-        runner = access.for_conn(args.conn, timeout=args.timeout)
+        conn = config.resolve(args.conn)
+        runner = access.runner_for(conn, timeout=args.timeout)
     except (ConfigError, access.AccessError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
@@ -53,10 +57,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         end_snap=args.end_snap,
         timeout_s=max(1.0, float(args.timeout if args.timeout is not None else 10.0)),
     )
+    key = instance_key_for(conn)
+    profile = load_profile(key)
+    environment = public_environment(profile.summary_line, key, os.environ.get("GSDB_ENV_QUESTION", "")) if (
+        profile and profile.instance_key == key and not is_expired(profile)) else {}
     if args.format == "json":
-        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        print(json.dumps({**({"environment": environment["sentence"]} if environment else {}), **report.to_dict()},
+                         ensure_ascii=False, indent=2))
     else:
-        print(render_changes_markdown(report, detail=args.detail), end="")
+        print(render_changes_markdown(report, detail=args.detail, environment=environment.get("sentence", "")), end="")
+    call = os.environ.get("GSDB_RENDER_CALL")
+    if call and environment:
+        print("GSDB_CHANGES_ENV " + json.dumps({"call": call, "environment": environment}, ensure_ascii=False))
     return 0
 
 

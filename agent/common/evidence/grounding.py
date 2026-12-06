@@ -6,9 +6,11 @@ from datetime import time as clock_time
 from decimal import Decimal
 from typing import Mapping
 
+from ..env_profile.expectations import timeout_setting
 from ..kb.text import normalize
 from ..timeline import parse_ts
 from ..triage.candidates import historical_question, lock_question_text
+from ..triage.lock_chain import estimated_lock_seconds
 from . import action_policy
 from .ledger import EvidenceItem, EvidenceLedger
 from .lock_scope import (
@@ -88,8 +90,17 @@ def prose_errors(judgment, ledger):
             yield field, "gate2.measured_only", "文字中引用了台账不存在的证据编号"
 
 
+def recorded_summary(item):
+    """同一数值字段统一用于核验与写作，兼容旧台账中的建档连接措辞。"""
+    if (item.source == "env.profile" and item.metric in ("lockwait_timeout_seconds", "statement_timeout_seconds")
+            and isinstance(item.value, (int, float))):
+        return timeout_setting(item.metric.removesuffix("_seconds"), item.value,
+                              connection=item.summary.startswith("当前连接配置"))
+    return item.summary
+
+
 def item_text(item):
-    parts = [item.summary, item.metric, *item.objects, item.ts]
+    parts = [recorded_summary(item), item.metric, *item.objects, item.ts]
     if item.value is not None:
         parts.append(str(item.value))
     if item.baseline is not None:
@@ -666,6 +677,9 @@ def ungrounded_number(text, rows, context=""):
         kind, value = _amount(*m.groups())
         if (kind, value) in amounts:
             continue
+        if kind == "时间" and any(hit.start(1) == m.start(1) and _supported_wait(hit, text, rows)
+                                for hit in _WAIT_DURATION.finditer(text)):
+            continue
         if kind in ("行", "条") and _query_cap_in_context(text[:m.start()], value, rows):
             continue
         if kind == "%" and re.search(r"(?:约|大致|大概)\s*$", text[:m.start()]):
@@ -692,19 +706,56 @@ def _kb_context(ids, ledger, catalog):
 
 
 _WAIT_DURATION = re.compile(
-    r"(?:等锁|锁等待|等(?:待)?(?:这把|该|同一把)?(?:行锁|表锁|锁)|(?:已被|被)阻塞|已等待)"
-    r"(?:已持续|已达|长达|了|耗时|时间为|时长为|持续)?"
+    r"(?:等锁|锁等待|等(?:待)?(?:这把|该|同一把)?(?:行锁|表锁|锁)|(?:已被|被)(?:阻塞|挡住|挡)|排队|已等待)"
+    r"(?:已持续|已达|长达|了|耗时|时间为|时长为?|持续)?"
     r"\s*(?:大约|约)?\s*(\d+(?:\.\d+)?)\s*(毫秒|分钟|小时|秒|ms|s)(?![A-Za-z])", re.I)
 
 
 def _wait_times(items):
     amounts = set()
     for item in items:
-        if re.fullmatch(r"(?:lock_)?wait_(?:ms|s|seconds)", item.metric, re.I):
-            amounts.update(_metric_amounts(item))
-        for hit in _WAIT_DURATION.finditer(item.summary):
+        metric = re.fullmatch(r"(?:lock_)?wait_(ms|s|seconds)", item.metric, re.I)
+        if metric and isinstance(item.value, (int, float)):
+            amounts.add(_amount(item.value, "ms" if metric[1].lower() == "ms" else "s"))
+        # SQL 内的字面文字不能当作数据库计时。
+        for hit in _WAIT_DURATION.finditer(item.summary.partition("，持锁方语句")[0]):
             amounts.add(_amount(*hit.groups()))
     return amounts
+
+
+def _supported_wait(hit, text, rows):
+    measured = _wait_times(rows)
+    number, unit = hit.groups()
+    wanted = _amount(number, unit)
+    candidates = measured
+    if not measured:
+        if re.search(r"实际|实测|精确|整整|准确", text[:hit.end()]):
+            return False
+        samples = [(r, s) for r in rows if r.source == "triage.lock_chain" and r.metric == "root_waiters"
+                   for s in r.waiter_statements]
+        if len(samples) != 1:
+            samples = [(r, s) for r, s in samples if any(mentions(text, value) for value in
+                       (s.get("app"), s.get("sessionid")) if value)]
+        if len(samples) != 1:
+            return False
+        age = estimated_lock_seconds(*samples[0])
+        candidates = {_amount(age, "s")} if age is not None else set()
+    if wanted in candidates:
+        return True
+    if "约" not in hit.group():
+        return False
+    half_unit = Decimal(5).scaleb(Decimal(number).as_tuple().exponent - 1) * _DURATION[unit.lower()]
+    return any(wanted[1] - half_unit <= value < wanted[1] + half_unit for _, value in candidates)
+
+
+def sampled_wait_clause(text, rows):
+    """允许将实测锁等待边口语化；句内其他主张仍逐项按原有证据校验。"""
+    hit = _WAIT_DURATION.search(text)
+    if not hit or hit.end() != len(text):
+        return False
+    subject = text[:hit.start()]
+    return (bool(re.fullmatch(r"(?:该|这条|该条|同一个)?(?:等待方(?:的)?(?:语句|更新|会话)?|更新|语句)?(?:已经|已|正在)?", subject))
+            and _supported_wait(hit, text, rows))
 
 
 def _root_claim_errors(root, ledger, common):
@@ -713,8 +764,7 @@ def _root_claim_errors(root, ledger, common):
     direct = entries(ids, ledger)
     for value in values:
         for hit in _WAIT_DURATION.finditer(value):
-            # 等待方语句的年龄与同一记录中的事务年龄均不能用作实际等锁时长。
-            if _amount(*hit.groups()) not in _wait_times(direct):
+            if not _supported_wait(hit, value, direct):
                 yield "root_causes", "gate2.unsupported_number", "所引记录没有测得该锁等待时长"
         foreign = _named_facts(value, direct, common)
         if foreign:

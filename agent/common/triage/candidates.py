@@ -11,6 +11,7 @@ from ..kb import types as kbtypes
 from ..sqlqualify import comparison_tokens
 from ..timeline import TZ_SHANGHAI, parse_ts
 from .dispatch import explicit_select
+from .history import SOURCE as HISTORICAL_LOCK
 from .knowledge import current_source, fallback_options, root_state
 
 
@@ -117,11 +118,15 @@ def candidate_causes(items, *, query_text="", eval_window=None):
     found = []
     for item in rows:
         objects = {str(o).lower() for o in item.objects}
-        requested_tables = lock_tables if item.source == "triage.lock_chain" else query_tables
+        requested_tables = lock_tables if item.source in ("triage.lock_chain", HISTORICAL_LOCK) else query_tables
         if requested_tables and not requested_tables.intersection(objects):
             continue
         candidate = None
-        if item.source == "triage.lock_chain" and not past:
+        if item.source == HISTORICAL_LOCK and item.metric == "historical_root_waiters" and item.objects and eval_window:
+            begin, end, observed = (parse_ts(v) for v in (eval_window.get("begin"), eval_window.get("end"), item.ts))
+            if begin and end and observed and begin <= observed <= end:
+                candidate = _candidate(item, "故障时段持锁会话阻塞后续请求", "会话 " + item.objects[0])
+        elif item.source == "triage.lock_chain" and not past:
             if not re.search(r"\bselect\b", query_text, re.I) or _LOCK_SYMPTOM.search(query_text):
                 candidate = _lock_candidate(item, shares, settings, risks)
         elif item.source == "sqltune.plan" and item.metric == "observed_plan" and item.objects and not past:
@@ -201,6 +206,15 @@ def _plan_action(item, query):
 
 
 def _base_action(item, query):
+    if item.source == HISTORICAL_LOCK:
+        if not re.search(r"窗内最后状态 idle in transaction|等待 (?:transactionid|tuple)\b", item.summary.partition("，等待方语句")[0], re.I):
+            return _action(item, "会话 " + item.objects[0], "复查观察", "核对历史持锁请求对应的应用日志和释放锁的时机。",
+                           "按相同业务时段重新采样，比较等待是否复现。", "历史会话号可能已复用。", priority="P2")
+        return _action(item, "会话 " + item.objects[0], "应用侧处理",
+                       "核对历史持锁请求的事务边界，将可独立的耗时步骤移至事务外，业务结束时及时提交或回滚。",
+                       "在相同业务路径复测，再按时段核对等待是否消失。",
+                       "调整事务边界须保持业务原子性，经测试和发布审批后实施。历史会话号可能已复用。",
+                       executor="应用侧", approval="需要且待审批", role="根治")
     if item.source == "triage.lock_chain":
         return _lock_action(item)
     if item.source == "sqltune.plan":

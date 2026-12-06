@@ -7,6 +7,8 @@ from typing import Mapping
 
 from ..kb.text import normalize
 from ..lockmodes import LOCK_MODES
+from ..sqlqualify import comparison_tokens
+from ..triage.lock_chain import estimated_lock_seconds
 from . import action_policy
 
 QUALIFIED_TABLE = r'[a-z_][a-z0-9_$]*\.[a-z_][a-z0-9_$]*'
@@ -123,57 +125,66 @@ def waiter_review_rows(action, root, rows, ledger):
     return [*rows, *extra], ""
 
 
-def lock_sample_material(row):
-    """给写作者的逐边实测。旧台账没有等待端语句时保留缺测。"""
+def _update_target(sql):
+    """只解读可见的单表 UPDATE 和一个字面等值条件，保留字符串值的大小写。"""
+    if len(sql) in (160, 300) and not sql.rstrip().endswith(";"):
+        return None
+    tokens = comparison_tokens(sql)
+    if (len(tokens) < 12 or tokens[0] != "update" or tokens[2] != "." or tokens[4] != "set"
+            or tokens[-4] != "where" or tokens[-2] != "=" or any(t in tokens for t in (";", "select", "from"))
+            or tokens.count("where") != 1):
+        return None
+    table = tokens[1] + "." + tokens[3]
+    if (re.fullmatch(QUALIFIED_TABLE, table) and re.fullmatch(r"[a-z_][a-z0-9_$]*", tokens[-3])
+            and re.fullmatch(r"(?:[0-9]+|'(?:[^']|'')*')", tokens[-1])):
+        return table, tokens[-3], tokens[-1]
+    return None
+
+
+def _edge_fact(pair):
+    kind = pair.get("locktype")
+    fields = ["等待方会话 " + str(pair.get("waiter_sessionid") or "未知"),
+              "阻塞方会话 " + str(pair.get("holder_sessionid") or "未知"), "锁类型 " + kind]
+    if kind in ("relation", "tuple", "page") and pair.get("lock_object"):
+        fields.append("锁记录中的表 " + pair["lock_object"])
+    if pair.get("locktag") and kind != "transactionid":
+        fields.append(("元组锁标识 " if kind == "tuple" else "锁标识 ") + pair["locktag"])
+    fields.extend(label + str(pair[key]) for key, label in
+                  (("holder_mode", "持有模式 "), ("waiter_mode", "请求模式 ")) if pair.get(key))
+    return "，".join(fields)
+
+
+def lock_sample_material(row, *, measured_wait=False):
+    """逐边说明计时与更新目标；锁模式始终归属于采得它的锁对象。"""
     if row.source != "triage.lock_chain" or row.metric != "root_waiters":
         return []
-    samples = getattr(row, "waiter_statements", ())
     lines = []
+    holder = _update_target(row.summary.partition("，持锁方语句 ")[2])
+    samples = row.waiter_statements
     pairs = list(row.waiter_pairs)
     for sample in samples:
         pairs.extend(sample.get("locks") or ())
-        subject = "等待方会话 %s" % (sample.get("sessionid") or "未知")
-        if sample.get("app"):
-            subject += "（%s）" % sample["app"]
-        sql = sample.get("query")
-        statement = subject + (" 当前语句：" + sql if sql else "：没采到等待方语句")
-        if sample.get("holder_sessionid"):
-            statement += "（该等待方所等的阻塞方会话 %s）" % sample["holder_sessionid"]
+        waiter = sample.get("sessionid") or "未知"
+        blocking = sample.get("holder_sessionid") or "未知"
+        subject = "等待方会话 " + waiter + ("（%s）" % sample["app"] if sample.get("app") else "")
+        sql = sample.get("query") or ""
+        parts = [subject + " 等待阻塞方会话 " + blocking, ("当前语句 " + sql) if sql else "没采到等待方语句"]
         if sample.get("query_age_s") is not None:
-            statement += "，该等待方语句已运行 %ss" % sample["query_age_s"]
-        lines.append(statement)
-    known_edges = {(p.get("waiter_sessionid"), p.get("holder_sessionid")) for p in pairs if p.get("locktype")}
-    for sample in samples:
-        edge = sample.get("sessionid"), sample.get("holder_sessionid")
-        if known_edges and edge not in known_edges:
-            lines.append("等待方会话 %s 至阻塞方会话 %s 的锁对象明细：未采到" % edge)
+            parts.append("等待方语句已运行 %ss" % sample["query_age_s"])
+            if not measured_wait and estimated_lock_seconds(row, sample) is not None:
+                parts.append("这段时间基本都在等锁")
+        lines.append("，".join(parts))
+        locktypes = {p.get("locktype") for p in row.waiter_pairs if p.get("holder_sessionid") == blocking
+                     and p.get("waiter_sessionid") == waiter}
+        target = _update_target(sql)
+        if target and holder == target and locktypes.intersection(("transactionid", "tuple")):
+            lines.append("会话 %s 与 %s 的 UPDATE 都针对 %s 的 %s = %s，结合这条等待边可推断为同一行更新冲突。" %
+                         (blocking, waiter, *target))
+        elif target and "transactionid" in locktypes:
+            lines.append("等待方的 UPDATE 指向 %s 的 %s = %s，事务号锁记录未定位到具体冲突行。" % target)
     if not samples:
         lines.append("没采到等待方语句")
-    if not samples or any(not sample.get("query") for sample in samples):
-        lines.append("未采到等待端 SQL 的边：不得称两端语句或键值一致")
-    for pair in pairs:
-        kind = pair.get("locktype") or ""
-        if not kind:
-            continue
-        fields = ["等待方会话 " + str(pair.get("waiter_sessionid") or "未知"),
-                  "阻塞方会话 " + str(pair.get("holder_sessionid") or "未知"), "锁类型 " + kind]
-        if kind in ("relation", "tuple", "page") and pair.get("lock_object"):
-            fields.append("锁记录中的表 " + pair["lock_object"])
-        if pair.get("locktag"):
-            fields.append(("元组锁标识 " if kind == "tuple" else "锁标识 ") + pair["locktag"])
-        fields.extend((label + str(pair[key])) for key, label in
-                      (("holder_mode", "持有模式 "), ("waiter_mode", "请求模式 ")) if pair.get(key))
-        lines.append("，".join(fields))
-    if not pairs:
-        lines.append("与这条等待边匹配的锁对象明细：未采到")
-    elif all(p.get("locktype") not in ("relation", "tuple", "page") for p in pairs):
-        lines.append("锁记录未给出表或元组；语句涉及的表及键值只可用于推断")
-    if not re.search(r"事务(?:已持续|持续|年龄)", row.summary):
-        lines.append("持锁方事务年龄：未采到")
-    if not re.search(r"等待方语句(?:最长)?已运行", row.summary) and not any("query_age_s" in s for s in samples):
-        lines.append("等待方语句运行时长：未采到")
-    if "state=idle in transaction" in row.summary and "持锁方已空闲" not in row.summary:
-        lines.append("持锁方本次空闲时长：未采到")
+    lines.extend(_edge_fact(p) for p in pairs if p.get("locktype"))
     return list(dict.fromkeys(lines))
 
 

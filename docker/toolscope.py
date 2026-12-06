@@ -382,6 +382,9 @@ class Scope:
 
 def _shell_result(parts, final, tail, classify):
     if classify:
+        if not parts and final[:4] == ["/usr/local/bin/python3", "-E", "-s",
+                                      str(IMAGE_SKILLS / "gaussdb-changes/scripts/changes.py")]:
+            return "changes-environment"
         target = ["/usr/local/bin/python3", "-E", "-s", str(IMAGE_SKILLS / DIAGNOSE_ENTRY)]
         args = final[len(target):]
         if args[:1] == ["--session"]:

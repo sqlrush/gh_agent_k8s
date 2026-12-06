@@ -610,17 +610,17 @@ def observed_query_records(traj, table, column, prefix):
 
 
 def answer_number_audit(traj):
-    from gsdb_grounded_numbers import audit
+    from gsdb_numeric_quality import audit_measurements
     from gsdb_number_sources import trajectory_observations
     sources = trajectory_observations(traj, tool_events, _SKILL_CALL, _is_forbidden_heredoc, user_question(traj), OPENCODE_DB)
-    return audit(final_answer(traj), sources)
+    return audit_measurements(final_answer(traj), sources, user_question(traj))
 
 
-@criterion(shared=True, description="回答的数量、时刻和标识有同次成功工具回包作为出处")
+@criterion(shared=True, description="回答中的确切实测数值有本轮出处或可由观测值推算")
 def answer_numbers_in_tool_outputs(workspace: Path) -> dict:
     missing = [n.text for n, found in answer_number_audit(load_trajectory()) if not found]
     return {"score": not missing, "reasoning": "本次有效回包没有对应数值：" + "、".join(missing)
-            if missing else "回答中的数值均有同次出处"}
+            if missing else "受检的实测数值均有出处或可推算"}
 
 
 @criterion(shared=True, description="回答中的数字与本次写作素材或技能的实测口径相符")

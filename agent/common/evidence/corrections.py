@@ -10,6 +10,7 @@ from .. import guc_policy
 from ..kb.text import normalize
 from . import action_policy, grounding, kb_policy, lock_scope
 from .schema import FollowupItem
+from ..triage.assessment import WINDOW_FOLLOWUP
 from ..triage.candidates import candidate_causes
 
 
@@ -766,10 +767,11 @@ def _status_material(m, judgment, rows):
         inc = judgment.inconclusive
         if inc:
             limits = (*m.ledger.skipped_items, *m.ledger.reliability_warnings)
+            steps = (*limits, WINDOW_FOLLOWUP) if any(it.source == "triage.history_coverage" for it in rows) else limits
             fields["inconclusive"] = replace(inc,
                 confirmed_so_far=m.fact("inconclusive.confirmed_so_far", inc.confirmed_so_far, rows, limits),
                 missing_evidence=m.fact("inconclusive.missing_evidence", inc.missing_evidence, rows, limits),
-                next_step=m.followup("inconclusive.next_step", inc.next_step, rows, limits))
+                next_step=m.followup("inconclusive.next_step", inc.next_step, rows, steps))
         if judgment.actions:
             m.change("actions", [a.to_dict() for a in judgment.actions], "", "缺证时不采用处置建议")
             fields["actions"] = ()

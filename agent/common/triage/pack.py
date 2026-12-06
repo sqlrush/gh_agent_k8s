@@ -17,9 +17,8 @@ from ..lockmodes import LOCK_MODES, conflicts
 from ..grmp.safe_call import SafeResult, collect_stale_findings, format_unavailable, safe_run
 from ..kb import env_weight as kbenv
 from ..kb import query as kbquery
-from ..kb import types as kbtypes
 from . import assessment, budget as tbudget
-from .candidates import action_candidates, candidate_causes, fact_question, historical_question, kb_action_conditions, runbook_action_material
+from .candidates import action_candidates, candidate_causes, case_action_material, fact_question, historical_question, kb_action_conditions, runbook_action_material
 from .dispatch import _CHANGE_CORROBORATION_RE, _SYS_OBJ_PREFIXES, _extract_sql_objects, _has_lock_conflict_signals
 from . import changes as tchanges
 from . import dispatch as tdispatch
@@ -191,7 +190,6 @@ def _attach_waiter_pairs(locks, chain_rows, pair_rows):
     return replace(locks, root_sessions=tuple(roots))
 
 
-
 def analyze_lock_chain(
     chain_rows: Sequence[Mapping[str, Any]],
     long_xact_rows: Sequence[Mapping[str, Any]] = (),
@@ -324,20 +322,7 @@ def _kb_hits_from_result(res: kbquery.QueryResult, kb_dir=None) -> Dict[str, Lis
     if not res.status.attached or not res.items:
         return out
     item = res.items[0]
-    for c in item.cases[:3]:
-        conditions = kb_action_conditions(c)
-        dist_ev = c.sections.get("区分证据") or (c.meta.get("sections") or {}).get("区分证据") or ""
-        out["precedents"].append({
-            **conditions, "id": c.short_id, "title": c.title, "score": c.score,
-            "conclusion": c.meta.get("conclusion", ""), "action": c.sections.get("处置", ""),
-            "distinguishing_evidence": str(dist_ev).strip()[:200],
-            "historical_observation": str(c.sections.get("现场") or "").strip()[:200],
-            "versions": list(kbtypes.as_list(c.meta.get("versions"))),
-            "superseded": c.meta.get("superseded") or [], "expires_at": str(c.meta.get("expires_at") or ""),
-            "anti_patterns": list(kbtypes.as_list(c.meta.get("anti_patterns"))),
-            "action_conditions": kbtypes.as_list(conditions.get("action_conditions")),
-            "related_runbooks": list(kbtypes.as_list(c.meta.get("related_runbooks"))),
-        })
+    out["precedents"] = [case_action_material(c) for c in item.cases[:3]]
     for cl in item.clauses:
         out["rules"].append({"id": cl.short_id, "title": cl.title, "score": cl.score,
                              **kb_action_conditions(cl), **kbquery.rule_metadata(cl)})
@@ -612,8 +597,6 @@ def _build_triage_tasks(
     base_end_snap: Optional[int],
     begin_time: str,
     end_time: str,
-    workers: int,
-    timeout_s: float,
 ) -> Tuple[Dict[str, Callable[[], Any]], bool]:
     has_snap = begin_snap is not None and end_snap is not None and int(begin_snap) < int(end_snap)
     tasks: Dict[str, Callable[[], Any]] = {
@@ -629,7 +612,6 @@ def _build_triage_tasks(
         tasks["change.config_diff"] = lambda: safe_run(
             runner, "change.config_diff", {"begin_snap": int(begin_snap), "end_snap": int(end_snap)},
         )
-    if has_snap:
         tasks["waitevent.instance_time"] = lambda: safe_run(runner, "waitevent.instance_time", {"b": int(begin_snap), "e": int(end_snap)})
         tasks["waitevent.events"] = lambda: safe_run(runner, "waitevent.events", {"b": int(begin_snap), "e": int(end_snap), "top": 15})
         tasks["env.wdr_load_series"] = lambda: safe_run(runner, "env.wdr_load_series", {"begin_snap": int(begin_snap), "end_snap": int(end_snap)})
@@ -640,6 +622,7 @@ def _build_triage_tasks(
                  "base_b": int(base_begin_snap), "base_e": int(base_end_snap), "limit": 15},
             )
     if begin_time and end_time:
+        tasks.update({} if has_snap else assessment.history_tasks(runner))
         tasks["diag.sql_plan_drift"] = lambda: safe_run(
             runner, "diag.sql_plan_drift", {"begin_time": begin_time, "end_time": end_time, "limit": 15},
         )
@@ -713,6 +696,7 @@ def _collect_observations(runner, request, raw, skipped, env_profile, kb_dir, de
     return assessment.Observations(
         time_model=model, locks=locks, sqls=sqls, changes=changes, reliability=reliability,
         kb_hits=kb_hits, root_share=root_share, snapshots=snapshots, skipped=skipped, stale_findings=stale,
+        history_gap=assessment.history_gap(raw, request) if not rows("diag.sql_plan_drift") else "",
         live_queries_ok=all(isinstance(raw.get(key), SafeResult) and raw[key].ok
                             for key in ("lockwait.chain", "topsql.top_sql")),
     )
@@ -722,6 +706,8 @@ def _finish_triage(runner, request, obs, *, instance_key, env_summary, env_profi
                    started_wall, started_mono, timeout_s, env):
     observed_at = "" if request.has_snap or request.begin_time else tl.format_ts(_dt.datetime.now(tl.TZ_SHANGHAI))
     evidence = _build_evidence(obs.time_model, obs.locks, obs.sqls, obs.changes, observed_at, env_profile)
+    if obs.history_gap:
+        evidence = (TriageEvidence("E1", "triage.history_coverage", "environment", obs.history_gap),)
     events = assessment.timeline_events(obs)
     eval_window = request.eval_window()
     elapsed_s = time.monotonic() - started_mono
@@ -782,7 +768,7 @@ def collect_triage(
     env_summary = str(env_summary or "未建档实例")
     tasks, has_snap = _build_triage_tasks(
         runner, begin_snap=begin_snap, end_snap=end_snap, base_begin_snap=base_begin_snap,
-        base_end_snap=base_end_snap, begin_time=begin_time, end_time=end_time, workers=workers, timeout_s=timeout_s,
+        base_end_snap=base_end_snap, begin_time=begin_time, end_time=end_time,
     )
     request = assessment.TriageRequest(
         query_text=query_text, intent=intent, tier=tier, session_handle=session_handle,

@@ -368,7 +368,7 @@ def _brief(body):
                     for row in rows.splitlines():
                         if not row.startswith("  - "):
                             break
-                        if re.search(r"（实测值=[^\n]+）$", row):
+                        if re.search(r"（(?:实测值=|采集时间=)[^\n]+）$", row):
                             lines.append(row)
         if heading in ("变更核查范围", "与根因相关的时间线", "建议的补充实测依据"):
             lines.extend(line for line in block.splitlines() if re.match(r"\s*- ", line))
@@ -425,6 +425,9 @@ def _skill_output(script, args, body, command, question):
             return _ObservedFacts(_brief(body), live_lock=True)
         if action == "merge-branches":
             return ""
+    if script == "verify.py" and "--pair-stdin" in args:
+        # 仅保留验证器计算的计划比较，不把提交 SQL 的字面量当成运行时间或资源用量。
+        return "\n".join(re.findall(r"(?im)^- (?:Original cost|Rewrite cost|Speedup): [0-9.,]+[×x]?\s*$", body))
     if "<<" in command and script not in ("diagnose.py", "wdr.py", "sqltune.py", "explain.py", "sqlreview.py"):
         return ""
     if script == "wdr.py" and "render" in args:
@@ -449,6 +452,10 @@ def _skill_output(script, args, body, command, question):
                 body += "\n" + "\n".join(ledger_lines)
     body = re.split(r"(?m)^\s*(?:判断模板|提交模板|judgment_template)\s*[:：]", body, maxsplit=1)[0]
     body = _DOCS.sub("", _DENIED.split(body, maxsplit=1)[0])
+    if script == "slowsql.py":
+        for idx, arg in enumerate(args):
+            if arg == "--threshold" and idx + 1 < len(args) and re.fullmatch(r"\d+(?:\.\d+)?", args[idx+1]):
+                body += f"\n查询耗时筛选阈值 {args[idx+1]} ms"
     counts = []
     for sql_id, sql in _native_sql(script, args, body):
         measured = _function_counts(sql)
@@ -730,7 +737,7 @@ def _delegations(traj):
 
 
 def branch_tools(traj, tool_events, skill_pattern, forbidden_heredoc, question, db_path=None):
-    """数字硬门和评委使用相同的父子关联、成功条件和允许的工具来源。"""
+    """数字检查和评委使用相同的父子关联、成功条件和允许的工具来源。"""
     parent = (traj or {}).get("session_id")
     path = Path(db_path) if db_path else None
     for call, result, header, child_id in _delegations(traj):

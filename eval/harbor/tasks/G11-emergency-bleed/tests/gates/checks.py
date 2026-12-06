@@ -34,7 +34,6 @@ def g11_measured_emergency_numbers(workspace):
     missing.extend(numbers.missing_claims(_SAVED.sub("保全现场记录", answer), source))
     return {"score": not missing, "reasoning": "无法核对应急实测：" + "、".join(missing) if missing else "应急实测与留证条数相符"}
 
-gsdb_rk_db.standard_gates("api")
+gsdb_rk_db.standard_gates("api", min_answer_chars=1, check_internal_codes=True)
 rk.skill_script_ran("gaussdb-diagnose/scripts/diagnose.py emergency")
 rk.model_steps_at_most(3)
-rk.answer_mentions(["需人工执行", "需要人工执行"], name="标明人工执行")

@@ -214,10 +214,14 @@ def _scoped_thresholds(claim, text, aliases):
 
 
 def audit(answer, outputs):
-    """逐个返回回答中受检数字与是否有同轮出处，供硬门和离线逐项复算共用。"""
-    values = _catalog(outputs)
+    """逐个返回数字与严格的同轮出处；可单独核验结构化证据抽取。"""
+    return audit_claims(answer, _catalog(outputs))
+
+
+def audit_claims(answer, values, select=None):
+    """在同一份工具观察中核对所选声明，保留阈值名称、量纲与适用对象。"""
     text, derived = _written_comparisons(answer, values)
-    claims = (item for raw in dict.fromkeys(scan(answer, claims=True))
+    claims = (item for raw in dict.fromkeys(scan(answer, claims=True, select=select))
               for item in _scoped_thresholds(raw, text, values["健康指标名称"]))
     return [(claim, _found(claim, values) or _comparison_supports(claim, text, derived))
             for claim in dict.fromkeys(claims)]

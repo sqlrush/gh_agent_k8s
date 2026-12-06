@@ -73,7 +73,10 @@ def test_idle_scope_survives_the_actual_observation_and_is_absent_without_it():
     ev = HealthEvidence(dims=[dim], findings=[idle])
     clean = aggregate.SubSkillResult("gaussdb-lockwait", True)
     out = report.render_health(ev, [clean])
+    assert "XACT_IDLE" in _section(out, "Deterministic Findings")
+    assert '"code": "XACT_IDLE"' in report.render_health_json(ev, [clean])
     end = _section(out, "空闲事务的实测与处置")
+    assert "XACT_IDLE" not in end
     assert all(s in end for s in ("pid 81", "342s", "进入空闲状态", "update app.orders", "已截断",
                                   "未报告同期阻塞关系", "故障时段", "建档连接", "业务会话", "本次明确授权"))
     assert "具体冲突行" in end and "才可能等待" in end
@@ -82,6 +85,8 @@ def test_idle_scope_survives_the_actual_observation_and_is_absent_without_it():
     assert "1800" not in end and "预计" not in end and "断开 pid" not in end
     assert report.health_dict(ev, [clean])["idle_transaction_context"] == end.strip().splitlines()
     ev.findings.clear()
+    assert "XACT_IDLE" not in report.render_health(ev, [clean])
+    assert '"code": "XACT_IDLE"' not in report.render_health_json(ev, [clean])
     assert "空闲事务的实测与处置" not in report.render_health(ev, [clean])
     assert "idle_transaction_context" not in report.health_dict(ev, [clean])
 

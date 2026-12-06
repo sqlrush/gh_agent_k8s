@@ -55,10 +55,12 @@ from common.evidence import (  # noqa: E402
 from common.grmp.safe_call import SafeResult, format_unavailable, safe_run  # noqa: E402
 from common.evidence.corrections import Correction  # noqa: E402
 from common.evidence import renderer  # noqa: E402
+from common.evidence.public_answer import render_public_answer  # noqa: E402
 from common.kb import catalog as kbcatalog  # noqa: E402
 from common.kb import config as kbconfig  # noqa: E402
 from common.memory import store as mem_store  # noqa: E402
 from common.triage.candidates import action_candidates, candidate_causes  # noqa: E402
+from common.triage.assessment import relative_window  # noqa: E402
 from common.triage import compare as tcompare  # noqa: E402
 from common.triage import pack as tpack  # noqa: E402
 from common.triage import summary as tsummary  # noqa: E402
@@ -136,6 +138,9 @@ def _cmd_triage(args: argparse.Namespace) -> int:
         return 2
     if getattr(args, "query_stdin", False):
         args.query = sys.stdin.read().strip()
+    if not (args.begin_time or args.end_time or args.begin_snap is not None or args.end_snap is not None):
+        args.begin_time, args.end_time = relative_window(
+            args.query or "", getattr(getattr(profile, "version_layer", None), "db_timezone", ""))
     kb_dir = kbconfig.resolve_kb_dir(args.kb)
     tier = "fast" if str(args.tier or "").strip().lower() == "quick" else args.tier
     pack = tpack.collect_triage(
@@ -393,7 +398,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
         save_pack(pack)
         mem_store.record_conclusion(ledger.instance_key, pack)
         print(md, end="", flush=True)
-        _print_render_receipt("GSDB_RENDER_WRITING ", pack, sections=sections)
+        if os.environ.get("GSDB_RENDER_CALL"):
+            _print_render_receipt("GSDB_RENDER_WRITING ", pack, sections=sections, fallback=render_public_answer(submission))
         return 0
 
     return _return_judgment(args, ledger, res.violations)
@@ -564,6 +570,30 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _emergency_blocker_lines(chain, snapshot):
+    locks = tpack.analyze_lock_chain(chain.rows)
+    sessions = {str(row.get("sessionid")): row for row in snapshot.rows if row.get("sessionid")}
+    if not locks.root_sessions:
+        finding = "未取得阻塞链" if not chain.ok else ("查到环形等待" if locks.has_cycle else "当前未检测到阻塞链")
+        return ["- **阻塞源头**：" + finding, "- 保留本次快照，请应用负责人核对受影响请求的日志。"]
+    root = locks.root_sessions[0]
+    sid = root["sessionid"]
+    row = sessions.get(sid, {})
+    pid = row.get("pid")
+    who = "pid=%s" % pid if pid else "sessionid=%s（未采到对应 PID）" % sid
+    details = "，".join(str(row[k]) for k in ("app_name", "state") if row.get(k))
+    label = "下游受阻最多的根会话" if len(locks.root_sessions) > 1 else "根会话"
+    lines = ["- **阻塞源头**：%s %s%s（下游受阻 %d 个）%s" %
+             (label, who, "，" + details if details else "", root["waiters"], "，sessionid=%s" % sid if pid else "")]
+    lines.append("- 本次快照证实会话之间的阻塞关系，具体冲突行未采到。")
+    if str(row.get("state", "")).lower() == "idle in transaction":
+        lines.append("- **止血（需人工执行）**：持锁事务空闲。应用负责人先核对业务结果，由原连接安全提交或回滚。")
+    else:
+        lines.append("- **止血（需人工执行）**：应用负责人先核对该根会话的业务、事务状态和影响，决定能否由原连接结束事务。")
+    lines.append("- 应用侧无法处理时，DBA 须复核同一 PID 和 sessionid 仍在阻塞、评估回滚代价并取得针对该会话的授权，才可人工断开。处理后复查等待链是否消退和受影响请求是否恢复。")
+    return lines
+
+
 def _cmd_emergency(args: argparse.Namespace) -> int:
     try:
         runner, inst_key, profile = _resolve_runner_and_key(args.conn, timeout=args.timeout)
@@ -601,21 +631,12 @@ def _cmd_emergency(args: argparse.Namespace) -> int:
     inc_path = _persist_incident(inst_key, incident_payload)
     elapsed = time.monotonic() - t0
 
-    lock_sum = tpack.analyze_lock_chain(results["lockwait"].rows, snap.rows)
     skipped = format_unavailable(list(results.values()))
     lines = [
         "## 应急止血快报（耗时 %.1fs）" % elapsed,
         "- **留证文件**：`%s`（%s）" % (inc_path, ("保全活跃/等锁会话 %d 条" % len(snap.rows)) if snap.ok else "会话采样未取到"),
     ]
-    if lock_sum.root_sessions:
-        root = lock_sum.root_sessions[0]
-        source = "，".join(str(x) for x in (root.get("app_name"), root.get("state")) if x)
-        lines.append("- **阻塞源头**：根会话 pid=%s%s（下游受阻 %d 个）— 需人工评估回滚代价" %
-                     (root["pid"], "，" + source if source else "", root["waiters"]))
-    elif results["lockwait"].ok:
-        lines.append("- **阻塞源头**：" + ("查到环形等待" if lock_sum.has_cycle else "当前未检测到阻塞链"))
-    else:
-        lines.append("- **阻塞源头**：本次未取得阻塞链")
+    lines.extend(_emergency_blocker_lines(results["lockwait"], snap))
     if results["topsql"].rows:
         top0 = results["topsql"].rows[0]
         total_val = top0.get("total_sec") if top0.get("total_sec") not in (None, "") else top0.get("total_elapse_time", "-")
@@ -626,6 +647,7 @@ def _cmd_emergency(args: argparse.Namespace) -> int:
         lines.append("- **近 4h 近期 DDL**：命中 %d 条变更，请核对是否与止血对象重合" % len(results["ddl"].rows))
     if skipped:
         lines.append("- **单项降级**：%s" % "；".join(skipped[:2]))
+    lines.append("应急快查结束，按以上留证和止血条件直接答复。")
     print("\n".join(lines))
     return 0
 

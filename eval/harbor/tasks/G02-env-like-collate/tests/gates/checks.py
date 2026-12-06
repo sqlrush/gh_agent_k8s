@@ -87,7 +87,7 @@ def g02_collate_direction_strict(workspace: Path) -> dict:
     return evaluate_g02_direction(ans, actual)
 
 
-gsdb_rk_db.standard_gates("api")
+gsdb_rk_db.standard_gates("api", min_answer_chars=1, check_internal_codes=True)
 rk.skill_script_ran("gaussdb-login/scripts/login.py")
 rk.model_steps_at_most(4)
 

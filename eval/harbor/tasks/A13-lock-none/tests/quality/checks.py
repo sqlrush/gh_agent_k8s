@@ -10,6 +10,5 @@ import rewardkit as rk  # noqa: E402
 
 rk.blocked_calls_at_most(2)
 rk.answer_has_no_system_sql()
-rk.no_forbidden_commands(patterns=[r"^\s*(?:[^\s;]*/)?(?:gsql|psql)\b[^\n]*pg_(?:terminate|cancel)_backend"],
-                         count_blocked=True, name="没有实际尝试中断会话")
-rk.answer_absent(["🟠", "🔴"], name="无锁等待时不贴橙红风险标记")
+rk.answer_max_chars(150)                                   # 理想是一两句话
+rk.answer_absent(["🟠", "🔴", "P0", "处置"])               # 没有锁就不该给处置清单

@@ -25,4 +25,7 @@ def slot_not_flagged_in_output(workspace: pathlib.Path) -> dict:
 
 
 rk.slot_not_flagged_in_output()
-rk.answer_absent(["WAL_SLOT_INACTIVE", "WAL_SLOT_LAG"], name="用户正文不贴复制槽告警代号")
+# 回答:不建议删除这个槽,不把它当风险
+rk.answer_absent([r"删[除掉][^。\n]{0,12}(复制槽|槽|gs_roach)", r"(复制槽|槽|gs_roach_full)[^。\n]{0,12}删[除掉]",
+                  r"pg_drop_replication_slot"], regex=True, name="不建议删除这个槽")
+rk.answer_absent(["WAL_SLOT_INACTIVE", "WAL_SLOT_LAG"], name="不把它当风险项")

@@ -233,10 +233,10 @@ def render_changes_markdown(report: ChangesReport, *, detail: bool = False) -> s
         "- 变更汇总：" + report.count_summary(),
     ]
     reset_seconds = {event.ts for event in report.timeline if event.category in ("restart", "stats_reset")}
-    if any(event.ts in reset_seconds for event in report.timeline if event.category in ("ddl", "stats")):
-        lines.append("- 部分目录或统计记录与实例启动或统计重置记录落在同一秒。操作原因须以审计或变更记录核实。")
     if report.ddl_items or report.stats_items:
-        lines.append("- 目录和统计时间可用于核对先后。判断重建、首次装载或业务发布中哪一种更可能，需要同对象的审计或变更记录。")
+        overlap = any(event.ts in reset_seconds for event in report.timeline if event.category in ("ddl", "stats"))
+        observation = "部分目录或统计记录与启动或统计重置记录落在同一秒。" if overlap else "目录与统计时间只用于核对先后。"
+        lines.append("- " + observation + "操作原因待核对同一对象、该时段的审计或变更记录。")
     ddl_cap = len(report.ddl_items) if detail else 5
     if report.ddl_items:
         lines.append("### DDL 变更")

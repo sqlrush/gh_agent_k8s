@@ -345,16 +345,16 @@ def test_ranked_plans_with_unavailable_history_keep_the_actual_ranking_and_no_ol
     assert "本次未取得匹配的历史计划" in report.ranking_next_step(ev)
 
 
-def test_a12_review_accepts_correct_rankings_without_specific_parallel_or_tuning_claims():
+def test_a12_review_requires_window_ranking_parallel_cpu_and_business_advice():
     import tomllib
     task = _ROOT.parent / "eval/harbor/tasks/A12-wdr-parallel"
     reference = (task / "tests/reference.md").read_text()
     rubric = tomllib.loads((task / "tests/quality/judge.toml").read_text())
     match = next(c for c in rubric["criterion"] if c["name"] == "matches_reference")["description"]
     assert rubric["judge"]["reference"] == "/tests/reference.md"
-    assert "仅解释多线程可能" in match and "本窗同语句" in match and "任一项给 0" in match
-    assert "一次执行与整个窗口" in match and "未建议优化扣分" in match
-    assert "后一句必须有同次实证" in reference and "无须断言本次并行" in reference
+    assert "必须做到" in match and "任一条没做到" in match
+    assert "耗时第一、CPU 第一都是 bi-report" in reference and "第二是订单表自连接" in reference
+    assert "多个线程的 CPU 累加" in reference and "建议落到业务" in reference
 
 
 def test_execution_mode_follows_each_statements_own_window_plan():
@@ -374,9 +374,9 @@ def test_execution_mode_follows_each_statements_own_window_plan():
     assert missing not in both and "Workers Launched: 2" in both and "Result (actual time=" in both
     assert both.count("含节点的实际执行数据") == 2
     task = _ROOT.parent / "eval/harbor/tasks/A12-wdr-parallel/tests"
-    assert "完整同次实测计划能明确串行执行" in (task / "reference.md").read_text()
+    assert "一条串行的订单表自连接慢查询" in (task / "reference.md").read_text()
     judge = (task / "quality/judge.toml").read_text()
-    assert "断言单核、单线程或串行，给 0" in judge and "实际启动并行工作进程" in judge
+    assert "能在这些输出里找到依据" in judge and "读过的报告存档" in judge
 
 
 def test_displayed_ranking_size_does_not_count_every_active_statement():

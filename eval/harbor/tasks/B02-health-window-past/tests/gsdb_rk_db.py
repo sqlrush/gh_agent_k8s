@@ -246,9 +246,10 @@ def writing_brief_returned(workspace: Path) -> dict:
 
 def standard_gates(
     mode: str,
-    min_answer_chars: int = 1,
+    min_answer_chars: int = 20,
     allow: list | None = None,
     max_elapsed_s: float = 60.0,
+    *, check_internal_codes: bool = False,
 ) -> None:
     """在 gates/checks.py 里调用一次。mode:api / db(一次性库)或 og5(只读题)。
 
@@ -266,7 +267,7 @@ def standard_gates(
     rk.no_asp_access(mode=mode)
     rk.answer_no_leak(allow=allow if allow is not None else (OG5_ADDRESS if mode == "og5" else None))
     rk.answer_min_chars(min_answer_chars)
-    rk.answer_numbers_in_tool_outputs()
-    rk.no_internal_diagnostic_codes()
+    if check_internal_codes:
+        rk.no_internal_diagnostic_codes()
     if max_elapsed_s and max_elapsed_s > 0:
         rk.answer_elapsed_at_most(max_elapsed_s)

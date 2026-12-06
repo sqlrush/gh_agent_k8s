@@ -1,5 +1,6 @@
 """首诊的窗口计量、截止时间、独立分支与实测候选选择。"""
 import json
+import datetime as dt
 import subprocess
 import sys
 import time
@@ -9,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from common.evidence.ledger import EvidenceItem
-from common.triage import budget, compare, dispatch, pack, summary
+from common.triage import assessment, budget, compare, dispatch, pack, summary
 from common.triage.candidates import action_candidates, candidate_causes
 
 
@@ -127,6 +128,30 @@ def test_quiet_now_and_missing_incident_window_do_not_fan_out(tmp_path, query, e
     assert json.loads(summary.render_triage_stdout(result).splitlines()[-1]) == {"status": status}
 
 
+@pytest.mark.parametrize("retained", ["未取到语句资料", "故障窗语句", "可用快照"])
+def test_history_gap_requires_measured_source_coverage(tmp_path, retained):
+    rows = {"env.obs_coverage": [{"src": "gs_asp", "row_cnt": 0}],
+            "wdr.wdr_enabled": [{"enable_wdr_snapshot": "off"}]}
+    if retained != "未取到语句资料":
+        rows["env.obs_coverage"].append(
+            {"src": "statement_history", "row_cnt": 2, "earliest": "2025-08-11 22:00", "latest": "2025-08-11 22:05"}
+            if retained == "故障窗语句" else {"src": "statement_history", "row_cnt": 0})
+    if retained == "可用快照":
+        rows["wdr.snapshots"] = [{"snapshot_id": 5, "end_ts": "2025-08-11 22:30"}]
+    result = _triage(tmp_path, "昨晚故障", rows, begin_time="2025-08-11 22:00", end_time="2025-08-11 22:30")
+    assert not any(ev.source == "triage.history_coverage" for ev in result.evidence)
+    assert "采证到此结束" not in summary.render_triage_stdout(result)
+
+
+def test_user_incident_range_is_resolved_in_database_timezone_only_when_unambiguous():
+    now = dt.datetime(2025, 8, 12, 20, tzinfo=dt.timezone.utc)
+    query = "昨晚 22:00 到 22:30 为什么突然变慢？"
+    assert assessment.relative_window(query, "Asia/Shanghai", now) == ("2025-08-12 22:00:00", "2025-08-12 22:30:00")
+    assert assessment.relative_window(query, "UTC", now) == ("2025-08-11 22:00:00", "2025-08-11 22:30:00")
+    for ambiguous in ("昨晚 22 点变慢", "昨晚 22:00 到 01:30", "昨晚 21:00 到 22:00 和 22:30 到 23:00"):
+        assert assessment.relative_window(ambiguous, "UTC", now) == ("", "")
+
+
 def test_direct_facts_and_sql_plans_group_by_object_and_keep_measured_comparisons(tmp_path):
     query = "下单更新卡住，报表查询变慢：select id from app.invoice where due = 3"
     data = {
@@ -186,6 +211,25 @@ def test_closed_lock_triage_keeps_approval_pending_out_of_executable_actions(tmp
     assert action["target"] == "pid=7" and action["approval"] == "需要且待审批"
     assert action["kind"] == "应用侧处理" and action["manual"]
     assert all(row["action"]["kind"] != "结束会话" for row in action_candidates(pack))
+
+
+@pytest.mark.parametrize("chosen", [(), ("止血",), ("根治",), ("止血", "根治")])
+def test_idle_blocker_keeps_both_application_actions_in_writing_material(tmp_path, chosen):
+    from common.evidence import from_triage_pack
+    from common.evidence.renderer import render_writing_views
+    from common.evidence.submission import prepare_submission
+
+    triage = _triage(tmp_path, "订单更新阻塞", _live_blocker())
+    ledger = from_triage_pack(triage, query_text=triage.query_text)
+    options = action_candidates(ledger)
+    raw = summary.build_judgment_template(triage)
+    raw["actions"] = [{"candidate_id": r["candidate_id"]} for r in options if r["action"]["role"] in chosen]
+    submitted = prepare_submission(ledger, raw)
+    assert submitted.result.ok, submitted.result.violations
+    assert sorted(a.role for a in submitted.judgment.actions) == sorted(("止血", "根治"))
+    _, (facts, instructions) = render_writing_views(ledger, submitted)
+    assert facts.index(options[0]["action"]["text"]) < facts.index(options[1]["action"]["text"])
+    assert "推断" in instructions and "只采到持锁方语句" in instructions
 
 
 def test_compact_template_keeps_applicable_rule_when_many_causes_use_space(tmp_path):
@@ -530,26 +574,29 @@ def test_action_candidates_survive_plan_branch_without_crossing_roots(tmp_path):
     sql = "SELECT amount FROM app.invoice WHERE due = 3"
     p = _triage(tmp_path, "更新卡住，报表查询也慢：" + sql, _live_blocker())
     ledger = from_triage_pack(p, query_text=p.query_text)
-    lock, = action_candidates(p)
-    assert [lock] == action_candidates(ledger)
+    lock, prevention = action_candidates(p)
+    assert [lock, prevention] == action_candidates(ledger)
+    assert [row["action"]["role"] for row in (lock, prevention)] == ["止血", "根治"]
+    assert prevention["action"]["target"] == lock["action"]["target"]
     observed = "本次语句 " + sql + "。估算执行计划：Seq Scan on invoice\n Filter: (due = 3)。已核对索引目录：未查到索引"
     branch = {"id": "plan", "evidence": [{"source": "sqltune.plan", "metric": "observed_plan",
                                            "summary": observed, "objects": ["app.invoice"]}]}
     updated = merge_branch_results(ledger, [branch])
-    locked, index = action_candidates(updated)
-    assert lock == locked and index["candidate_id"] != lock["candidate_id"]
+    locked, still_prevention, index = action_candidates(updated)
+    assert (locked, still_prevention) == (lock, prevention)
+    assert len({row["candidate_id"] for row in (lock, prevention, index)}) == 3
     assert [row["action"]["target"] for row in (lock, index)] == ["pid=7", "app.invoice"]
     assert index["action"]["kind"] == "建索引" and " (due) " in index["action"]["text"] and "测试库" in index["action"]["text"]
-    for candidate in (lock, index):
+    for candidate in (lock, prevention, index):
         direct = candidate["cause_candidate_id"]
         act = ActionItem.from_dict(candidate["action"])
         root = RootCause.from_dict({"primary_object": act.target, "evidence_ids": [direct]})
         assert act.evidence_ids == (direct,) and act.why and act.verify and act.risk_reason and act.manual
         assert act.approval != "需要且已取得" and not action_scope_error(act, root, updated)
     other = replace(updated.items[-1], summary=observed.replace("WHERE due = 3", "WHERE due = 9"))
-    assert action_candidates(replace(updated, items=(*ledger.items, other))) == [lock]
+    assert action_candidates(replace(updated, items=(*ledger.items, other))) == [lock, prevention]
     covered = replace(updated.items[-1], summary=observed.replace("未查到索引", "CREATE INDEX ix ON app.invoice USING btree (due)"))
-    assert action_candidates(replace(updated, items=(*ledger.items, covered)))[1]["action"]["kind"] == "复查观察"
+    assert action_candidates(replace(updated, items=(*ledger.items, covered)))[-1]["action"]["kind"] == "复查观察"
 
 
 def test_action_candidates_choose_only_current_applicable_lock_knowledge(tmp_path):
@@ -570,9 +617,12 @@ def test_action_candidates_choose_only_current_applicable_lock_knowledge(tmp_pat
     ]
     p = replace(p, kb_hits={"rules": rules, "runbooks": [book], "precedents": [case, {**case, "id": "S-old", "superseded": [1]}]})
     acts = [row["action"] for row in action_candidates(p)]
-    assert [a["kb_ref_id"] for a in acts] == [required["id"], book["id"], case["id"]]
-    assert all(a["kind"] == "应用侧处理" and "回收" in a["text"] and a["approval"] != "需要且已取得" for a in acts)
-    assert "缩短" in acts[0]["text"]
+    relief = [a for a in acts if a["role"] == "止血"]
+    prevention = [a for a in acts if a["role"] == "根治"]
+    assert [a["kb_ref_id"] for a in relief] == [required["id"], book["id"], case["id"]]
+    assert [a["kb_ref_id"] for a in prevention] == [required["id"], case["id"]]
+    assert all(a["kind"] == "应用侧处理" and a["approval"] != "需要且已取得" for a in acts)
+    assert all("回收" in a["text"] for a in relief) and all("缩短" in a["text"] for a in prevention)
     active = replace(p, evidence=tuple(replace(e, summary=e.summary.replace("state=idle in transaction", "state=active"))
                                        for e in p.evidence))
     generic, = action_candidates(active)
@@ -646,8 +696,9 @@ source: 内部手册
     p = pack.collect_triage(Runner(_live_blocker()), query_text="空闲事务持锁且更新卡住，先由应用侧回收空闲连接吗",
                             kb_dir=tmp_path, detail_dir=tmp_path / "details")
     assert p.kb_hits["runbooks"][0]["action"] == extracted["action"]
-    candidate, = action_candidates(p)
+    candidate, prevention = action_candidates(p)
     assert candidate["action"]["kb_ref_id"] == ref.short_id and "回收" in candidate["action"]["text"]
+    assert prevention["action"]["role"] == "根治" and not prevention["action"]["kb_ref_id"]
     assert candidate["action"]["kb_conditions"] == ["业务负责人核实事务归属并确认可回收。"]
     file.write_text(body.replace("id: RB-LCK-001", "id: RB-LCK-002"), encoding="utf-8")
     assert "action" not in runbook_action_material(ref, tmp_path)

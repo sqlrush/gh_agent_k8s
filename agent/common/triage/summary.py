@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import List
 
+from .assessment import WINDOW_EVIDENCE_GAP, WINDOW_FOLLOWUP
 from .candidates import action_candidates
 from .dispatch import branch_command
 from .pack import TriagePack
@@ -41,7 +42,7 @@ def _trim_to_limit(lines: List[str], detail_file: str, max_bytes: int = MAX_SUMM
 
 def _evidence_lines(pack: TriagePack) -> List[str]:
     if not pack.candidate_causes:
-        sources = ("triage.time_model", "triage.top_sql", "triage.sql_delta", "triage.sql_window_current")
+        sources = ("triage.time_model", "triage.top_sql", "triage.sql_delta", "triage.sql_window_current", "triage.history_coverage")
         return ["- [%s] %s" % (ev.id, ev.summary) for ev in pack.evidence
                 if ev.source in sources and ev.confirmed and ev.kind == "measured"]
     lines = []
@@ -104,6 +105,8 @@ def render_triage_summary(pack: TriagePack, *, ledger_path: str = "", max_bytes:
         lines.append("下一步直接 render --judgment=-。")
     else:
         lines.append("停止评估：%s — %s" % (stop.code or "CONTINUE", stop.reason))
+        if stop.code == "STOP_EVIDENCE_INSUFFICIENT" and any(ev.source == "triage.history_coverage" for ev in pack.evidence):
+            lines.append("采证到此结束，下一步直接 render --judgment=- 提交下方模板。")
     knowledge = _knowledge_line(pack.kb_hits)
     if knowledge:
         lines.append(knowledge)
@@ -145,6 +148,12 @@ def build_judgment_template(pack: TriagePack) -> dict:
         }}
     groups = pack.candidate_causes
     if not groups or pack.stop_decision.code == "STOP_EVIDENCE_INSUFFICIENT":
+        coverage = next((ev for ev in pack.evidence if ev.source == "triage.history_coverage"), None)
+        if coverage:
+            return {"status": "inconclusive", "kb_adoption": kb_tpl, "inconclusive": {
+                "confirmed_so_far": coverage.summary.split("。")[0], "missing_evidence": WINDOW_EVIDENCE_GAP,
+                "next_step": WINDOW_FOLLOWUP,
+            }}
         known = next((ev.summary for source in ("triage.sql_window_current", "triage.time_model")
                       for ev in pack.evidence if ev.source == source and ev.confirmed and ev.kind == "measured"), "")
         return {"status": "inconclusive", "kb_adoption": kb_tpl, "inconclusive": {
@@ -177,6 +186,8 @@ def render_judgment_template(pack: TriagePack, ledger_path: str = "", *, compact
     if compact:
         kb = tpl["kb_adoption"]
         compact_tpl = {"status": tpl["status"]}
+        if any(ev.source == "triage.history_coverage" for ev in pack.evidence):
+            compact_tpl["inconclusive"] = tpl["inconclusive"]
         if tpl["status"] == "confirmed":
             compact_tpl["root_causes"] = [
                 {"candidate_id": root["evidence_ids"][0], "db_mechanism": root["db_mechanism"]} for root in tpl["root_causes"]]

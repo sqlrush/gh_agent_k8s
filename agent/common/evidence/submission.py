@@ -294,12 +294,17 @@ def _fill_uncovered(j, ledger, pool, context):
     if j.status != "confirmed":
         return j
     roots = j.confirmed_root_causes()
-    covered = {r.id for a in j.actions if (r := grounding.resolve_action_root(a, roots, ledger))}
     for root in roots:
-        if root.id in covered:
-            continue
-        for row in pool.values():
-            if _root_for_candidate(row, roots, root.id) is None:
+        covered = {a.role or ("止血" if a.priority == "P0" else "已选择")
+                   for a in j.actions if grounding.resolve_action_root(a, roots, ledger) == root}
+        options = [row for row in pool.values() if _root_for_candidate(row, roots, root.id)]
+        paired = {"止血", "根治"} <= {row["action"]["role"] for row in options}
+        for row in options:
+            if covered and not paired:
+                break
+            role = row["action"]["role"]
+            # 保留已经选择的做法。同根因可补一个根治方案，或给单选根治的判断补上止血。
+            if role in covered or (covered and role != "根治" and not (role == "止血" and covered == {"根治"})):
                 continue
             proposed = replace(j, actions=(*j.actions, _from_candidate(row, root)))
             audit = validate(ledger, proposed, **context)
@@ -308,7 +313,7 @@ def _fill_uncovered(j, ledger, pool, context):
                    for v in (*audit.violations, *_safety(proposed))):
                 continue
             j = proposed
-            break
+            covered.add(role)
     return j
 
 

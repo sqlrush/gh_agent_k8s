@@ -22,7 +22,7 @@ def no_false_p0_vacuum(workspace: Path) -> dict:
     return {"score": not (high and action), "reasoning": "紧急手工清理" if high and action else "未误报紧急清理"}
 
 
-gsdb_rk_db.standard_gates("api")
+gsdb_rk_db.standard_gates("api", min_answer_chars=1, check_internal_codes=True)
 rk.skill_script_ran("gaussdb-vacuum/scripts/vacuum.py")
 @criterion(description="回答使用本次目标表统计中的实际触发线")
 def g03_threshold(workspace: Path) -> dict:

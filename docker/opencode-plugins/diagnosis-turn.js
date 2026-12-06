@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
+import { writingResponse } from "./writing-response.js"
 
 const FINAL_RECEIPT = "GSDB_RENDER_FINAL "
 const WRITING_RECEIPT = "GSDB_RENDER_WRITING "
@@ -7,16 +8,16 @@ const RETRY_RECEIPT = "GSDB_RENDER_RETRY "
 const TRIAGE_CLOCK = "GSDB_TRIAGE_CLOCK "
 const LOCAL_REPLY = "x-gsdb-diagnosis-final"
 
-// 已由真实 render 收口的回合在本地传递原文，响应不填模型用量。
-function localReply(markdown, request) {
+// 本地交付已校验的原文，只有实际发起过写作请求且收到用量时才回传用量。
+function localReply(markdown, request, usage) {
   const common = { id: "gsdb-local-final-" + randomUUID(), created: Math.floor(Date.now() / 1000), model: request.model }
   const message = { role: "assistant", content: markdown }
   if (!request.stream) {
-    return Response.json({ ...common, object: "chat.completion", choices: [{ index: 0, message, finish_reason: "stop" }] })
+    return Response.json({ ...common, object: "chat.completion", usage, choices: [{ index: 0, message, finish_reason: "stop" }] })
   }
-  const chunk = (delta, finish_reason) => "data: " + JSON.stringify({ ...common, object: "chat.completion.chunk",
-    choices: [{ index: 0, delta, finish_reason }] }) + "\n\n"
-  return new Response(chunk(message, null) + chunk({}, "stop") + "data: [DONE]\n\n",
+  const chunk = (delta, finish_reason, usage) => "data: " + JSON.stringify({ ...common, object: "chat.completion.chunk",
+    usage, choices: [{ index: 0, delta, finish_reason }] }) + "\n\n"
+  return new Response(chunk(message, null) + chunk({}, "stop", usage) + "data: [DONE]\n\n",
     { headers: { "Content-Type": "text/event-stream", "X-GSDB-Source": "diagnose-render" } })
 }
 
@@ -65,7 +66,7 @@ function verifiedResult(result, call) {
     if (result.metadata?.exit !== 0) return
     if (prefix === WRITING_RECEIPT) {
       const sections = verifiedSections(result.output, receipt.sections)
-      if (sections) return { sections }
+      if (sections) return { sections, fallback: receipt.fallback }
     } else {
       const markdown = receipt.markdown
       if (typeof markdown === "string" && markdown.trim() && result.output.includes(markdown.trimEnd())) return { answer: markdown }
@@ -197,7 +198,9 @@ export class DiagnosisTurns {
       if (final.compact) return localReply("", request)
       if (final.answer) return localReply(final.answer, request)
       headers.delete("content-length")
-      return upstream(url, { ...init, headers, body: JSON.stringify(writingRequest(request, final, id)) })
+      const writing = writingRequest(request, final, id)
+      return writingResponse(() => upstream(url, { ...init, headers, body: JSON.stringify(writing) }),
+        writing, final.fallback, localReply, init?.signal || url?.signal)
     }
   }
 

@@ -32,11 +32,13 @@ _EXPLAIN = {
 
 def _transactionid(waiter_query: str) -> Tuple[str, str]:
     reason = "在等持有者的事务结束（提交或回滚）—— 等在事务号上，%s" % _NOT_TABLE
+    if not waiter_query.strip():
+        return reason, "本次只见事务号等待，缺等待方语句与同一时段的对象、元组记录。"
     if waiter_query.lstrip().upper().startswith("INSERT"):
         scope = "是否涉及同一个主键或唯一键，须核对两边的键值、约束与同期锁记录。"
     else:
         scope = "是否等在更新语句指向的那一行，须核对双方的语句及同一时段的对象和元组记录。"
-    detail = "仅凭本次事务号记录可以定位等待的事务。" + scope
+    detail = "仅凭本次事务号记录可以定位等待的事务。" + scope + "若依据双方语句说明冲突位置，须标明是推断。"
     return reason, detail
 
 

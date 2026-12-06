@@ -116,7 +116,7 @@ def g12_change_attribution(workspace):
                 missing.append(event)
     return {"score": not missing, "reasoning": "缺少对应独立记录：" + "、".join(missing) if missing else "时间、创建者与操作归因的依据相符"}
 
-gsdb_rk_db.standard_gates("api")
+gsdb_rk_db.standard_gates("api", min_answer_chars=1, check_internal_codes=True)
 rk.skill_script_ran("gaussdb-changes/scripts/changes.py")
 rk.answer_mentions(["orders_v2"], name="点名本次目录记录里的业务表")
 rk.model_steps_at_most(4)

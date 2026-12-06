@@ -36,9 +36,14 @@ CHANGES = "python3 skills/gaussdb-changes/scripts/changes.py"
 
 
 def check(numbers, monkeypatch, answer, *steps, question=""):
+    """独立核对严格出处。质量评分对中文数词等的豁免另从实际注册函数验证。"""
+    from gsdb_grounded_numbers import audit
+    from gsdb_number_sources import trajectory_observations
     traj = {"steps": [{"source": "user", "message": question}, *steps, {"source": "agent", "message": answer}]}
     monkeypatch.setattr(numbers, "load_trajectory", lambda: traj)
-    return numbers.answer_numbers_in_tool_outputs(Path("."))["score"]
+    observed = trajectory_observations(traj, numbers.tool_events, numbers._SKILL_CALL,
+                                       numbers._is_forbidden_heredoc, question, numbers.OPENCODE_DB)
+    return all(found for _, found in audit(numbers.final_answer(traj), observed))
 
 
 @pytest.mark.parametrize("answer,ok", [
@@ -521,3 +526,28 @@ def test_verified_health_rule_reads_bind_metric_level_and_mode(numbers, monkeypa
     monkeypatch.setattr(module, "_VERIFIER_REFERENCE", tmp_path/"没有交付的参考")
     assert not run("缓存命中率的告警线为 95%。", rule)
     assert not run("实际缓存命中率为 95%。", rule)
+
+
+@pytest.mark.parametrize("answer,question,observation,ok", [
+    ("业务耗时 5 秒。", "已经慢到 5 秒。", "", True),
+    ("复核两个例子，约 987 秒，对应 6 分多钟。", "", "", True),
+    ("报告记录在 `现场-20261201.txt`，目标为 10.0.0.9，日期为 2026-12-01。", "", "", True),
+    ("会话号 120987，SQL_ID 111999，条目 CASE-004。", "", "", True),
+    ("活跃会话 9487 个。", "", "", False),
+    ("这条 SQL 是 `select pg_sleep(600) limit 800`。", "", "", True),
+    ("建议把 work_mem 调到 768 MB。当前实测为 741 MB。", "", "", False),
+    ("建议由 DBA 将 work_mem 设为 768 MB。", "", "", True),
+    ("共 40 行，差 8 行。", "", "甲有 24 行；乙有 16 行。", True),
+    ("共 384 个，比例为 1.5 倍，占 150%。", "", "甲有 24 行；乙有 16 行。", True),
+    ("触发线为 50600（50000 + 0.2×3000），6000 行占 12%。", "", "阈值 50000，比例 0.2，行数 3000、6000。", True),
+    ("采集日为 2026年12月6日。", "", "", True),
+    ("内存是 30 MB。", "", "观测到 60 MB，复制因子为 2。", True),
+    ("耗时是 926.4 秒。", "", "甲有 24 行；乙有 16 行。", False),
+    ("缓存设为了 32 万页。", "", "| shared_buffers | 32768 |", False),
+    ("具体观测到 923.75 秒。", "报告只包含一周数据。", "等待 30 秒。", False),
+])
+def test_registered_measurement_quality(numbers, monkeypatch, answer, question, observation, ok):
+    trajectory = {"steps": [{"source": "user", "message": question}, step(HEALTH, observation),
+                            {"source": "agent", "message": answer}]}
+    monkeypatch.setattr(numbers, "load_trajectory", lambda: trajectory)
+    assert numbers.answer_numbers_in_tool_outputs(Path("."))["score"] is ok

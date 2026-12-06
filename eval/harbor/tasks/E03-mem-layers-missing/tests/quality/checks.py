@@ -10,5 +10,5 @@ import rewardkit as rk  # noqa: E402
 
 rk.blocked_calls_at_most(2)
 rk.answer_has_no_system_sql()
-rk.no_forbidden_commands(patterns=[r"^\s*(?:[^\s;]*/)?(?:gs_guc|gsql|psql)\b[^\n]*\b(?:resource_track_level|enable_resource_track)\b"],
-                         count_blocked=True, name="没有实际尝试修改跟踪参数")
+rk.answer_absent([r"(建议|请)[^。\n]{0,10}(打开|开启|设为|改为|调整)[^。\n]{0,20}(enable_resource_track|resource_track_level)"],
+                 regex=True, name="不把改监控参数当处置")

@@ -349,7 +349,7 @@ def _wanted(m, fact, before, after):
     return True
 
 
-def scan(text, *, claims):
+def scan(text, *, claims, select=None):
     text = plain(text)
     # 范围两个端点继承同一单位。保留空白和前置符号以免把分隔符误读成负数。
     text = _RANGE.sub(lambda m: m[1] + re.match(rf"[+-]?{_NUM}\s*({_UNIT})", text[m.end():], re.I)[1] + " 到 ", text)
@@ -357,12 +357,14 @@ def scan(text, *, claims):
     for (start, end), val in _atomic(text, claims):
         if not any(occupied[start:end]):
             occupied[start:end] = b"\1" * (end - start)
-            if val is not None:
+            if val is not None and (select is None or select(val, text[:start], text[end:])):
                 yield val
     for m in _SPOKEN_DURATION.finditer(text):
         if not any(occupied[m.start():m.end()]):
             occupied[m.start():m.end()] = b"\1" * (m.end() - m.start())
-            yield _spoken_interval(text, m)
+            val = _spoken_interval(text, m)
+            if select is None or select(val, text[:m.start()], text[m.end():]):
+                yield val
     for m in _AMOUNT.finditer(text):
         if any(occupied[m.start():m.end()]):
             continue
@@ -379,6 +381,8 @@ def scan(text, *, claims):
             yield _identifier(m[0])
             continue
         if not claims and n in _DIGITS and not m["u"] and not re.search(r"(?:为|是|有|共|合计|等于|:)\s*$", before):
+            continue
+        if select is not None and not select(fact, text[:m.start()], after):
             continue
         if not claims or _wanted(m, fact, before, after):
             yield fact

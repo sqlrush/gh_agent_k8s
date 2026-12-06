@@ -136,13 +136,13 @@ def candidate_causes(items, *, query_text="", eval_window=None):
     return found
 
 
-def _action(item, target, kind, text, verify, risk, *, executor="DBA", priority="P1", approval="不需要"):
+def _action(item, target, kind, text, verify, risk, *, executor="DBA", priority="P1", approval="不需要", role=""):
     from ..evidence.schema import ActionItem
 
     return ActionItem(priority=priority, owner="app" if executor == "应用侧" else "dba", kind=kind,
                       executor=executor, approval=approval, text=text, target=target, evidence_ids=(item.id,),
                       manual=True, verify=verify, risk_reason=risk, why=_action_basis(item),
-                      role={"P0": "止血", "P1": "优化", "P2": "复查"}[priority])
+                      role=role or {"P0": "止血", "P1": "优化", "P2": "复查"}[priority])
 
 
 def _action_basis(item):
@@ -193,7 +193,7 @@ def _plan_action(item, query):
             and not re.search(r'\(\s*"?' + re.escape(key[1]) + r'"?(?![\w$])', indexes.partition("。")[0], re.I)):
         return _action(item, table, "建索引", f"在测试库为 {table} 建立 ({key[1]}) 索引，使用原语句和同一绑定值做对照。",
                        "对比建索引前后的执行计划和实测耗时，再决定是否申请上线。", "索引占用空间，后续写入也需维护索引。",
-                       approval="需要且待审批")
+                       approval="需要且待审批", role="根治")
     node = "排序" if "排序" in _plan_title(item.summary) else "扫描"
     return _action(item, table, "复查观察", f"在测试库核对 {table} 在原查询中的{node}开销，使用相同绑定值测量运行时间。",
                    "记录原计划节点的实际行数与耗时，和估算行数对照。", "执行原查询会消耗测试库资源。", priority="P2")
@@ -244,6 +244,23 @@ def kb_action_conditions(ref):
     if sections.get("执行前提"):
         info["action_conditions"] = list(dict.fromkeys((*kbtypes.as_list(info.get("action_conditions")), sections["执行前提"])))
     return info
+
+
+def case_action_material(case):
+    info = kb_action_conditions(case)
+    sections = {**(case.meta.get("sections") or {}), **case.sections}
+    return {
+        **info, "id": case.short_id, "title": case.title, "score": case.score,
+        "conclusion": case.meta.get("conclusion", ""), "action": sections.get("处置", ""),
+        "sections": {k: sections[k] for k in ("现场", "处置", "最终验证") if sections.get(k)},
+        "distinguishing_evidence": str(sections.get("区分证据") or "").strip()[:200],
+        "historical_observation": str(sections.get("现场") or "").strip()[:200],
+        "versions": list(kbtypes.as_list(case.meta.get("versions"))),
+        "superseded": case.meta.get("superseded") or [], "expires_at": str(case.meta.get("expires_at") or ""),
+        "anti_patterns": list(kbtypes.as_list(case.meta.get("anti_patterns"))),
+        "action_conditions": kbtypes.as_list(info.get("action_conditions")),
+        "related_runbooks": list(kbtypes.as_list(case.meta.get("related_runbooks"))),
+    }
 
 
 def runbook_action_material(ref, kb_dir=None):
@@ -327,12 +344,14 @@ def _kb_matches(item, row, description):
 
 
 def _lock_knowledge(item, base, text):
+    if base.role == "根治":
+        return base if re.search(r"(?:收短|缩短).{0,4}事务", text) else None
     if re.search(r"(?:先|优先)由应用侧处理(?:持锁)?事务", text):
         return base
     if "state=idle in transaction" not in item.summary or not re.search(r"应用|连接池", text):
         return None
     methods = ((r"(?:回收|归还|释放).{0,8}连接", "回收对应的空闲连接"),
-               (r"回滚.{0,8}事务", "回滚该事务"), (r"(?:收短|缩短).{0,4}事务", "缩短该业务路径的事务边界"))
+               (r"回滚.{0,8}事务", "回滚该事务"))
     operations = [label for pattern, label in methods if re.search(pattern, text)]
     if not operations:
         return None
@@ -359,7 +378,7 @@ def _knowledge_action(item, base, row, body):
           re.search(r"逐条提交|逐行提交|高频小事务", item.summary)):
         base = _action(item, base.target, "合并小事务", f"请应用负责人按业务一致性边界合并语句 {base.target} 的小事务提交。",
                        "在相同业务量下比较提交次数、语句累计耗时及单次耗时。",
-                       "批次过大会延长持锁时间，并增加单次回滚代价。", executor="应用侧", approval="需要且待审批")
+                       "批次过大会延长持锁时间，并增加单次回滚代价。", executor="应用侧", approval="需要且待审批", role="根治")
     elif base.kind == "建索引" and "建索引" in action_policy.text_operations(text):
         specs = (*grounding._INDEX_COLUMNS.finditer(body), *grounding.proposed_indexes(body))
         if any(spec["table"].lower() != base.target.lower() or f"({spec['columns']})".lower() not in base.text.lower()
@@ -386,6 +405,22 @@ def _permitted(action, rows):
     return True
 
 
+def _action_options(item, base, rows):
+    bases = [base]
+    if (item.source == "triage.lock_chain" and base.kind == "应用侧处理"
+            and "state=idle in transaction" in item.summary):
+        bases.append(_action(
+            item, base.target, "应用侧处理",
+            f"请应用负责人沿持锁会话 {base.target} 对应的请求核对事务边界，缩短持锁区间，"
+            "确保业务完成时提交、异常退出时回滚。",
+            "在测试环境覆盖正常和异常退出，确认请求结束时事务也已结束，再复查同业务的阻塞链。",
+            "调整事务边界须保持业务操作的原子性，经测试和发布审批后实施。",
+            executor="应用侧", approval="需要且待审批", role="根治"))
+    for proposal in bases:
+        matches = [option for _, row, body in rows if (option := _knowledge_action(item, proposal, row, body))]
+        yield from matches or [proposal]
+
+
 def action_candidates(ledger):
     """在本次台账中生成可直接采用的处置。重新读取合入分支的台账即可看到新的直接证据。"""
     from ..evidence.ledger import EvidenceLedger, from_triage_pack
@@ -402,11 +437,12 @@ def action_candidates(ledger):
         if base is None:
             continue
         rows = _kb_rows(ledger, item)
-        options = [option for _, row, body in rows if (option := _knowledge_action(item, base, row, body))]
         codes = {"应用侧处理": "APP", "复查观察": "CHECK", "建索引": "IDX", "收集统计信息": "STATS", "合并小事务": "BATCH"}
         seen = set()
-        for action in options or [base]:
+        for action in _action_options(item, base, rows):
             code = f"A-{item.id}-{codes[action.kind]}"
+            if action.role == "根治" and action.kind == "应用侧处理":
+                code += "-XACT"
             if action.kb_ref_id:
                 code += "-" + action.kb_ref_id
             if code not in seen and _permitted(action, rows):

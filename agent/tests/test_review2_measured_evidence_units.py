@@ -314,6 +314,5 @@ def test_change_timestamps_separate_coincidence_from_the_operation(change_time, 
     for detail in (False, True):
         output = changes.render_changes_markdown(report, detail=detail)
         assert ('记录落在同一秒' in output) is coincident
-        assert ('操作原因须以审计或变更记录核实' in output) is coincident
-        assert '哪一种更可能，需要同对象的审计或变更记录' in output
-        assert ('启动后首次统计' in output) is False
+        assert '同一对象、该时段的审计或变更记录' in output
+        assert all(word not in output for word in ('更可能', '重建', '首次装载', '启动后首次统计'))

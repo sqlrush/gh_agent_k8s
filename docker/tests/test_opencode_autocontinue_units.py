@@ -250,15 +250,18 @@ await submit(["回包不存在的内容"])
 assert.equal(await turns.final(call), undefined)
 await submit(["实测事实", "适用写作要求"])
 let seen
-const native = Response.json({choices: ["原生作答"], usage: {completion_tokens: 7}})
-const options = {baseURL: "http://localhost", fetch: async (_url, init) => {seen = JSON.parse(init.body); return native}}
+const native = "data: " + JSON.stringify({choices: [{delta: {content: "原生作答"}, finish_reason: "stop"}],
+  usage: {completion_tokens: 7}}) + "\n\ndata: [DONE]\n\n"
+const options = {baseURL: "http://localhost", fetch: async (_url, init) => {
+  seen = JSON.parse(init.body); return new Response(native, {headers: {"content-type": "text/event-stream"}})
+}}
 turns.transport({model: "active/m", provider: {active: {npm: "@ai-sdk/openai-compatible", options}}})
 const out = {headers: {}}
 await turns.headers({...call, message: user, agent: "build", model: {providerID: "active"}}, out)
 const system = {role: "system", content: "运行安全要求"}
 const request = {messages: [system, {role: "tool", content: "其他回包"}, {role: "assistant", content: "被挡 20.9 秒"}],
   model: "m", stream: true, temperature: 0.3, tools: [{}], tool_choice: "auto", parallel_tool_calls: true}
-assert.equal(await options.fetch("unused", {...out, body: JSON.stringify(request)}), native)
+assert.equal(await (await options.fetch("unused", {...out, body: JSON.stringify(request)})).text(), native)
 assert.deepEqual(seen, {model: "m", stream: true, temperature: 0.3, messages: [system,
   {role: "user", content: [{type: "text", text: "排查本次等待。"}]}, {role: "user", content: "实测事实\n\n适用写作要求"}]})
 assert.equal(await turns.answer(call), undefined)
@@ -284,18 +287,18 @@ const text = "本次采到的事实"
 const receipt = JSON.stringify({call: env.GSDB_RENDER_CALL, ledger_id: "L", pack_id: "C", sections: [text]})
 await turns.completed(call, {metadata: {exit: 0}, output: text + "\nGSDB_RENDER_WRITING " + receipt})
 const request = {messages: [{role: "user", content: "解释本次实测。"}], tools: [{}]}
-const native = Response.json({choices: ["实际回答"]})
+const native = {choices: [{message: {role: "assistant", content: "实际回答"}, finish_reason: "stop"}]}
 let seen
 for (const [id, model, disabled] of [["deepseek", "deepseek-flash", true], ["deepseek", "deepseek-v4-flash", true],
                                      ["other", "deepseek-flash", false], ["deepseek", "other-model", false]]) {
-  const route = {baseURL: "http://localhost", fetch: async (_url, init) => {seen = JSON.parse(init.body); return native}}
+  const route = {baseURL: "http://localhost", fetch: async (_url, init) => {seen = JSON.parse(init.body); return Response.json(native)}}
   turns.transport({model: id + "/" + model, provider: {[id]: {npm: "@ai-sdk/openai-compatible", options: route}}})
   const original = {...request, model, thinking: {type: "enabled"}}
   const input = {...call, agent: "build", model: {providerID: id}}
   for (const [message, isWriting] of [[{id: "another"}, false], [user, true]]) {
     const output = {headers: {}}
     await turns.headers({...input, message}, output)
-    assert.equal(await route.fetch("unused", {...output, body: JSON.stringify(original)}), native)
+    assert.deepEqual(await (await route.fetch("unused", {...output, body: JSON.stringify(original)})).json(), native)
     assert.deepEqual(seen.thinking, {type: isWriting && disabled ? "disabled" : "enabled"})
     assert.equal(seen.model, model)
     assert.equal(seen.tools === undefined, isWriting)
@@ -413,6 +416,63 @@ await receive("diagnose-render", "GSDB_RENDER_WRITING ", 0, {ledger_id:"b",pack_
 now = 60000
 assert.deepEqual((await turns.final(call)).sections,["准用事实"]); assert.equal(saved.length,1)
 assert.equal(await turns.final({...call,sessionID:"another"}),undefined)
+"""
+    result = subprocess.run(["node", "--input-type=module", "-", _SRC.with_name("diagnosis-turn.js").as_uri()],
+                            input=source, text=True, capture_output=True, timeout=8)
+    assert result.returncode == 0, result.stderr
+
+
+def test_invalid_writer_delivers_only_the_current_verified_result_without_running_tools():
+    source = r"""
+import assert from "node:assert/strict"
+const {DiagnosisTurns} = await import(process.argv[2])
+const turns = new DiagnosisTurns({}, "/tmp")
+const call = {sessionID: "s", callID: "render"}, user = {id: "u", role: "user", agent: "build"}
+turns.user(call, {message: user, parts: [{type:"text", text:"查一下阻塞"}]})
+turns.render(call)
+const env = {}; turns.shell(call, {env})
+const facts = "已实测到空闲事务持锁。", fallback = facts + "请应用负责人核对该事务。"
+const receipt = {call: env.GSDB_RENDER_CALL, ledger_id:"L",pack_id:"C",sections:[facts],fallback}
+await turns.completed(call, {metadata:{exit:0},output:facts+"\nGSDB_RENDER_WRITING "+JSON.stringify(receipt)})
+let getResponse, count = 0
+const options = {baseURL:"http://localhost", fetch: async (_url, init) => {
+  count++
+  assert.equal(JSON.parse(init.body).tools, undefined)
+  return getResponse()
+}}
+turns.transport({model:"p/m",provider:{p:{npm:"@ai-sdk/openai-compatible",options}}})
+const out = {headers:{}}
+await turns.headers({...call,message:user,agent:"build",model:{providerID:"p"}},out)
+const usage = {prompt_tokens:80,completion_tokens:16}
+const literal = '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="read">'
+const sse = data => "data: "+JSON.stringify(data)+"\r\n\r\n"
+const request = stream => options.fetch("unused", {...out,body:JSON.stringify({model:"m",stream,
+  tools:[{}],messages:[{role:"user",content:"查一下阻塞"}]})})
+for (const stream of [false,true]) {
+  for (const content of ["", " \n ", literal, "我先读取相关说明。\n"+literal, "以下是实测结果。\n"+literal]) {
+    const choice = {message:{role:"assistant",content},finish_reason:"stop"}
+    const chunks = Array.from(content, ch => sse({choices:[{index:0,delta:{content:ch},finish_reason:null}]})).join("")
+      + sse({choices:[{index:0,delta:{},finish_reason:"stop"}]}) + sse({choices:[],usage}) + "data: [DONE]\r\n\r\n"
+    getResponse = () => stream ? new Response(chunks) : Response.json({choices:[choice], usage})
+    const response = await request(stream)
+    if (stream) {
+      const raw = await response.text()
+      assert(!raw.includes("DSML")); assert(raw.includes(fallback)); assert(!raw.includes("我先"))
+      assert(raw.includes('"completion_tokens":16'))
+    } else {
+      const data = await response.json()
+      assert.equal(data.choices[0].message.content, fallback); assert.deepEqual(data.usage, usage)
+    }
+  }
+}
+for (const response of [Response.json({choices:[{message:{content:"",tool_calls:[{}]},finish_reason:"tool_calls"}]}),
+                         new Response("中断的数据"), new Response(null, {status:503})]) {
+  getResponse = () => response
+  assert.equal((await (await request(false)).json()).choices[0].message.content, fallback)
+}
+getResponse = () => {throw new DOMException("取消", "AbortError")}
+await assert.rejects(request(true), {name:"AbortError"})
+assert.equal(count, 14)
 """
     result = subprocess.run(["node", "--input-type=module", "-", _SRC.with_name("diagnosis-turn.js").as_uri()],
                             input=source, text=True, capture_output=True, timeout=8)

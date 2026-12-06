@@ -353,7 +353,7 @@ def add_lock_timeout(add, profile, *, include_statement_timeout: bool = False):
     built_at = getattr(profile, "built_at", "")
     seconds = parse_timeout_sec(params.get("lockwait_timeout"))
     if seconds is not None:
-        add("env.profile", "configuration", "建档时 lockwait_timeout 为 %g 秒；这是配置上限" % seconds,
+        add("env.profile", "configuration", "建档连接的 lockwait_timeout 配置上限为 %g 秒" % seconds,
             metric="lockwait_timeout_seconds", value=seconds, objects=("lockwait_timeout",), ts=built_at)
     if include_statement_timeout:
         add_statement_timeout(add, profile)
@@ -365,6 +365,6 @@ def add_statement_timeout(add, profile):
     params = getattr(profile, "param_layer", None)
     stmt_sec = parse_timeout_sec(params.get("statement_timeout")) if params is not None else None
     if stmt_sec is not None and stmt_sec > 0:
-        add("env.profile", "configuration", "建档时 statement_timeout（单句超时）为 %g 秒；这是配置上限" % stmt_sec,
+        add("env.profile", "configuration", "建档连接的 statement_timeout（单句超时）配置上限为 %g 秒" % stmt_sec,
             metric="statement_timeout_seconds", value=stmt_sec, objects=("statement_timeout",),
             ts=getattr(profile, "built_at", ""))

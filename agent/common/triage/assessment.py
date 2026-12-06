@@ -1,11 +1,13 @@
 """结合首诊观测与所问时段，判断数据可靠性、停止条件和后续分支。"""
 from __future__ import annotations
 
+import datetime as dt
 import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .. import timeline as tl
+from ..grmp.safe_call import SafeResult, safe_run
 from . import budget, dispatch
 from .candidates import candidate_causes, fact_question
 from .changes import ChangesReport
@@ -57,6 +59,70 @@ class Observations:
     live_queries_ok: bool
     skipped: List[str]
     stale_findings: Tuple[Dict[str, Any], ...]
+    history_gap: str = ""
+
+
+WINDOW_EVIDENCE_GAP = "本次未取得能够解释该时段故障的历史负载记录"
+WINDOW_FOLLOWUP = "请提供故障时段的数据库运行日志，以便核对当时的慢语句或等待记录。"
+
+
+def relative_window(query, db_timezone, now=None):
+    """只接受同一天、起止都明确的相对时段；多时段、跨日和含糊表述由调用方指定。"""
+    day = r"(昨晚|昨夜|昨天|昨日|前天|今天|今日)"
+    clock = r"([01]?\d|2[0-3])[:：]([0-5]\d)(?:[:：]([0-5]\d))?"
+    matches = re.findall(day + r"\s*" + clock + r"\s*(?:到|至|[-~～—])\s*" + clock + r"(?![\d:：])", query)
+    if len(matches) != 1 or len(re.findall(day, query)) != 1 or len(re.findall(clock, query)) != 2:
+        return "", ""
+    label, h1, m1, s1, h2, m2, s2 = matches[0]
+    begin, end = (dt.time(int(h), int(m), int(s or 0)) for h, m, s in ((h1, m1, s1), (h2, m2, s2)))
+    if begin >= end:
+        return "", ""
+    zone = tl.resolve_tz(db_timezone)
+    date = (now or dt.datetime.now(zone)).astimezone(zone).date()
+    date -= dt.timedelta(days=2 if label == "前天" else int(label.startswith("昨")))
+    return str(dt.datetime.combine(date, begin)), str(dt.datetime.combine(date, end))
+
+
+def history_tasks(runner):
+    return {
+        "env.obs_coverage": lambda: safe_run(runner, "env.obs_coverage"),
+        "wdr.wdr_enabled": lambda: safe_run(runner, "wdr.wdr_enabled"),
+        "wdr.snapshots": lambda: safe_run(runner, "wdr.snapshots", {"limit": 1}),
+    }
+
+
+def _outside_window(row, begin, end):
+    if str(row.get("row_cnt")) == "0" and not (row.get("earliest") or row.get("latest")):
+        return True
+    first, last = tl.parse_ts(row.get("earliest")), tl.parse_ts(row.get("latest"))
+    return bool(first and last and first <= last and (last < begin or first > end))
+
+
+def history_gap(raw, request):
+    """只在实测来源为空或与明确的故障窗不相交时收口。开关关闭不能排除仍留有旧快照。"""
+    begin, end = tl.parse_ts(request.begin_time), tl.parse_ts(request.end_time)
+    if not begin or not end or end <= begin or request.has_snap:
+        return ""
+    coverage = raw.get("env.obs_coverage")
+    if not isinstance(coverage, SafeResult) or not coverage.ok:
+        return ""
+    spans = {r.get("src"): r for r in coverage.rows}
+    if not all(_outside_window(spans.get(src, {}), begin, end) for src in ("statement_history", "gs_asp")):
+        return ""
+    snapshots, switch = raw.get("wdr.snapshots"), raw.get("wdr.wdr_enabled")
+    off = isinstance(switch, SafeResult) and switch.ok and any(
+        str(row.get("enable_wdr_snapshot", "")).lower() == "off" for row in switch.rows)
+    if isinstance(snapshots, SafeResult) and snapshots.ok:
+        if snapshots.rows:
+            latest = tl.parse_ts(snapshots.rows[0].get("end_ts"))
+            if latest is None or latest >= begin:
+                return ""
+        wdr = "当前留存的 WDR 快照未覆盖所问时段"
+    elif off:
+        wdr = "当前 WDR 开关关闭，本次未能读取历史快照目录"
+    else:
+        return ""
+    return f"{wdr}；所问时段也没有留存的语句历史或落表会话样本。{WINDOW_EVIDENCE_GAP}。"
 
 
 def assess_reliability(request: TriageRequest, model: TimeModelSummary, change_report, env_profile, db_timezone):
@@ -154,7 +220,7 @@ def plan_next(request: TriageRequest, obs: Observations, evidence, eval_window, 
             if not (branches or roots):
                 gap = "已取得故障窗内的语句记录，基线缺少同一对象的完整样本，尚不能判断耗时变化或据此归因"
         else:
-            gap = "首诊未取得覆盖所问故障时段的快照或语句记录，当前采样不能用于追溯"
+            gap = WINDOW_EVIDENCE_GAP if obs.history_gap else "首诊未取得覆盖所问故障时段的快照或语句记录，当前采样不能用于追溯"
     elif not (normal or branches or roots):
         gap = "本次采样不足以将报告的现象与数据库对象建立因果联系"
     stop = budget.evaluate_stop_rules(

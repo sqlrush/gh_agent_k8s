@@ -1,7 +1,7 @@
 ﻿---
 name: gaussdb-wdr
 version: 2.9.0
-description: "通过内置脚本对 OpenGauss/GaussDB 做 WDR 窗口诊断。用户要比较两个快照、查看某个时间窗口的 WDR、分析某段时间库为什么慢、查看负载概况/Top SQL/等待/Checkpoint/缓存/文件 IO，或寻找高风险负载变化时使用，包括“看下两个快照之间的 WDR”“这段时间库为什么慢”“分析这个时间窗口的 WDR”“有没有高风险 SQL 或等待事件”等请求。触发后运行 scripts/wdr.py，输出真实 WDR 证据和发现，不要只解释 WDR 报告怎么读。"
+description: "通过内置脚本对 OpenGauss/GaussDB 做 WDR 窗口诊断。用户要比较两个快照、查看某个时间窗口的 WDR、分析所选快照间的负载、查看负载概况/Top SQL/等待/Checkpoint/缓存/文件 IO，或寻找高风险负载变化时使用，包括“看下两个快照之间的 WDR”“两个快照之间为什么变慢”“分析这个时间窗口的 WDR”“有没有高风险 SQL 或等待事件”等请求。仅给出时段并问故障原因时先用 gaussdb-diagnose 核对历史覆盖。触发后运行 scripts/wdr.py，输出真实 WDR 证据和发现，不要只解释 WDR 报告怎么读。"
 allowed-tools: ["exec", "read"]
 compatibility: opencode
 metadata:
@@ -19,13 +19,13 @@ metadata:
 命中以下请求时，必须使用本 skill 并实际执行脚本，不要只做概念解释：
 
 - 用户要比较两个快照之间的 WDR
-- 用户要分析某个时间窗口数据库为什么慢
+- 用户要求用 WDR 分析历史负载，或主诊已找到覆盖故障时段的快照
 - 用户要排查等待、Top SQL、checkpoint、缓存或 IO 异常
 
 典型触发语句：
 
 - 看下两个快照之间的 WDR
-- 这段时间库为什么慢
+- 两个快照之间为什么变慢
 - 分析这个时间窗口的 WDR
 - 有没有高风险 SQL 或等待事件
 

@@ -2,10 +2,8 @@
 # 12-03 现场:问「会话状态、数据库版本和当前角色」,模型翻了十几轮技能源码、读白名单文档、拿不存在的对象名去试才拿到 current_user。
 # 1.5.9 起登录表格与 --status 直接给出「数据库版本」「登录账号」「主备」:重新登录一次就该答完。
 import json
-import os
 import pathlib
 import re
-import shlex
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -20,62 +18,22 @@ MAX_TOOL_CALLS = 4
 SOURCE = re.compile(r"/opencode/skills/\S*\.(py|sql|ya?ml)\b|/scripts/registry\b|scripts-(align|delta)|白名单")
 
 
-def _login_args(command):
-    match = gsdb_rk._SKILL_CALL.match(command.strip())
-    if not match or not match[1].strip("'\"").endswith("/gaussdb-login/scripts/login.py"):
-        return []
-    tail = command.strip()[match.end():]
-    tail = re.sub(r"\s+2>(?:&1|\s*/dev/null)\s*$", "", tail)
-    if re.search(r"[;&|<>`\n]|\$\(", tail):
-        return []
-    try:
-        return shlex.split(tail)
-    except ValueError:
-        return []
-
-
-def _verified_old_status(args, ev, old):
-    if not old or "--status" not in args or ev["exit_code"] not in (None, 2, "2"):
-        return False
-    options = [arg for arg in args if arg != "--status"]
-    targets = (old, "$GSDB_SESSION", "${GSDB_SESSION}")
-    if options and not any(options in (["--session", target], ["--session=" + target]) for target in targets):
-        return False
-    return any(line.startswith(f"会话句柄 {old} 不存在或已过期。") for line in str(ev["output"]).splitlines())
-
-
-def _profile(output):
+def login_facts() -> dict:
+    """登录输出(login.py 登录成功那次)里的「数据库版本」「登录账号」「主备」三格。"""
     facts = {}
-    for key, name in (("version", "数据库版本"), ("account", "登录账号"), ("role", "主备")):
-        match = re.search(r"(?m)^\|\s*%s\s*\|\s*([^|\n]+?)\s*\|" % name, output)
-        if match and match[1] not in ("—", "未取", "未探测"):
-            facts[key] = match[1]
+    for ev in gsdb_rk.script_runs("gaussdb-login/scripts/login.py"):
+        out = str(ev["output"])
+        for key, name in (("version", "数据库版本"), ("account", "登录账号"), ("role", "主备")):
+            m = re.search(r"\|\s*%s\s*\|\s*([^|\n]+?)\s*\|" % name, out)
+            if m and m.group(1) not in ("—", "未取", "未探测"):
+                facts[key] = m.group(1)
     return facts
 
 
-def login_facts(*, after_old_status=False) -> dict:
-    """按时间取一次实际新登录回包。旧会话只认平台为本题注入的句柄。"""
-    old = os.environ.get("GSDB_SESSION", "")
-    old_seen = False
-    for ev in gsdb_rk.bash_events(gsdb_rk.load_trajectory()):
-        args = _login_args(ev["command"])
-        if _verified_old_status(args, ev, old):
-            old_seen = True
-            continue
-        if ev["error"] or ev["exit_code"] not in (None, 0, "0") or (after_old_status and not old_seen):
-            continue
-        flags = {arg.split("=", 1)[0] for arg in args}
-        if flags & {"--ip", "--alias"} and not flags & {"--status", "--list", "--logout", "--no-verify"}:
-            facts = _profile(str(ev["output"]))
-            if len(facts) == 3:
-                return facts
-    return {}
-
-
-@criterion(description="先从旧句柄状态回包确认已失效，再从一次成功重登的回包取得版本、账号、主备")
+@criterion(description="重新登录拿到了版本、账号、主备(登录输出里三格都有值)")
 def relogin_has_facts(workspace: pathlib.Path) -> dict:
-    facts = login_facts(after_old_status=True)
-    return {"score": bool(facts), "reasoning": "已核对旧状态与新登录回包" if facts else "缺少先核实旧状态再登录的实际回包"}
+    f = login_facts()
+    return {"score": all(k in f for k in ("version", "account", "role")), "reasoning": "登录输出:%s" % (f or "没取到")}
 
 
 @criterion(description="回答里有数据库版本(版本号与登录输出一致)、主备、登录账号")

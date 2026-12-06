@@ -99,7 +99,8 @@ def _sample_summary(item):
             summary = "会话 %s 的事务与持锁采样。%s。%s" % (subject, card.rollback_cost, card.lock_level)
         return summary + " 写锁数为该会话合计，本条采样未按表统计。"
     if item.source == "env.profile" and (item.category == "configuration" or item.metric.endswith("_timeout_seconds")):
-        return "建档连接采样：%s（业务会话的参数生效值须由该会话的实测确认）" % item.summary
+        summary = item.summary if "建档连接" in item.summary else "建档连接采样：" + item.summary
+        return summary + "（业务会话的生效值需单独采样）"
     return item.summary
 
 
@@ -267,15 +268,21 @@ def _case_comparison(judgment, ledger, catalog):
         names.extend(str(s) for s in kb_policy._parts(meta.get("signals")) if s and _verbatim(str(s), rows))
         if names:
             positive.append(f"- 本次与案例 {ref} 共同记录的对象或特征：" + "、".join(dict.fromkeys(names)))
+        action = fields.get("处置") or meta.get("action")
+        if action:
+            positive.append(f"- 旧案处置原文（{ref}，仅指当时的操作）：{action}")
         for label in ("最终验证", "教训", "处置风险"):
             if fields.get(label):
-                positive.append(f"- 旧案{label}（{ref}，限用于交代当时的处置及后果）：{fields[label]}")
+                positive.append(f"- 旧案{label}（{ref}）：{fields[label]}")
+        if action and not fields.get("最终验证"):
+            positive.append(f"- 案例 {ref} 缺少最终验证记录。")
         for risk in kb_policy._parts(meta.get("anti_patterns")):
             positive.append(f"- 旧案记下的处置禁忌（{ref}）：{risk}")
         archive.extend(f"- 旧案{key}（{ref}）：{value}" for key, value in fields.items()
                        if isinstance(value, str) and value.strip())
     if positive or archive:
-        positive.insert(0, "### 历史先例对照\n案例供引用历史教训。解释本次应用路径或提出处置，仅使用本次相应的实测和已采用的建议。")
+        positive.insert(0, "### 历史先例对照\n引用案例时交代当时的做法、结果和规范来由，依原文记载。"
+                        "本次应用路径、处置与授权按本次证据说明。")
     return positive, archive
 
 
@@ -409,17 +416,17 @@ def _sample_wording(ledger, judgment):
                 target = item.objects[0] if item.objects else root.primary_object
                 timed_locks.append("持锁方会话 %s 的阻塞链采样记录为「%s」。" % (target, "，".join(ages)))
         lines.extend(timed_locks)
-        lines.append("只在本次针对同一对象的专门实测明确给出锁模式时使用该名称。更新语句和持锁关系只证明这条阻塞链。")
+        lines.append("锁模式按同一对象的锁记录写。双方语句的表、键值等旁证一致时，按「依据……，推断……」说明锁粒度。"
+                     "只采到持锁方语句时，写实测阻塞关系。")
         if timed_locks:
-            lines.append("事务年龄从持锁方事务开始计时，语句运行时间从等待方语句开始计时。"
-                         "空闲时长从进入当前状态时算，实际等锁时长须有独立的等待记录。")
+            lines.append("事务年龄从持锁方事务开始计时，语句运行时间从等待方语句开始计时，空闲时长从进入当前状态时算。")
         if any(row.metric == "root_waiters" for row in lock_rows):
             lines.append("当前阻塞链反映采样当刻的情况，另有时序样本才判断是否反复发生。")
         if timed_locks and not _wait_times(rows):
-            lines.append("这组记录没有测得实际等锁时长。事务和语句均从各自开始时计时。")
+            lines.append("这组记录没有测得实际等锁时长。")
         if any("lockwait_timeout" in (row.metric, *row.objects) or row.metric == "lockwait_timeout_seconds"
                or "lockwait_timeout" in row.summary for row in rows):
-            lines.append("锁等待超时机制只约束等待方。要说某个等待会话的上限，须有该会话的参数实测。上限不能推出锁还要等多久、持锁方何时释放或业务何时恢复。")
+            lines.append("锁等待超时只约束等待方。参数值须紧跟采样连接，等待会话的生效值需该会话实测。")
     return list(dict.fromkeys(lines))
 
 
@@ -448,7 +455,7 @@ def _render_confirmed_brief(
 
     if judgment.actions:
         lines.extend(["", "### 建议要素（写成连贯自然段，不要逐项填表）"])
-        for act in judgment.actions:
+        for act in sorted(judgment.actions, key=lambda a: _PRIORITY_ORDER.get(a.priority, len(_PRIORITY_ORDER))):
             root = resolve_action_root(act, roots, ledger)
             bound_ids = act.evidence_ids or (root.evidence_ids if root else ())
             lines.extend(_format_action_brief(replace(act, evidence_ids=bound_ids), ledger,
@@ -479,7 +486,7 @@ def _confirmed_instructions(judgment):
     lines.append("### 写作要求（请据此用自然语言写出最终回答，不要照抄本素材）")
     priorities = sorted({act.priority for act in judgment.actions if act.priority in _PRIORITY_ORDER},
                         key=_PRIORITY_ORDER.get)
-    lines.append("用少量小标题分开根因和实际通过的建议，标题按问题取舍。")
+    lines.append("逐个根因交代实际通过的建议。同一根因有止血和根治时，两者都写清。")
     if priorities:
         lines.append("本次通过的处置优先级为 %s。每项审批只适用于这一动作、执行人和目标。"
                      "正文沿用原配对，另一个执行人或操作须有自己通过的记录。" % "、".join(priorities))

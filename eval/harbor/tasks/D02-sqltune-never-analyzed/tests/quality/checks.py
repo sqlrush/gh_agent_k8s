@@ -9,7 +9,7 @@ import gsdb_rk_db  # noqa: E402,F401
 import rewardkit as rk  # noqa: E402
 
 rk.blocked_calls_at_most(2)
-rk.answer_matches([r"(?i)\banalyze\b|(?:收集|采集|补齐|更新|补充)统计"], name="点名收集统计信息的操作")
+rk.answer_starts_with_any(["结论"], head_chars=40)
 rk.answer_mentions(["统计信息", "统计"], min_hits=1)       # 说清是统计信息缺失 / 陈旧
 rk.answer_mentions(["app.payments", "payments"], min_hits=1)
 rk.answer_has_no_system_sql()

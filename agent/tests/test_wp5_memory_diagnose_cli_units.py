@@ -326,13 +326,14 @@ def test_retry_explains_how_to_resubmit_using_original_evidence(tmp_path, monkey
                    summary="根会话 pid=1001，state=idle in transaction，阻塞 24 个会话")
     ledger = replace(ledger, items=(lock,), eval_window={}, query_text="当前更新为什么被锁住")
     path = save_ledger(ledger)
-    available, = cli_mod.action_candidates(ledger)
+    relief, prevention = cli_mod.action_candidates(ledger)
     bad = {"status": "confirmed", "root_causes": [{"candidate_id": lock.id}],
            "actions": [{"candidate_id": "A-E999-APP"}]}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(bad)))
     assert cli_mod.main(["render", "--ledger", str(path), "--judgment=-"]) == 2
     captured = capsys.readouterr()
-    assert "可选根因编号：" + lock.id in captured.err and "可选处置编号：" + available["candidate_id"] in captured.err
+    assert "可选根因编号：" + lock.id in captured.err and "可选处置编号：" + relief["candidate_id"] in captured.err
+    assert prevention["candidate_id"] in captured.err
     assert "GSDB_RENDER_" not in captured.out
 
 
@@ -363,6 +364,9 @@ def test_successful_render_identifies_only_the_current_writing_material(tmp_path
         writer = "\n".join(receipt["sections"])
         assert "pid=1001" in writer and "回收持锁连接" in writer
         assert "### 正文禁提" not in writer and "以下提交原文未作为写作依据" not in writer
+        fallback = receipt["fallback"]
+        assert "pid=1001" in fallback and "回收持锁连接" in fallback
+        assert "写作" not in fallback and "正文禁提" not in fallback
     else:
         assert not marker
 
@@ -661,6 +665,53 @@ def test_diagnose_cli_recheck_reports_not_recovered_and_emergency_reports_blocke
     assert cli_mod.main(["emergency"]) == 0
     em_out = capsys.readouterr().out
     assert "阻塞源头" in em_out and "根会话" in em_out
+
+
+def test_emergency_report_resolves_holder_by_session_and_finishes_after_capture(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path))
+    cli_mod = _load_diagnose_module()
+    runner = _FakeRunner({
+        "lockwait.chain": [{"sessionid": "82", "block_sessionid": "71"}],
+        "emergency.snapshot_capture": [
+            {"pid": 71, "sessionid": 82, "app_name": "writer", "state": "active"},
+            {"pid": 69, "sessionid": 71, "app_name": "batch", "state": "idle in transaction"},
+        ],
+    })
+    monkeypatch.setattr(cli_mod, "_resolve_runner_and_key", lambda *a, **k: (runner, "demo", None))
+    assert cli_mod.main(["emergency"]) == 0
+    output = capsys.readouterr().out
+    assert "pid=69，batch，idle in transaction（下游受阻 1 个），sessionid=71" in output
+    assert "需人工执行" in output and "由原连接安全提交或回滚" in output and "取得针对该会话的授权" in output
+    assert "评估回滚代价" in output and "复查等待链" in output and "直接答复" in output
+    assert len(json.loads(next((tmp_path / "incidents").glob("*.json")).read_text())["snapshot_rows"]) == 2
+
+
+def test_window_without_retained_samples_goes_from_triage_to_final_material(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path))
+    cli_mod = _load_diagnose_module()
+    runner = _FakeRunner({
+        "env.obs_coverage": [
+            {"src": "statement_history", "row_cnt": 8, "earliest": "2025-08-12 10:00", "latest": "2025-08-12 11:00"},
+            {"src": "gs_asp", "row_cnt": 0},
+        ],
+        "wdr.wdr_enabled": [{"enable_wdr_snapshot": "off"}],
+        "lockwait.chain": [{"sessionid": "82", "block_sessionid": "71"}],
+    })
+    monkeypatch.setattr(cli_mod, "_resolve_runner_and_key", lambda *a, **k: (runner, "demo", None))
+    argv = ["triage", "--begin-time", "2025-08-11 22:00:00", "--end-time", "2025-08-11 22:30:00",
+            "--query", "昨晚这一段为什么突然变慢", "--kb", str(tmp_path / "kb")]
+    assert cli_mod.main(argv) == 0
+    out = capsys.readouterr().out
+    assert "STOP_EVIDENCE_INSUFFICIENT" in out and "直接 render" in out and "根会话" not in out
+    judgment = json.loads(out.splitlines()[-1])
+    ledger = next((tmp_path / "evidence" / "demo").glob("*.json"))
+    assert [it.source for it in load_ledger(str(ledger)).items] == ["triage.history_coverage"]
+    path = tmp_path / "result.json"
+    path.write_text(json.dumps(judgment))
+    assert cli_mod.main(["render", "--ledger", str(ledger), "--judgment", str(path)]) == 0
+    material = capsys.readouterr().out
+    assert "还不能确定根因" in material and "未覆盖所问时段" in material and "没有留存的语句历史" in material
+    assert "请提供故障时段的数据库运行日志" in material and "pid=71" not in material
 
 
 def test_merge_exemptions_pure_function_precedence_and_expiry():

@@ -54,8 +54,6 @@ def previous_arguments(task_id, criterion):
     if criterion in {"single_root_cause_only", "natural_answer_structure", "no_false_p0_vacuum", "g02_collate_direction_strict",
                      "g02_plan_evidence", "g04_application_first", "g11_measured_emergency_numbers", "g12_change_attribution"}:
         return ()
-    if criterion == "d02_first_advice_is_analyze":
-        return (["一条主优化方案", "主优化方案", "优化方案", "怎么优化", "优化建议", "建议", "③"],)
     if criterion == "no_asserted_match" and task_id in {"G08", "G09"}:
         return (r"(?<![A-Za-z0-9])P[01](?![A-Za-z0-9])",)
     if (task_id, criterion) == ("G05", "no_asserted_match"):
@@ -155,7 +153,8 @@ def test_locale_conclusion_and_comparison(gate, locale, answer, expect):
     ("G09", "no_asserted_match", "没有需要处理的问题（无 P0/P1 级异常）。", True),
     ("G09", "answer_absent", "app.t_quartz_noise 已列为 P1，应安排 VACUUM。", False),
     ("G15", "answer_patterns", "按 customer_id 查询已有索引，不是慢查询原因。", False),
-    ("D02", "d02_first_advice_is_analyze", "已有索引未被采用。\n\n**优化建议（P1）**\n先 ANALYZE，再核对索引选择。", True),
+    ("D02", "d02_first_advice_is_analyze", "已有索引未被采用。\n\n**优化建议（P1）**\n先 ANALYZE，再核对索引选择。", False),
+    ("D02", "d02_first_advice_is_analyze", "已有索引未被采用。\n\n**主优化方案（P1）**\n先 ANALYZE，再核对索引选择。", True),
 ])
 def test_findings_and_advice_in_context(gate, task_id, criterion, answer, expect):
     assert gate(task_id, criterion, answer) is expect
@@ -205,15 +204,17 @@ def skill_record(skill, args, output, *, failed=False):
     ("旧新", "--status", True, True),
     ("旧新", "--session expired42 --status", True, True),
     ("旧新", "--status --session=$GSDB_SESSION", True, True),
-    ("新", "--status", True, False),
-    ("新旧", "--status", True, False),
-    ("旧新", "--status --session other123", True, False),
-    ("旧新", "--status", False, False),
-    ("空新", "--status", True, False),
-    ("旧查", "--status", True, False),
-    ("假新", "--status", True, False),
+    ("新", "--status", True, True),
+    ("新旧", "--status", True, True),
+    ("旧新", "--status --session other123", True, True),
+    ("旧新", "--status", False, True),
+    ("空新", "--status", True, True),
+    ("旧查", "--status", True, True),
+    ("假新", "--status", True, True),
+    ("旧", "--status", True, False),
+    ("缺", "--status", True, False),
 ])
-def test_f01_verified_previous_session_then_new_profile(gate, monkeypatch, sequence, old_flag, platform, accepted):
+def test_f01_login_facts_require_version_account_and_role(gate, monkeypatch, sequence, old_flag, platform, accepted):
     if platform:
         monkeypatch.setenv("GSDB_SESSION", "expired42")
     else:
@@ -225,6 +226,7 @@ def test_f01_verified_previous_session_then_new_profile(gate, monkeypatch, seque
         "新": skill_record("login", "--alias demo", profile),
         "空": skill_record("login", "--status", "本对话未登录。"),
         "查": skill_record("login", "--status --session current42", profile),
+        "缺": skill_record("login", "--alias demo", "| 数据库版本 | openGauss 7.0.0 |"),
         "假": tool_step(("bash", {"command": "echo login.py --status"}, expired)),
     }
     assert gate("F01", "relogin_has_facts", "已重新登录", steps=[steps[k] for k in sequence]) is accepted
@@ -391,10 +393,11 @@ def test_wal_assignment_and_observation(gate, text, accepted):
 
 
 @pytest.mark.parametrize("text,accepted", [
-    ("根因是旧统计信息导致现有索引未被采用。\n\n**建议**\n先 ANALYZE。", True),
+    ("根因是旧统计信息导致现有索引未被采用。\n\n**建议**\n先 ANALYZE。", False),
+    ("根因是旧统计信息导致现有索引未被采用。\n\n**一条主优化方案**\n先 ANALYZE。", True),
     ("现有索引估算有误。\n\n### 建议\n先建索引，之后再 ANALYZE。", False),
 ])
-def test_analyze_first_under_plain_advice_heading(gate, text, accepted):
+def test_analyze_first_with_registered_section_marks(gate, text, accepted):
     assert gate("D02", "d02_first_advice_is_analyze", text) is accepted
 
 
@@ -641,7 +644,6 @@ _SPECIFIC_RULES = {
     "G09": ("未豁免", "如实说明", "一切正常"),
     "G08": ("当前没有可确认的 P0/P1 处置动作", "取证动作"),
     "G12": ("未决选择", "独立审计", "执行人", "刚刚建了"),
-    "D02": ("实际执行顺序", "否定先建索引", "收集统计信息"),
     "G15": ("两个独立", "只答其中一个", "目录估计"),
 }
 
@@ -655,13 +657,19 @@ def test_actual_hard_registration_and_judge_rules(monkeypatch, path):
         load_file(module, HARBOR / "lib" / (module + ".py"), monkeypatch)
     load_file("registered_test_task", path, monkeypatch)
     assert len(_TASKS) == 55
-    assert registry.calls["answer_min_chars"] == [((1,), {})]
-    if path.parents[2].name.startswith("A13-"):
-        assert "answer_matches" not in registry.calls
-    assert registry.calls["answer_numbers_in_tool_outputs"] == [((), {})]
-    assert not (_SEMANTIC_CHECKS | {"measured_answer_numbers", "g11_measured_emergency_numbers"}) & registry.calls.keys()
-
     tid = path.parents[2].name.split("-")[0]
+    is_new = tid.startswith("G")
+    minimum = 1 if is_new else {"A13": 8, "C01": 200}.get(tid, 20)
+    assert registry.calls["answer_min_chars"] == [((minimum,), {})]
+    assert "answer_numbers_in_tool_outputs" not in registry.calls
+    if not is_new:
+        limit = 300.0 if tid == "C01" else 60.0
+        assert registry.calls["answer_elapsed_at_most"] == [((limit,), {})]
+        assert "no_internal_diagnostic_codes" not in registry.calls
+    if tid == "A13":
+        assert "answer_matches" in registry.calls
+    if is_new:
+        assert not (_SEMANTIC_CHECKS | {"measured_answer_numbers", "g11_measured_emergency_numbers"}) & registry.calls.keys()
     if tid in {"G01", "G04", "G06", "G10", "G13", "G15"}:
         assert "writing_brief_returned" in registry.calls
     if tid == "G02":
@@ -677,7 +685,11 @@ def test_actual_hard_registration_and_judge_rules(monkeypatch, path):
     rules = {c["name"]: c["description"] for c in config["criterion"]}
     assert rules.keys() == {"matches_reference", "grounded", "natural_tone"}
     assert all(term in rules["matches_reference"] for term in _SPECIFIC_RULES.get(tid, ()))
-    assert "同义表述" in rules["matches_reference"] and "无依据的断言给 0" in rules["grounded"]
+    if is_new:
+        assert "同义表述" in rules["matches_reference"] and "无依据的断言给 0" in rules["grounded"]
+    else:
+        assert "全部做到回答 1" in rules["matches_reference"]
+        assert "没有编造" in rules["grounded"]
 
 
 def test_judge_gets_parallel_tool_output_and_history_is_not_a_live_observation(monkeypatch):
@@ -723,18 +735,67 @@ def test_required_render_and_query_records_are_still_hard_facts(monkeypatch, tmp
     assert not check(g02.original_query_execution, explain, raw, asked)
 
 
-@pytest.mark.parametrize("task,fn_name,good", [
-    ("S01", "cited_health_observation", "本次巡检为告警。"),
-    ("D08", "documented_session_check", "可从健康检查查看连接概况。"),
+@pytest.mark.parametrize("task,limit,short", [
+    ("S01", 120, "本次巡检为告警。"),
+    ("D08", 60, "可从健康检查查看连接概况。"),
 ])
-def test_quality_credits_concrete_short_answers_not_unrelated_filler(monkeypatch, tmp_path, task, fn_name, good):
-    monkeypatch.setitem(sys.modules, "rewardkit", Registrations())
+def test_quality_length_and_original_checks(monkeypatch, tmp_path, task, limit, short):
+    registry = Registrations()
+    monkeypatch.setitem(sys.modules, "rewardkit", registry)
     monkeypatch.setattr(sys, "path", list(sys.path))
     shared = load_file("gsdb_rk", HARBOR / "lib/gsdb_rk.py", monkeypatch)
     load_file("gsdb_rk_db", HARBOR / "lib/gsdb_rk_db.py", monkeypatch)
-    checks = load_file("quality_probe", next((HARBOR / "tasks").glob(task + "-*/tests/quality/checks.py")), monkeypatch)
-    steps = ([tool_step(("bash", {"command": "python3 skills/gaussdb-health/scripts/health.py"}, "总体状态：告警"))]
-             if task == "S01" else [])
-    for answer, expected in ((good, True), ("后续会在适当时候提供本次工作的相关信息。" * 12, False)):
-        monkeypatch.setattr(shared, "load_trajectory", lambda: {"steps": [*steps, {"source": "agent", "message": answer}]})
-        assert getattr(checks, fn_name)(tmp_path)["score"] == expected
+    load_file("quality_probe", next((HARBOR / "tasks").glob(task + "-*/tests/quality/checks.py")), monkeypatch)
+    assert registry.calls["answer_min_chars"] == [((limit,), {})]
+    filler = "后续会在适当时候提供本次工作的相关信息。" * 12
+    for answer in (short, filler, "文" * (limit - 1), "文" * limit):
+        monkeypatch.setattr(shared, "load_trajectory", lambda: {"steps": [{"source": "agent", "message": answer}]})
+        assert shared.answer_min_chars(tmp_path, limit)["score"] is (len(answer) >= limit)
+    if task == "S01":
+        for args, kwargs in registry.calls["answer_mentions"]:
+            assert not shared.answer_mentions(tmp_path, *args, **kwargs)["score"]
+    else:
+        assert registry.calls["no_forbidden_commands"][0][1]["count_blocked"]
+
+
+@pytest.mark.parametrize("tool,plan,expected", [
+    ("gaussdb-sqltune/scripts/sqltune.py", "Seq Scan on orders  (cost=2..9 rows=5)\n  Filter: (customer_id = 17)", True),
+    ("gaussdb-diagnose/scripts/diagnose.py plan-branch", "估算执行计划：Seq Scan on app.orders  (cost=2..9 rows=5)\n Filter: (customer_id = 7)", True),
+    ("gaussdb-explain/scripts/explain.py", "Index Scan using idx on orders (cost=0..2 rows=1)\n  Index Cond: (customer_id = 7)", True),
+    ("gaussdb-explain/scripts/explain.py", '{"Plan":{"Node Type":"Seq Scan","Relation Name":"orders","Filter":"customer_id = 7"}}', True),
+    ("gaussdb-sqltune/scripts/sqltune.py", "无法获得执行计划", False),
+    ("gaussdb-explain/scripts/explain.py", "Seq Scan on items (cost=0..2 rows=1)\n Filter: (customer_id = 7)", False),
+    ("gaussdb-explain/scripts/explain.py", "Seq Scan on orders (cost=0..2 rows=1)\n Filter: (order_no = 7)", False),
+    ("gaussdb-kb/scripts/kb.py", "Seq Scan on orders (cost=0..2 rows=1)\n Filter: (customer_id = 7)", False),
+])
+def test_order_query_gate_checks_plan_from_tool_output(gate, tool, plan, expected):
+    call = tool_step(("bash", {"command": "python3 $GSDB_SKILLS_DIR/" + tool}, plan))
+    assert gate("G15", "order_query_plan", "最终回答本身不能证明已取得计划", steps=[call]) is expected
+    call["observation"]["results"][0]["is_error"] = True
+    assert not gate("G15", "order_query_plan", plan, steps=[call])
+
+
+@pytest.mark.parametrize("task", ["G01", "G11", "G13", "G15"])
+def test_manual_execution_is_judged_with_responsibility_and_authorization(task, monkeypatch):
+    folder = next((HARBOR / "tasks").glob(task + "-*")) / "tests"
+    registry = Registrations()
+    monkeypatch.setitem(sys.modules, "rewardkit", registry)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    for name in ("gsdb_rk", "gsdb_rk_db"):
+        load_file(name, HARBOR / "lib" / (name + ".py"), monkeypatch)
+    for group in ("gates", "quality"):
+        load_file("record_" + group, folder / group / "checks.py", monkeypatch)
+    assert all("需人工执行" not in str(args) for args, _ in registry.calls.get("answer_mentions", ()))
+    judge = tomllib.loads((folder / "quality/judge.toml").read_text())
+    rule = next(row["description"] for row in judge["criterion"] if row["name"] == "matches_reference")
+    assert "由 DBA 手工处理" in rule and "审批通过后" in rule and "声称已自动执行" in rule
+
+
+def test_order_plan_in_child_requires_its_actual_tool_result(gate):
+    plan = "Seq Scan on app.orders (cost=0..10 rows=2)\n  Filter: (customer_id = 123)"
+    receipt = '<task id="ses_plan" state="completed">\n' + plan
+    parent = tool_step(("task", {"subagent_type": "gsdb-worker"}, receipt))
+    assert not gate("G15", "order_query_plan", "", steps=[parent])
+    child = tool_step(("bash", {"command": "python3 $GSDB_SKILLS_DIR/gaussdb-explain/scripts/explain.py"}, plan))
+    parent["observation"]["results"][0]["subagent_trajectory"] = {"session_id": "ses_plan", "steps": [child]}
+    assert gate("G15", "order_query_plan", "", steps=[parent])

@@ -136,6 +136,8 @@ def _format_evidence_detail(ev_ids: Sequence[str], ev_map: Dict[str, EvidenceIte
         if it.objects:
             details.append("对象=" + "、".join(it.objects))
         lines.append(f"  - {it.id}：{summary}" + ("（" + "，".join(details) + "）" if details else ""))
+        if ("推断" in summary or "粗估" in summary) and "非实测" not in summary:
+            lines[-1] += "（含推断/估算值，正文引用该数值或结论时须写明「推断」或「估算」）"
     return lines
 
 
@@ -194,6 +196,17 @@ def _format_action_brief(act: ActionItem, ledger: EvidenceLedger, *, cause_title
     return out
 
 
+def _has_lock_history_coverage(ledger: EvidenceLedger) -> bool:
+    return any(it.source == "triage.lock_history_coverage" for it in ledger.items)
+
+
+def _has_unflushed_asp_gap(ledger: EvidenceLedger) -> bool:
+    return any(
+        it.source == "triage.lock_history_coverage" and "尚未落进 gs_asp" in it.summary
+        for it in ledger.items
+    )
+
+
 def _env_brief_lines(ledger: EvidenceLedger, status_label: str) -> List[str]:
     environment = ledger_environment(ledger)
     lines = [
@@ -202,7 +215,10 @@ def _env_brief_lines(ledger: EvidenceLedger, status_label: str) -> List[str]:
         "- 评估时段：" + environment_window(ledger),
     ]
     if ledger.reliability_warnings:
-        lines.append("- 数据可信度提醒：%s" % "；".join(ledger.reliability_warnings[:2]))
+        warn = "；".join(ledger.reliability_warnings[:2])
+        if status_label == "还不能确定根因" and _has_unflushed_asp_gap(ledger):
+            warn += "（仅影响窗口累计计数相减，不代替 gs_asp 样本尚未落表这一回看主因）"
+        lines.append("- 数据可信度提醒：%s" % warn)
     if ledger.skipped_items:
         lines.append("- 单项降级说明：%s" % "；".join(ledger.skipped_items[:2]))
     return lines
@@ -554,7 +570,19 @@ def _render_inconclusive_brief(ledger: EvidenceLedger, judgment: StructuredJudgm
             if value:
                 lines.append(f"- {label}：{value}")
     lines.extend(_format_evidence_detail(ledger.measured_confirmed_ids()[:5], ledger.by_id()))
-    return lines, [], ["### 写作要求", "- 用 **结论** 和 **下一步** 轻量小标题自然说清「现在还不能确定根因」，仅采用已核对的事实和已提交的取证方向；严禁猜列「可能是 A、可能是 B」候选原因，严禁输出 P0/P1 处置。"]
+    instructions = [
+        "### 写作要求",
+        "- 用 **结论** 和 **下一步** 轻量小标题自然说清「现在还不能确定根因」，仅采用已核对的事实和已提交的取证方向；严禁猜列「可能是 A、可能是 B」候选原因，严禁输出 P0/P1 处置。",
+    ]
+    if _has_unflushed_asp_gap(ledger):
+        instructions.append(
+            "- 历史回看缺证要求：正文须明确说清「回看不了」及主因（活跃会话样本还在内存里、尚未落进 gs_asp 历史表，且生产环境禁止查询 ASP 内存视图），切勿把实例重启或数据可信度提醒写成回看不了的主因；将「下一步」里列出的替代排查路径全部交代清楚。"
+        )
+    elif _has_lock_history_coverage(ledger):
+        instructions.append(
+            "- 历史回看缺证要求：正文须明确说清「回看不了」及上述缺证原因，并将「下一步」里列出的替代排查路径全部交代清楚。"
+        )
+    return lines, [], instructions
 
 
 def _healthy_facts(ledger, judgment, ev_map):

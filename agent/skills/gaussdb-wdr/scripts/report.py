@@ -16,7 +16,7 @@ import wdr_degrade
 import wdr_topsql
 from common import kbsection
 from common.reports import metric_text
-from model import DIM_TOPSQL, Evidence, display_rows
+from model import DIM_CACHE, DIM_FILEIO, DIM_TOPSQL, DIM_WRITES, Evidence, display_rows
 from util import minutes_text
 
 
@@ -38,15 +38,25 @@ def _window(ev: Evidence) -> str:
             f"enable_wdr_snapshot={'on' if w.wdr_enabled else 'off'}\n\n")
 
 
-def _dim_text(d, sql_texts=None) -> str:
+def _dim_text(d, sql_texts=None, *, compact: bool = False) -> str:
     out = f"## {d.dimension}\n\n"
     if not d.available:
         result = out + "> 不可用" + wdr_degrade.UNAVAILABLE_REF + "\n\n"
         return result + wdr_topsql.footer_md(d.footer) if d.dimension == DIM_TOPSQL else result
     if d.headline:
         out += f"{metric_text(d.headline)}\n\n"
+    if compact and not d.findings and d.dimension in (DIM_CACHE, DIM_FILEIO):
+        if d.rows:
+            out += f"（无越阈值发现，共 {len(d.rows)} 行明细见落盘证据包 JSON 或加 `--full` 查看）\n\n"
+        return out
     if d.headers and d.rows:
-        out += render.table(d.headers, display_rows(d.dimension, d.rows)) + "\n"
+        rows = display_rows(d.dimension, d.rows)
+        live_writes = (compact and not d.findings and d.dimension == DIM_WRITES
+                       and any("非本窗口" in h for h in d.headers) and len(rows) > 3)
+        shown = rows[:3] if live_writes else rows
+        out += render.table(d.headers, shown) + "\n"
+        if live_writes:
+            out += f"（以上仅列实时累计回退值前 3 表，**非所选窗口**；共 {len(rows)} 表见证据包 JSON）\n\n"
     # 表后几行(排除口径、审计那一句,2026-12-01 v1.5.5):放在表格之后,不占标题,一句一行
     out += wdr_topsql.footer_md(d.footer)
     if d.dimension == DIM_TOPSQL:
@@ -129,13 +139,13 @@ def _collection_notes(ev: Evidence) -> str:
     return "## Collection Notes\n\n" + "\n".join(lines or ["- 全部维度采集成功。"]) + "\n"
 
 
-def render_evidence(ev: Evidence) -> str:
+def render_evidence(ev: Evidence, *, compact: bool = False) -> str:
     unavailable = wdr_degrade.unavailable_md(ev.dims, ev.native, getattr(ev, "window_error", ""))
     if wdr_degrade.nothing_collected(ev.dims):
         return (_title(ev) + wdr_degrade.NOTHING_COLLECTED + "\n\n" + _window(ev)
                 + wdr_degrade.block(unavailable))
     out = _title(ev) + f"总体状态：{ev.overall.label()}\n\n" + _window(ev)
-    out += "".join(_dim_text(d, getattr(ev, "sql_texts", {})) for d in ev.dims)
+    out += "".join(_dim_text(d, getattr(ev, "sql_texts", {}), compact=compact) for d in ev.dims)
     out += wdr_degrade.block(unavailable)
     out += _findings(ev)
     # 本行知识库对每条发现怎么说:写 interp.json 的根因与建议时以它为首选依据(引用带 ID)。

@@ -192,6 +192,15 @@ def _by_skill(names: List[str]) -> str:
          for k, v in sorted(groups.items())])
 
 
+def _whitelist_summary(names: List[str]) -> str:
+    """白名单已对齐时的单行分布摘要，避免每次登录输出 2 KB+ 全量脚本表挤占小上下文。"""
+    groups: dict = {}
+    for n in names:
+        groups.setdefault(n.split(".", 1)[0], []).append(n)
+    parts = [f"{k}({len(v)})" for k, v in sorted(groups.items())]
+    return "按能力域分布：" + "、".join(parts) + "。"
+
+
 def _verify_direct(conn: Connection) -> tuple:
 
     try:
@@ -499,7 +508,10 @@ def _describe(conn: Connection, note: str, path, role: str = "", handle: str = "
         try:
             names = whitelist(conn) if names is None else names
             out += "## 这个库的 SQL 白名单（%d 条）\n\n" % len(names)
-            out += _by_skill(names)
+            if wl_note:
+                out += _by_skill(names)
+            else:
+                out += _whitelist_summary(names) + "\n"
             out += ("\n> 只有清单里的脚本能执行。某个 skill 需要的脚本没注册时，"
                     "它会报「脚本 xxx 不存在」——那是发布问题，不是 skill 坏了。\n")
         except Exception as exc:

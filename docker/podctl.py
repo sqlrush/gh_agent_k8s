@@ -159,8 +159,14 @@ _COMPACTION_PROMPT_BUILTIN = (
     "structured summary in the exact format requested by the user prompt. Respond in the same language as the "
     "conversation.\n"
 )
-_COMPACTION_PROMPT_ZH = ("对话是中文时，摘要一律用简体中文写；模板的小节标题也换成对应中文，顺序不变：## 目标、## 重要细节、"
-                         "## 工作状态（### 已完成 / ### 进行中 / ### 受阻）、## 下一步、## 相关文件。")
+_COMPACTION_PROMPT_ZH = (
+    "对话是中文时，摘要一律用简体中文写；模板的小节标题也换成对应中文，顺序不变：## 目标、## 重要细节、"
+    "## 工作状态（### 已完成 / ### 进行中 / ### 受阻）、## 下一步、## 相关文件。"
+    "摘要须精炼紧凑（全文尽量控制在 1200 字以内），每条用一行短要点："
+    "禁止抄录 SKILL.md 规则、回答模板、安全红线或白名单全表；"
+    "但必须原样保留已采集的精确数值与小数（如命中率、回滚率、耗时、sql_id、会话句柄、文件路径）"
+    "以及口径限定词（如「非所选时间段」「实时累计」「推断」「估算」「回看不了」），不得四舍五入抹掉小数或去掉口径限定。"
+)
 COMPACTION_PROMPT = _COMPACTION_PROMPT_BUILTIN + "\n" + _COMPACTION_PROMPT_ZH + "\n"
 # 答完后的压缩不再自动续跑(v1.5.9):opencode 1.18.27 压缩完默认插一条「Continue if you have next steps…」再跑一轮,
 # 没有配置开关,只能用插件钩子 experimental.compaction.autocontinue 关。插件不依赖 npm,随镜像装在下面这个路径

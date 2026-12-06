@@ -25,7 +25,10 @@ import json
 
 import aggregate
 import render
-from model import DIM_LOCKS, DIM_WIN_COVER, DIM_XACT, ENV_DIMS, HealthEvidence, dim_label
+from model import (
+    DIM_CONCURRENCY, DIM_CONN, DIM_LOCKS, DIM_OVERVIEW, DIM_WIN_COVER, DIM_XACT,
+    ENV_DIMS, HealthEvidence, dim_label,
+)
 from util import HINT_MARK
 
 from common import limits
@@ -38,7 +41,10 @@ NOTHING_COLLECTED = "总体状态：无法判断（这次一项都没查到，�
 ENV_TITLE = "## 环境说明"
 
 
-def _uncovered_section() -> str:
+def _uncovered_section(*, compact: bool = False) -> str:
+    if compact:
+        names = "、".join(aggregate.NEEDS_TARGET)
+        return (f"## 未纳入汇总的能力\n\n以下需指定目标对象的技能本次未纳入汇总（**不代表无问题**）：{names}。\n\n")
     out = "## 未纳入汇总的能力\n\n"
     out += ("以下 skill 需要用户指定 SQL / sql_id / 存储过程才能运行，health "
            "没有这类输入，本次未纳入汇总 —— **不代表这些方面没有问题，只是没有"
@@ -190,13 +196,34 @@ def _quiet_env(d) -> bool:
 _UNAVAILABLE_WORDS = ("回看不了",)
 
 
-def _dim_text(d) -> str:
+def _compact_dim_detail(d) -> str:
+    """干净维度在 compact 模式下保留精确数字与关键明细，省去冗余表格框架。"""
+    extras: list[str] = []
+    if d.dimension == DIM_OVERVIEW and d.headers and d.rows and d.headers[0] == "cache_hit%":
+        extras.append(f"精确缓存命中率 {d.rows[0][0]}%")
+    elif d.dimension == DIM_CONN:
+        for row in d.rows:
+            if len(row) >= 2 and str(row[0]).startswith("线程池"):
+                extras.append(f"{row[0]}：{row[1]}")
+    elif d.dimension == DIM_CONCURRENCY:
+        for row in d.rows:
+            if len(row) >= 2 and any(k in str(row[0]) for k in ("commit/rollback", "距上次", "判定")):
+                extras.append(f"{row[0]} {row[1]}")
+    elif d.rows:
+        extras.append(f"共 {len(d.rows)} 项均在阈值内")
+    head = metric_text(d.headline) if d.headline else "正常"
+    return f"{head}（{'；'.join(extras)}）" if extras else head
+
+
+def _dim_text(d, *, compact: bool = False) -> str:
     if _quiet_env(d):
         return ""                       # 在「环境说明」里一行带过
     out = f"## {d.dimension}\n\n"
     if not d.available:
         word = d.headline if d.headline in _UNAVAILABLE_WORDS else "不可用"
         return out + "> " + word + UNAVAILABLE_REF + "\n\n"
+    if compact and not d.findings:
+        return out + f"{_compact_dim_detail(d)}\n\n"
     if d.headline:
         out += f"{metric_text(d.headline)}\n\n"
     if d.headers and d.rows:
@@ -305,7 +332,14 @@ def _whitelist_section(ev: HealthEvidence) -> str:
     return section
 
 
-def render_health(ev: HealthEvidence, sub_results=(), no_sub_note: str = "") -> str:
+def render_health(
+    ev: HealthEvidence,
+    sub_results=(),
+    no_sub_note: str = "",
+    *,
+    compact: bool = False,
+    detail_file: str = "",
+) -> str:
     out = _title(ev)
     if nothing_collected(ev, sub_results):
         return out + _nothing_collected_text(ev, sub_results)
@@ -314,11 +348,11 @@ def render_health(ev: HealthEvidence, sub_results=(), no_sub_note: str = "") -> 
     # 顶部两段固定小节：先说清楚这次没查到什么、结构性覆盖不到什么，
     # 再进正文——不能让读者先看到一份干净的报告，才在最后发现漏了什么。
     out += _missing_section(sub_results, no_sub_note)
-    out += _uncovered_section()
+    out += _uncovered_section(compact=compact)
     # 第三段固定小节:本行知识库对每条发现怎么说(条款 / 相似案例 / 本行历史路径)。未接入时不出。
     # 放在维度正文之前——处置建议要以它为首选依据,不能让读者(模型)先看完通用分析再想起它。
     out += kb_section(ev.findings)[0]
-    out += "".join(_dim_text(d) for d in ev.dims)
+    out += "".join(_dim_text(d, compact=compact) for d in ev.dims)
     out += _env_section(ev.dims)
     out += _block(limits.unavailable_section(unavailable_items(ev)[0]))
     out += _findings_section(ev.findings, exempted=getattr(ev, "exempted", ()))
@@ -326,4 +360,6 @@ def render_health(ev: HealthEvidence, sub_results=(), no_sub_note: str = "") -> 
     idle = _idle_transaction_context(ev, sub_results)
     if idle:
         out += "\n## 空闲事务的实测与处置\n\n" + "\n".join(idle) + "\n"
+    if compact and detail_file:
+        out += f"\n> 完整体检明细表已落盘：`{detail_file}`（需要查看完整表格可用 read 工具或加 `--full` 重跑）。\n"
     return out

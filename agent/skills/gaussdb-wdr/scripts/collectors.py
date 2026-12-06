@@ -536,16 +536,22 @@ def collect_writes(runner, opt: Options) -> DimResult:
         else:
             t["ins"] += _i(r["ins"]); t["upd"] += _i(r["upd"]); t["del"] += _i(r["del"])
     ordered = sorted(tables.items(), key=lambda kv: sum(kv[1].values()), reverse=True)[:top]
-    d = DimResult(dimension=DIM_WRITES, available=True, headers=["表", "插入", "更新", "删除", "大字段(TOAST)写入"])
+    headers = (
+        ["表", "累计插入(非本窗口)", "累计更新(非本窗口)", "累计删除(非本窗口)", "大字段累计写入(非本窗口)"]
+        if live_tables
+        else ["表", "插入", "更新", "删除", "大字段(TOAST)写入"]
+    )
+    d = DimResult(dimension=DIM_WRITES, available=True, headers=headers)
     for (sch, tbl), t in ordered:
         d.rows.append(["%s.%s" % (sch, tbl), i64(t["ins"]), i64(t["upd"]), i64(t["del"]), i64(t["toast"]) if t["toast"] else ""])
     redo_txt = _redo_summary(redo, live_redo)
     if ordered:
         (sch, tbl), t = ordered[0]
         lob = ("，其中大字段写入 %s 行" % i64(t["toast"])) if t["toast"] else ""
-        d.headline = "%s写入最多的表 %s.%s(插入 %s、更新 %s、删除 %s%s)" % (
+        live_warn = "（注：表级写入为实时累计回退值，切勿当成本窗口写入量或窗口负载主因）" if live_tables else ""
+        d.headline = "%s写入最多的表 %s.%s(插入 %s、更新 %s、删除 %s%s)%s" % (
             "快照里没有这段时间的表级写入记录,实时累计(自统计重置以来,不是所选时间段)" if live_tables else "",
-            sch, tbl, i64(t["ins"]), i64(t["upd"]), i64(t["del"]), lob)
+            sch, tbl, i64(t["ins"]), i64(t["upd"]), i64(t["del"]), lob, live_warn)
     else:
         d.headline = "窗口内没有表级写入"
     if redo_txt:

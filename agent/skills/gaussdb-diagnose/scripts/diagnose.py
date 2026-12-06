@@ -176,7 +176,12 @@ def _cmd_triage(args: argparse.Namespace) -> int:
             "judgment_template": tsummary.build_judgment_template(pack),
         }, ensure_ascii=False, indent=2))
     else:
-        print(tsummary.render_triage_stdout(pack, str(ledger_path)), end="")
+        print(
+            tsummary.render_triage_stdout(
+                pack, str(ledger_path), session_handle=handle, script_path=os.path.abspath(__file__),
+            ),
+            end="",
+        )
     call = os.environ.get("GSDB_RENDER_CALL")
     if call:
         clock = {"call": call, "ledger_id": ledger.ledger_id, "deadline_ms": _deadline_ms(ledger, DEFAULT_RENDER_DEADLINE_S),

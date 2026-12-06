@@ -106,7 +106,7 @@ def _cmd_collect(args) -> int:
         elif args.focus == "top-sql":
             print(render_sql_ranking(ev), end="")
         else:
-            print(render_evidence(ev), end="")
+            print(render_evidence(ev, compact=not args.full), end="")
         # 2026-12-01 v1.5.5(N7):后面几行都走 stderr,「给智能体的下一步」区块要在输出最后。stdout 接到管道时
         # 有缓冲、stderr 没有 —— 不先冲掉,合并输出里那个区块会跑到证据包前面去。
         sys.stdout.flush()
@@ -301,6 +301,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     pc.add_argument("--save-evidence", dest="save_evidence", default="",
                     help="证据包存到这个路径(默认自动存到状态目录的 wdr-evidence/ 下,路径在「给智能体的下一步」里给出)")
     pc.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    pc.add_argument("--full", action="store_true", help="输出全部维度完整表格（不精简无异常噪声表）")
     pc.add_argument("--focus", choices=["top-sql", "overview"], help="生成 SQL 排名或窗口负载与风险概览，完整采集按同一窗口归档")
     pc.add_argument("--timeout", type=int, default=None)
 

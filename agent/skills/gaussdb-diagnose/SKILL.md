@@ -24,9 +24,9 @@ metadata:
    QUESTION
    ```
 
-   明确的历史故障时段，在同一条首诊命令上加 `--begin-time "YYYY-MM-DD HH:MM:SS" --end-time "YYYY-MM-DD HH:MM:SS"`（数据库时区）。`compare` 的参数是两组快照编号。首诊已核对历史来源、提示“采证到此结束”时直接提交所给缺证模板，取得缺口和唯一下一步后回答。
+   明确的历史故障时段，在同一条首诊命令上加 `--begin-time "YYYY-MM-DD HH:MM:SS" --end-time "YYYY-MM-DD HH:MM:SS"`（数据库时区）。`compare` 的参数是两组快照编号。首诊已核对历史来源、提示“采证到此结束”时直接提交所给缺证模板，取得缺口和唯一下一步后回答。**注意：heredoc 结束标记（如 `QUESTION` / `JSON`）必须单独占最后一行，其后不可另起一行写 `2>&1` 或任何字符（如需合并 stderr，`2>&1` 只能紧跟在首行 `<<'QUESTION'` 之后）。**
 
-   摘要给出候选根因、已核实证据组和可选处置编号。需要查看本次采样明细时，运行 `python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py detail --session <句柄> --ledger <本次台账路径> --section evidence`；查询处置的责任方、审批、复查及风险可将区块改为 `action_candidates`。调度为 `single` 且有待查分支时执行列出的定向命令。首诊已查清，立即将本次判断提交给 `render`；最后一步始终留给提交，即使用户要求快答也一样。调度为 `fanout` 时，主诊在同一个工具步为每条分支调用 `task`，指定 `subagent_type=gsdb-worker`，把对应的原命令交给该子代理。收齐各子代理返回的原始 JSON 后放入判断的 `branch_results`。标准诊断按登录、首诊、必要的一步查证、提交四步安排；已有会话可省去登录。
+   摘要给出候选根因、已核实证据组和可选处置编号。**禁止自写 `python3 - <<` 或 `python3 -c` 脚本解析台账 JSON**；需要查看本次采样明细时，直接运行首诊摘要末尾给出的 `diagnose.py detail` 命令（`python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py detail --session <句柄> --ledger <本次台账路径> --section evidence`；查询处置的责任方、审批、复查及风险可将区块改为 `action_candidates`）。调度为 `single` 且有待查分支时执行列出的定向命令。首诊已查清，立即将本次判断提交给 `render`；最后一步始终留给提交，即使用户要求快答也一样。调度为 `fanout` 时，主诊在同一个工具步为每条分支调用 `task`，指定 `subagent_type=gsdb-worker`，把对应的原命令交给该子代理。收齐各子代理返回的原始 JSON 后放入判断的 `branch_results`。标准诊断按登录、首诊、必要的一步查证、提交四步安排；已有会话可省去登录。
 
    更新阻塞、独立查询也变慢时，锁链候选可直接选用，查询用计划列出的 `plan-branch` 对原 SQL 取一次计划和对应的处置候选。把返回的计划证据编号作为另一个 `candidate_id`，两条原因和各自处置在同一次提交。按计划实际显示的扫描、过滤、排序与索引说明查询侧因果；耗时与行数以对应采样口径为准。应用侧提交、回滚或回收连接可凭已确证锁链提出。候选组已给出同一根会话的回滚风险采样时，收齐分支就直接提交该候选。建议 DBA 强制结束会话而仍缺风险采样，或准备正式实施表级 DDL 时，用 `confirm --session <句柄> --ledger <台账路径> --pid <pid>` 或 `--table <表名>` 核对风险。
 

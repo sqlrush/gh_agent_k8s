@@ -44,7 +44,8 @@ NOTE_HISTORY = "「单条内存」取自 SQL 执行历史（statement_history.us
 # 2026-12-01 v1.5.6(Harbor E04):原来只说「不是实测内存」,模型另跑 gaussdb-explain 拿到一棵计划,把它当成「当时实际执行的
 # 计划」,回答里写「实际执行计划是 Hash Join」、整段不提推断。这里把两件事都说直白:内存是粗估;explain 现在给的是估算计划
 NOTE_PLAN = ("「推断」是按 SQL 执行历史里这条 SQL 最近一次的执行计划，用算子处理的行数 × 行宽粗估出来的，不是实测内存，"
-             "说到这一列时要写明是推断。另用 gaussdb-explain 看这条 SQL 的计划时，那是现在做的估算计划，不是当时实际执行的计划，"
+             "说到这一列或引用该估算数据量时，每一处都要写明是推断（即使计划来自 statement_history，rows × width 仍是推断值）。"
+             "另用 gaussdb-explain 看这条 SQL 的计划时，那是现在做的估算计划，不是当时实际执行的计划，"
              "不能拿它把推断说成实测。")
 # 标题行里推断那一段的前缀:比表格里的「推断：」多说一句是怎么来的(表格列名已写「推断，依据执行计划」)
 _HEADLINE_INFER = "推断（按执行计划粗估，不是实测）："
@@ -105,7 +106,7 @@ def infer_text(op: Optional[PlanOp]) -> str:
     size = op.data_mb()
     if size is None:
         return "推断：%s（%s），计划里看不出数据量" % (op.name, op.kind)
-    return "推断：%s（%s），%s %d 行 × %d 字节 ≈ %s" % (
+    return "推断：%s（%s），%s %d 行 × %d 字节 ≈ %s（这是推断值，非实测内存）" % (
         op.name, op.kind, "实际" if op.actual else "估算", op.rows, op.width, mb_fine(size))
 
 

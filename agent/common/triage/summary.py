@@ -4,7 +4,13 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import List
 
-from .assessment import HISTORY_COVERAGE_SOURCES, WINDOW_EVIDENCE_GAP, WINDOW_FOLLOWUP
+from .assessment import (
+    HISTORY_COVERAGE_SOURCES,
+    LOCK_HISTORY_FOLLOWUP,
+    LOCK_HISTORY_NO_FLUSH_FOLLOWUP,
+    WINDOW_EVIDENCE_GAP,
+    WINDOW_FOLLOWUP,
+)
 from .candidates import action_candidates
 from .dispatch import branch_command
 from .knowledge import lock_comparisons
@@ -21,8 +27,31 @@ def _brief(text, size):
     return data[:max(0, size - 3)].decode("utf-8", errors="ignore").rstrip() + "…"
 
 
-def _trim_to_limit(lines: List[str], detail_file: str, max_bytes: int = MAX_SUMMARY_BYTES) -> str:
-    tail = "\n查明细用 detail --session <本次句柄> --ledger <本次台账>。\n" if detail_file else "\n"
+def _detail_command(ledger_path: str = "", session_handle: str = "", script_path: str = "") -> str:
+    entry = f"python3 {script_path}" if script_path else "diagnose.py"
+    cmd = f"{entry} detail"
+    if session_handle:
+        cmd += f" --session {session_handle}"
+    elif not ledger_path:
+        cmd += " --session <本次句柄>"
+    cmd += f" --ledger {ledger_path or '<本次台账>'} --section evidence"
+    return cmd
+
+
+def _trim_to_limit(
+    lines: List[str],
+    detail_file: str,
+    max_bytes: int = MAX_SUMMARY_BYTES,
+    *,
+    ledger_path: str = "",
+    session_handle: str = "",
+    script_path: str = "",
+) -> str:
+    tail = (
+        f"\n查明细：{_detail_command(ledger_path, session_handle, script_path)}\n"
+        if (detail_file or ledger_path)
+        else "\n"
+    )
     body = "\n".join(lines).rstrip() + tail
     if len(body.encode("utf-8")) <= max_bytes:
         return body
@@ -113,7 +142,14 @@ def _knowledge_line(hits: dict) -> str:
     return "知识库前置：" + " ｜ ".join(parts) if parts else ""
 
 
-def render_triage_summary(pack: TriagePack, *, ledger_path: str = "", max_bytes: int = MAX_SUMMARY_BYTES) -> str:
+def render_triage_summary(
+    pack: TriagePack,
+    *,
+    ledger_path: str = "",
+    session_handle: str = "",
+    script_path: str = "",
+    max_bytes: int = MAX_SUMMARY_BYTES,
+) -> str:
     """渲染首诊包 stdout 摘要(严格 ≤2 KB):环境、证据 E1..En、KB 命中、停止规则与调度计划。"""
     win = "%s ~ %s" % (pack.eval_window.get("begin", "now"), pack.eval_window.get("end", "now"))
     lines: List[str] = ["实例：%s ｜ 评估：%s ｜ 首诊耗时：%.1fs" % (_brief(pack.env_summary, 220), win, pack.elapsed_s)]
@@ -156,7 +192,8 @@ def render_triage_summary(pack: TriagePack, *, ledger_path: str = "", max_bytes:
 
     if pack.skipped_items:
         lines.append("单项降级：" + "；".join(pack.skipped_items[:2]))
-    return _trim_to_limit(lines, pack.detail_file, max_bytes=max_bytes)
+    return _trim_to_limit(lines, pack.detail_file, max_bytes=max_bytes,
+                          ledger_path=ledger_path, session_handle=session_handle, script_path=script_path)
 
 
 def _knowledge_template(pack, groups):
@@ -197,9 +234,17 @@ def build_judgment_template(pack: TriagePack) -> dict:
     if not groups or pack.stop_decision.code == "STOP_EVIDENCE_INSUFFICIENT":
         coverage = next((ev for source in HISTORY_COVERAGE_SOURCES for ev in pack.evidence if ev.source == source), None)
         if coverage:
-            missing = "gs_asp 落表样本未覆盖所问时段" if coverage.source == "triage.lock_history_coverage" else WINDOW_EVIDENCE_GAP
+            if coverage.source == "triage.lock_history_coverage":
+                unflushed = "尚未落进 gs_asp" in coverage.summary
+                missing = ("主因是活跃会话样本还在内存里、尚未落进 gs_asp 历史表，且生产环境禁止查询 ASP 内存视图"
+                           if unflushed else coverage.summary)
+                return {"status": "inconclusive", "kb_adoption": kb_tpl, "inconclusive": {
+                    "confirmed_so_far": coverage.summary,
+                    "missing_evidence": missing,
+                    "next_step": LOCK_HISTORY_FOLLOWUP if unflushed else LOCK_HISTORY_NO_FLUSH_FOLLOWUP,
+                }}
             return {"status": "inconclusive", "kb_adoption": kb_tpl, "inconclusive": {
-                "confirmed_so_far": coverage.summary.split("。")[0], "missing_evidence": missing,
+                "confirmed_so_far": coverage.summary.split("。")[0], "missing_evidence": WINDOW_EVIDENCE_GAP,
                 "next_step": WINDOW_FOLLOWUP,
             }}
         known = next((ev.summary for source in ("triage.sql_window_current", "triage.time_model")
@@ -268,13 +313,23 @@ def render_judgment_template(pack: TriagePack, ledger_path: str = "", *, compact
     return "\n".join(lines) + "\n"
 
 
-def render_triage_stdout(pack: TriagePack, ledger_path: str = "", *, max_bytes: int = MAX_SUMMARY_BYTES) -> str:
+def render_triage_stdout(
+    pack: TriagePack,
+    ledger_path: str = "",
+    *,
+    session_handle: str = "",
+    script_path: str = "",
+    max_bytes: int = MAX_SUMMARY_BYTES,
+) -> str:
     """统一渲染 `diagnose.py triage` 完整 stdout(摘要 + 台账路径 + 判断模板),严格控制在 max_bytes(2048 B) 内。"""
     led_line = ("台账文件：%s\n" % ledger_path) if ledger_path else ""
-    tpl_block = render_judgment_template(pack, ledger_path, compact=True)
+    tpl_budget = 960 if any(ev.source in HISTORY_COVERAGE_SOURCES for ev in pack.evidence) else 700
+    tpl_block = render_judgment_template(pack, ledger_path, compact=True, max_bytes=tpl_budget)
     tail_bytes = len((led_line + tpl_block).encode("utf-8"))
     summary_budget = max(256, max_bytes - tail_bytes - 4)
-    summary_txt = render_triage_summary(pack, ledger_path=ledger_path, max_bytes=summary_budget).rstrip()
+    summary_txt = render_triage_summary(
+        pack, ledger_path=ledger_path, session_handle=session_handle, script_path=script_path, max_bytes=summary_budget,
+    ).rstrip()
     combined = (summary_txt + "\n" + led_line + tpl_block).rstrip() + "\n"
     if len(combined.encode("utf-8")) <= max_bytes:
         return combined

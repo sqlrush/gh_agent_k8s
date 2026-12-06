@@ -467,6 +467,8 @@ def _history_source(hist, fallback_id="") -> str:
 def _emit_history(args, fr, hist, *, mysql=False, extra_note="") -> int:
     sql_text = getattr(hist, "sql", "") or ""
     notes = ["算子实际行数和耗时以节点的 actual 字段为准。语句级扫描计数覆盖本次完整执行。"]
+    if "actual" not in str(getattr(hist, "plan", "") or "").lower():
+        notes.append("该次历史计划不含节点 actual 字段，节点中的 rows、width 及据此推算的数据量均属推断/估算值（非实测内存），引用时须写明「推断」或「估算」。")
     if extra_note:
         notes.append(extra_note)
     placeholders = sqlfetch.count_placeholders(sql_text, mysql)

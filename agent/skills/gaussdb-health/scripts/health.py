@@ -52,6 +52,7 @@ import aggregate  # noqa: E402
 import common  # noqa: E402
 from common import access  # noqa: E402
 from common import cli  # noqa: E402
+from common import output_split  # noqa: E402
 from common import reports  # noqa: E402
 from common.grmp import stale  # noqa: E402
 import collectors  # noqa: E402
@@ -418,6 +419,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--exclude", default="", help="排除这些维度（同上，含四个路由名）")
     ap.add_argument("--top", type=int, default=10, help="各 Top 列表条数")
     ap.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    ap.add_argument("--full", action="store_true", help="输出全部维度完整表格（不精简无异常维度）")
     ap.add_argument("--timeout", type=int, default=None)
     # 时段体检:回看「某个时间段 / 最近 N 分钟」。不带这三个 = 原来的「此刻」巡检。
     ap.add_argument("--from", dest="from_", default="", metavar="时间",
@@ -468,6 +470,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         d = health_dict(ev, sub_results=sub_results)
         if args.format == "json":
             print(json.dumps(d, ensure_ascii=False, indent=2))
+        elif not args.full and not inc_list and not exc_list:
+            full_md = render_health(ev, sub_results=sub_results)
+            saved_md = output_split.persist_text_appendix(
+                "gaussdb-health", full_md, name_prefix="health", instance_key=ev.conn,
+            )
+            _print_markdown(
+                render_health(ev, sub_results=sub_results, compact=True, detail_file=str(saved_md or "")),
+                ev.findings,
+            )
         else:
             _print_markdown(render_health(ev, sub_results=sub_results), ev.findings)
         # 存档在输出之后:大盘读 latest.json;失败只 warn,不影响这次的输出与退出码。

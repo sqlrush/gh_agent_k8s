@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .. import timeline as tl
+from .. import histchain, timeline as tl
 from ..grmp.safe_call import SafeResult, safe_run
 from . import budget, dispatch, history
 from .candidates import candidate_causes, fact_question
@@ -66,6 +66,14 @@ class Observations:
 
 WINDOW_EVIDENCE_GAP = "本次未取得能够解释该时段故障的历史负载记录"
 WINDOW_FOLLOWUP = "请提供故障时段的数据库运行日志，以便核对当时的慢语句或等待记录。"
+LOCK_HISTORY_FOLLOWUP = (
+    "请提供故障时段的数据库运行日志并结合同一时段的应用日志排查；"
+    "也可以等样本落表后再回看一次；如果问题再次发生，趁阻塞还在时直接查「现在谁挡了谁」。"
+)
+LOCK_HISTORY_NO_FLUSH_FOLLOWUP = (
+    "请提供故障时段的数据库运行日志并结合同一时段的应用日志排查；"
+    "如果问题再次发生，趁阻塞还在时直接查「现在谁挡了谁」。"
+)
 HISTORY_COVERAGE_SOURCES = ("triage.lock_history_coverage", "triage.history_coverage")
 
 
@@ -106,10 +114,29 @@ def _outside_window(row, begin, end):
     return bool(first and last and first <= last and (last < begin or first > end))
 
 
+def _lock_gap_from_report(rep):
+    """优先依据 histchain 实测状态给出「为什么回看不了」的完整原因，不丢掉未落表主因。"""
+    if not isinstance(rep, histchain.HistReport) or not rep.unavailable:
+        return ""
+    st = rep.status
+    if st is not None and histchain.recent_gap(rep) is not None and st.enabled is not False and st.flush_mode != "file":
+        newest = f"gs_asp 最新样本到 {st.table_last}" if st.table_last else "gs_asp 里还没有样本"
+        flush = histchain.flush_text(st) if (st.sample_num or st.flush_rate) else "内存写满才按比例落进 gs_asp"
+        return (f"当时的锁阻塞回看不了：gs_asp 落表样本未覆盖所问时段（{newest}；{flush}），"
+                "主因是活跃会话样本还在内存里、尚未落进 gs_asp 历史表，且生产环境禁止查询 ASP 内存视图")
+    reason = rep.unavailable.replace("原因与替代办法见限制说明", "").strip(" 。")
+    if "回看不了" in reason:
+        return reason
+    return f"当时的锁阻塞回看不了：{reason}"
+
+
 def lock_history_gap(raw, request):
     """只就有明确时间范围的阻塞追问判定落表覆盖，不从其他计数推测谁挡了谁。"""
     if not history.LOCK_QUESTION.search(request.query_text):
         return ""
+    from_report = _lock_gap_from_report(raw.get("historical_locks"))
+    if from_report:
+        return from_report
     begin, end = tl.parse_ts(request.begin_time), tl.parse_ts(request.end_time)
     coverage = raw.get("env.obs_coverage")
     if not begin or not end or end <= begin or not isinstance(coverage, SafeResult) or not coverage.ok:
@@ -117,7 +144,12 @@ def lock_history_gap(raw, request):
     asp = next((row for row in coverage.rows if row.get("src") == "gs_asp"), {})
     if not _outside_window(asp, begin, end):
         return ""
-    return "gs_asp 落表样本未覆盖所问时段，无法回看当时的阻塞链；内存样本情况未知，生产环境禁止查询 ASP 内存视图"
+    first = tl.parse_ts(asp.get("earliest"))
+    if first and end <= first:
+        return ("当时的锁阻塞回看不了：gs_asp 落表样本未覆盖所问时段"
+                f"（早于最早落表样本 {asp.get('earliest')}，可能已过保留期），生产环境禁止查询 ASP 内存视图")
+    return ("当时的锁阻塞回看不了：gs_asp 落表样本未覆盖所问时段，"
+            "主因是活跃会话样本还在内存里、尚未落进 gs_asp 历史表，且生产环境禁止查询 ASP 内存视图")
 
 
 def history_gap(raw, request):

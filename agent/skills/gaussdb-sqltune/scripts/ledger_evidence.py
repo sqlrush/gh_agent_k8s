@@ -9,7 +9,8 @@ from common.evidence.ledger import EvidenceItem, append_items, load_ledger, upda
 def stats_prerequisite(tr):
     for item in getattr(tr, "limits", ()):
         if isinstance(item, tuple) and item[0] == "stale_stats":
-            return (f"第一步由 DBA 在低峰对 {item[1]['tables']} 执行 ANALYZE。"
+            return (f"第一步由 DBA 在低峰对 {item[1]['tables']} 执行 ANALYZE（须作为主优化方案的第一条建议，"
+                    "任何索引或改写评估都排在 ANALYZE 复查之后）。"
                     "随后用相同条件复查估算行数和计划，依据新统计评估索引或改写。")
     return ""
 

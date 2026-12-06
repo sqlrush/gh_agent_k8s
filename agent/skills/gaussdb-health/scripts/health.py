@@ -389,12 +389,20 @@ def _run_window(runner, args) -> int:
     else:
         out = render_health(ev, sub_results=subs,
                             no_sub_note=window_mod.past_sub_note(ev.dims) if past else "")
-        print(out.replace("# Health Evidence — ", "# 时段体检 — ", 1), end="")
+        _print_markdown(out.replace("# Health Evidence — ", "# 时段体检 — ", 1), ev.findings)
     # latest=False:大盘默认显示的「最近一次巡检」仍是此刻巡检,时段报告经 run= 直达(见 reports.archive)
     saved = reports.archive("health", d, name="%s.span" % reports.utc_stamp(), instance=conn, latest=False)
     reports.announce("health", saved, conn,
                      span=(cov.start.at.strftime("%Y-%m-%dT%H:%M"), cov.end.at.strftime("%Y-%m-%dT%H:%M")))
     return _exit_code(subs)
+
+
+def _print_markdown(text, findings):
+    print(text, end="")
+    # 机器标识只用于工具轨迹；标准输出可直接作为可读报告保存。
+    codes = list(dict.fromkeys(f.code for f in findings if f.code))
+    if codes:
+        print("本次命中的检查项：" + "、".join(codes), file=sys.stderr)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -461,7 +469,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.format == "json":
             print(json.dumps(d, ensure_ascii=False, indent=2))
         else:
-            print(render_health(ev, sub_results=sub_results), end="")
+            _print_markdown(render_health(ev, sub_results=sub_results), ev.findings)
         # 存档在输出之后:大盘读 latest.json;失败只 warn,不影响这次的输出与退出码。
         # 只有完整巡检才存:--include/--exclude 的局部运行(深挖时常见)存进去会成为「最近一次」,
         # 大盘只剩那一两张卡、历史里多一次假巡检(2026-09-23 user 反馈)。

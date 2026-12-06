@@ -218,8 +218,8 @@ def _findings_section(findings, exempted=()) -> str:
         out += "无（所有维度未越阈值）。\n\n"
     else:
         rows = [[f.severity.label(), f.dimension, metric_text(f.metric), f.value,
-                 f.threshold, metric_text(_evidence_with_source(f)), f.code] for f in findings]
-        out += render.table(["严重度", "维度", "指标", "值", "阈值", "证据", "Code"], rows) + "\n"
+                 f.threshold, metric_text(_evidence_with_source(f))] for f in findings]
+        out += render.table(["严重度", "维度", "指标", "值", "阈值", "证据"], rows) + "\n"
     if exempted:
         parts = []
         for item in exempted:

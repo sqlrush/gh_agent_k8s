@@ -38,7 +38,8 @@ def recheck():
 def test_selected_rollback_and_waiter_recheck_keep_their_observed_targets(locked):
     result = submit(locked, [rollback(), recheck()])
     assert result.result.ok, result.result.violations
-    action, observation = result.judgment.actions
+    action, observation, prevention = result.judgment.actions
+    assert prevention.root_cause_id == "RC1" and "缩短持锁区间" in prevention.text
     assert action.target == rollback()["target"] and observation.target == recheck()["target"]
     assert action.approval == "未知" and observation.text == recheck()["text"]
     assert action.text == "由订单服务端确认并中止、回滚该连接上未提交的事务"
@@ -176,7 +177,9 @@ def test_only_the_same_plan_supports_the_compound_index(locked, target, keys, ro
     else:
         assert result.result.ok
         assert len(result.judgment.confirmed_root_causes()) == 2
-        assert [a.text for a in result.judgment.actions] == [app["text"], index["text"]]
+        selected, plan, prevention = result.judgment.actions
+        assert [selected.text, plan.text] == [app["text"], index["text"]]
+        assert prevention.root_cause_id == "RC1" and "缩短持锁区间" in prevention.text
 
 
 def test_index_evidence_distinguishes_columns_qualifiers_and_literals():
@@ -351,7 +354,9 @@ def test_confirmed_application_reclaim_and_compound_index_keep_their_conditions(
         assert_discarded_action(result, index["text"])
     else:
         assert result.result.ok
-        assert [a.text for a in result.judgment.actions] == [recover, verify]
+        selected, plan, prevention = result.judgment.actions
+        assert [selected.text, plan.text] == [recover, verify]
+        assert prevention.root_cause_id == "RC1" and "缩短持锁区间" in prevention.text
         assert result.judgment.actions[1].approval == "需要且待审批"
         assert all(any(t in c.original for c in result.corrections) for t in ("释放 app.orders 上的锁", "避免全表扫描和排序"))
         proposal = "在 app.orders 上评估建立 (customer_id, amount DESC) 组合索引"

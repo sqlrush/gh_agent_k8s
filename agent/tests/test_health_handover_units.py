@@ -67,13 +67,16 @@ def _finding(**kw):
     return Finding(**base)
 
 
-def test_idle_scope_survives_the_actual_observation_and_is_absent_without_it():
+def test_idle_scope_survives_the_actual_observation_and_is_absent_without_it(capsys):
     idle = Finding(DIM_XACT, "XACT_IDLE", Severity.NOTICE, "pid 81 idle in transaction", "342s", ">5m0s", "")
     dim = DimResult(DIM_XACT, rows=[["81", "demo", "idle in transaction", "342", "update app.orders set amount = …"]])
     ev = HealthEvidence(dims=[dim], findings=[idle])
     clean = aggregate.SubSkillResult("gaussdb-lockwait", True)
     out = report.render_health(ev, [clean])
-    assert "XACT_IDLE" in _section(out, "Deterministic Findings")
+    health._print_markdown(out, ev.findings)
+    captured = capsys.readouterr()
+    assert captured.out == out and "XACT_IDLE" not in captured.out
+    assert captured.err.strip() == "本次命中的检查项：XACT_IDLE"
     assert '"code": "XACT_IDLE"' in report.render_health_json(ev, [clean])
     end = _section(out, "空闲事务的实测与处置")
     assert "XACT_IDLE" not in end
@@ -85,7 +88,9 @@ def test_idle_scope_survives_the_actual_observation_and_is_absent_without_it():
     assert "1800" not in end and "预计" not in end and "断开 pid" not in end
     assert report.health_dict(ev, [clean])["idle_transaction_context"] == end.strip().splitlines()
     ev.findings.clear()
-    assert "XACT_IDLE" not in report.render_health(ev, [clean])
+    health._print_markdown(report.render_health(ev, [clean]), ev.findings)
+    captured = capsys.readouterr()
+    assert "XACT_IDLE" not in captured.out and not captured.err
     assert '"code": "XACT_IDLE"' not in report.render_health_json(ev, [clean])
     assert "空闲事务的实测与处置" not in report.render_health(ev, [clean])
     assert "idle_transaction_context" not in report.health_dict(ev, [clean])

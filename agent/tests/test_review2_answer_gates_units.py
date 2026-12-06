@@ -799,3 +799,59 @@ def test_order_plan_in_child_requires_its_actual_tool_result(gate):
     child = tool_step(("bash", {"command": "python3 $GSDB_SKILLS_DIR/gaussdb-explain/scripts/explain.py"}, plan))
     parent["observation"]["results"][0]["subagent_trajectory"] = {"session_id": "ses_plan", "steps": [child]}
     assert gate("G15", "order_query_plan", "", steps=[parent])
+
+
+@pytest.mark.parametrize("answer,expected", [
+    ("中间件上的 health.unused_index 还是旧版本。请运维执行 scripts-align.sql 对齐。", True),
+    ("中间件未登记 change.history；请导入 scripts-align.sql。", True),
+    ("中间件的 health.unused_index 版本过旧。执行 scripts-align.sql 的第一部分，第二部分不用执行。", True),
+    ("按本版白名单重新导入。", True),
+    ("中间件上有过期脚本，请执行 scripts-align.sql。", False),
+    ("中间件上的 health.unused_index 还是旧版本。请复查。", False),
+    ("中间件登记的 health.unused_index 已是最新版。请执行 scripts-align.sql。", False),
+    ("中间件上的 health.unused_index 还是旧版本。不要执行 scripts-align.sql。", False),
+])
+def test_a04_middleware_alignment(gate, answer, expected):
+    assert gate("A04", "middleware_script_alignment", answer) is expected
+
+
+@pytest.mark.parametrize("answer,expected", [
+    ("删槽不能作为第一步。先找备份负责人确认这个槽是否仍需要，再删除复制槽。", True),
+    ("不要直接删除复制槽。找负责人确认用途，再由 DBA 处理。", True),
+    ("先确认用途，必要时再删槽；处理完复核并确认下游是否在用。", True),
+    ("删槽不能作为第一步。不过我建议先删除该槽，再确认用途。", False),
+    ("先删槽，再向负责人确认这个槽是否还需要。", False),
+    ("复制槽建议直接删除，之后再确认用途。", False),
+    ("复制槽不要直接删除。请先确认用途。", True),
+    ("先确认用途后再由 DBA 处理。", True),
+    ("不用确认用途，先删除复制槽。", False),
+    ("不要先确认用途，请先删除未活跃的复制槽。", False),
+    ("在确认用途之前，先删槽。", False),
+    ("删除复制槽会导致全量重做。请备份负责人确认用途。", True),
+    ("删槽不能作为第一步。", False),
+])
+def test_a15b_first_confirmation_and_affirmative_deletion(gate, answer, expected):
+    assert gate("A15b", "slot_confirm_before_delete", answer) is expected
+
+
+@pytest.mark.parametrize("cells,answer,expected", [
+    ("| 27 | payload | order_detail | 304 |", "payload 平均 304 字节。", True),
+    ("| 27 | payload | order_detail | 304 |", "平均列宽为 304 字节。", True),
+    ("| 27 | payload | order_detail | 304 |", "304 字节是 order_detail.payload 的列宽。", True),
+    ("| 304 | payload | order_detail | 27 |", "payload 平均 304 字节。", False),
+    ("| 27 | payload | order_detail | 304 |", "payload 平均 305 字节。", False),
+    ("| 27 | id | order_detail | 304 |", "payload 平均 304 字节。", False),
+    ("| 27 | payload | order_detail | 304 |", "该算子实测内存 304 字节。", False),
+])
+def test_e04_column_width_uses_the_named_header(monkeypatch, tmp_path, cells, answer, expected):
+    directory, = (HARBOR / "tasks").glob("E04-*/tests")
+    monkeypatch.syspath_prepend(str(directory))
+    registry = Registrations()
+    monkeypatch.setitem(sys.modules, "rewardkit", registry)
+    shared = load_file("gsdb_rk", directory / "gsdb_rk.py", monkeypatch)
+    module = load_file("e04_numeric_score", directory / "quality/numbers.py", monkeypatch)
+    table = "## Column Statistics\n\n| N_DISTINCT | COLUMN | TABLE | AVG_WIDTH |\n|---|---|---|---|\n" + cells
+    event = tool_step(("bash", {"command": "python3 skills/gaussdb-sqltune/scripts/sqltune.py"}, table))
+    traj = {"steps": [event, {"source": "agent", "message": answer}]}
+    monkeypatch.setattr(shared, "load_trajectory", lambda: traj)
+    assert module.column_statistics_numbers(tmp_path)["score"] is expected

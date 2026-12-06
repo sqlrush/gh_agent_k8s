@@ -281,7 +281,7 @@ def test_only_submitted_actions_and_traced_facts_reach_the_writer(ledger):
     selected = sub.judgment.actions[0]
     assert selected.text == original and selected.kb_conditions == ()
     assert not any((selected.why, selected.verify, selected.risk_reason, selected.owner, selected.target))
-    assert original in positive and original not in excluded
+    assert "动作要点=" + original.rstrip("。") in positive and original not in excluded
     for value in (made_up, act["why"], act["verify"], act["risk_reason"], *act["kb_conditions"]):
         assert value not in positive and value in excluded
     assert all(not note.replacement for note in sub.corrections if note.field.startswith("actions[0]."))
@@ -392,7 +392,7 @@ def test_configuration_values_keep_the_connection_that_sampled_them(ledger, metr
         assert sub.result.ok, sub.result.violations
         _, parts = render_writing_views(sample, sub)
         profile_lines = [line for line in parts[0].splitlines() if "1800" in line]
-        assert len(profile_lines) == 2 and all("建档连接" in line for line in profile_lines)
+        assert len(profile_lines) == 1 and "建档连接" in profile_lines[0]
         assert "业务会话" in "\n".join(parts) and "生效值" in "\n".join(parts)
         assert (direct.summary in parts[0]) == has_session_reading
 
@@ -499,7 +499,7 @@ def test_writing_view_keeps_the_chosen_actor_approval_and_priority_together(ledg
     result = prepare_submission(ledger, raw)
     assert result.result.ok
     _, (facts, instructions) = render_writing_views(ledger, result)
-    assert "执行人=应用侧 ｜ 目标对象=pid=139871 ｜ 审批状态=不需要" in facts
+    assert "执行人=应用侧\n  目标对象=pid=139871\n  审批状态=不需要" in facts
     assert priority in instructions and unused not in instructions
     assert "每项审批只适用于这一动作、执行人和目标" in instructions
 
@@ -510,6 +510,32 @@ def test_writing_separates_idle_duration_and_trend_from_a_point_in_time(ledger):
     _, (_, instructions) = render_writing_views(ledger, selected)
     assert "空闲时长从进入当前状态时算" in instructions
     assert "另有时序样本才判断是否反复发生" in instructions
+
+
+def test_approved_facts_and_public_fallback_have_different_readers(ledger):
+    from common.evidence.public_answer import render_public_answer
+
+    lock = replace(ledger.items[0], objects=("139871", "order-api", "app.orders"), value=1,
+                   summary="阻塞根会话 139871(order-api, state=idle in transaction，事务已持续 24.2s，对象 app.orders)"
+                           " 挡住 1 个等待会话（等待方语句最长已运行 22.2s），等待方 billing-job")
+    coverage = EvidenceItem("E6", "triage.changes", "近 24 小时：DDL 5 项 ｜ 统计/回收更新 2 表 ｜ GUC 参数变化未取数",
+                            metric="observed_changes", category="change")
+    sample = replace(ledger, items=(lock, coverage), eval_window={"begin":"now", "end":"now"},
+                     env_summary="演示库｜openGauss 5.0.3，PG 兼容，主库", query_text="上线后更新为什么卡住？")
+    result = prepare_submission(sample, {"root_causes":[{"candidate_id":lock.id}]})
+    assert result.result.ok
+    full, (facts, writing) = render_writing_views(sample, result)
+    fallback = render_public_answer(result)
+    for value in ("openGauss 5.0.3", "PG 兼容", "主库", "当前采样", "order-api", "139871", "24.2s", "22.2s",
+                  "billing-job", "P0", "P1"):
+        assert value in facts and value in fallback
+    assert all(s in facts for s in ("DDL 5 项", "统计/回收更新 2 表", "GUC 参数变化未取数"))
+    assert all(s in fallback for s in ("5 项 DDL", "2 张表更新了统计信息或做过回收", "尚未取得 GUC 参数变化的记录"))
+    assert "用自己的话讲" in writing and "审批状态=需要且待审批" in facts and "没采到等待方语句" in writing
+    assert "审批通过后" in fallback and "人工" in fallback and "复查" in fallback
+    assert all(text not in fallback for text in (facts, "这项建议仍待审批", "由应用侧人工执行。", " ｜ ", "动作要点="))
+    assert all(text not in facts for text in (sample.env_summary, coverage.summary, fallback, "已被驳回"))
+    assert coverage.summary not in full.split("### 正文禁提", 1)[1]
 
 
 @pytest.mark.parametrize(("asked", "plan_kind", "plan_text", "observed"), [
@@ -553,7 +579,9 @@ def test_action_candidate_uses_current_fields_and_keeps_the_note_separate(ledger
     assert (act.target, act.approval, act.executor) == (expected["target"], expected["approval"], expected["executor"])
     assert act.root_cause_id == "RC1" and act.note == note and act.candidate_id == candidate["candidate_id"]
     for key in ("text", "verify", "risk_reason", "why"):
-        assert getattr(act, key) == expected[key] and expected[key] in positive
+        assert getattr(act, key) == expected[key]
+        for span in expected[key].rstrip("。").split("，"):
+            assert span in positive
     assert "98765" not in positive and "改写的步骤" not in positive and note in audit
     assert prepare_submission(ledger, sub.judgment).judgment.actions == sub.judgment.actions
 

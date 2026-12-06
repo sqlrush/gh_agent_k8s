@@ -4,9 +4,10 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import List
 
-from .assessment import WINDOW_EVIDENCE_GAP, WINDOW_FOLLOWUP
+from .assessment import HISTORY_COVERAGE_SOURCES, WINDOW_EVIDENCE_GAP, WINDOW_FOLLOWUP
 from .candidates import action_candidates
 from .dispatch import branch_command
+from .knowledge import lock_comparisons
 from .pack import TriagePack
 
 MAX_SUMMARY_BYTES = 2048
@@ -20,7 +21,7 @@ def _brief(text, size):
 
 
 def _trim_to_limit(lines: List[str], detail_file: str, max_bytes: int = MAX_SUMMARY_BYTES) -> str:
-    tail = "\n明细文件：%s\n" % detail_file if detail_file else "\n"
+    tail = "\n查明细用 detail --session <本次句柄> --ledger <本次台账>。\n" if detail_file else "\n"
     body = "\n".join(lines).rstrip() + tail
     if len(body.encode("utf-8")) <= max_bytes:
         return body
@@ -40,9 +41,24 @@ def _trim_to_limit(lines: List[str], detail_file: str, max_bytes: int = MAX_SUMM
     return raw[:keep_len].decode("utf-8", errors="ignore").rstrip() + "…" + tail
 
 
+def _lock_sample_line(item):
+    samples = item.waiter_statements
+    sample = next((s for s in samples if s.get("query")), None)
+    if not sample:
+        return "没采到等待方语句" if samples else ""
+    pair = next((r for r in (*item.waiter_pairs, *sample.get("locks", ()))
+                 if r.get("waiter_sessionid") == sample["sessionid"]
+                 and r.get("holder_sessionid") == sample["holder_sessionid"]), {})
+    details = ["等待方会话 " + sample["sessionid"]]
+    if pair.get("locktype"):
+        details.append("锁记录 " + " ".join(str(pair[k]) for k in ("locktype", "lock_object", "locktag") if pair.get(k)))
+    details.append("等待方当前语句 " + _brief(sample["query"], 200))
+    return "，".join(details)
+
+
 def _evidence_lines(pack: TriagePack) -> List[str]:
     if not pack.candidate_causes:
-        sources = ("triage.time_model", "triage.top_sql", "triage.sql_delta", "triage.sql_window_current", "triage.history_coverage")
+        sources = ("triage.time_model", "triage.top_sql", "triage.sql_delta", "triage.sql_window_current", *HISTORY_COVERAGE_SOURCES)
         return ["- [%s] %s" % (ev.id, ev.summary) for ev in pack.evidence
                 if ev.source in sources and ev.confirmed and ev.kind == "measured"]
     lines = []
@@ -56,6 +72,11 @@ def _evidence_lines(pack: TriagePack) -> List[str]:
             if fact["id"] not in shown:
                 lines.append("- [%s] %s" % (fact["id"], fact["summary"]))
                 shown.add(fact["id"])
+    for ev in pack.evidence:
+        if ev.id in shown and ev.metric == "root_waiters":
+            sample = _lock_sample_line(ev)
+            if sample:
+                lines.append("- [%s] %s" % (ev.id, sample))
     return lines
 
 
@@ -105,13 +126,16 @@ def render_triage_summary(pack: TriagePack, *, ledger_path: str = "", max_bytes:
         lines.append("下一步直接 render --judgment=-。")
     else:
         lines.append("停止评估：%s — %s" % (stop.code or "CONTINUE", stop.reason))
-        if stop.code == "STOP_EVIDENCE_INSUFFICIENT" and any(ev.source == "triage.history_coverage" for ev in pack.evidence):
+        if stop.code == "STOP_EVIDENCE_INSUFFICIENT" and any(ev.source in HISTORY_COVERAGE_SOURCES for ev in pack.evidence):
             lines.append("采证到此结束，下一步直接 render --judgment=- 提交下方模板。")
     knowledge = _knowledge_line(pack.kb_hits)
+    choices = action_candidates(pack)
+    if any(c.get("conditional_fallbacks") for c in choices):
+        knowledge += "（另有条件后备候选，提交后交代触发条件和本次审批要求）"
     if knowledge:
         lines.append(knowledge)
     lines.extend(_evidence_lines(pack))
-    for choice in action_candidates(pack):
+    for choice in choices:
         act = choice["action"]
         lines.append("处置 %s（根因 %s）%s" % (choice["candidate_id"], choice["cause_candidate_id"], _brief(act["text"], 165)))
 
@@ -125,12 +149,7 @@ def render_triage_summary(pack: TriagePack, *, ledger_path: str = "", max_bytes:
     return _trim_to_limit(lines, pack.detail_file, max_bytes=max_bytes)
 
 
-def build_judgment_template(pack: TriagePack) -> dict:
-    """生成可直接填写并提交给 `diagnose.py render` 的 StructuredJudgment JSON 模板。
-
-    根据首诊包已落账的实测证据编号(E1..En)、停止规则与本地知识库命中自动预填关键字段，
-    避免模型盲猜字段名导致证据门首次提交退回。
-    """
+def _knowledge_template(pack, groups):
     precs = pack.kb_hits.get("precedents") or []
     rules = pack.kb_hits.get("rules") or []
     kb_tpl: dict = {
@@ -139,6 +158,25 @@ def build_judgment_template(pack: TriagePack) -> dict:
         "precedent_note": "<先核对区分证据后再改precedent_matched为true/false并写理由>" if precs else "知识库无匹配先例",
         "adopted_rule_ids": [str(r.get("id")) for r in rules if r.get("id")],
     }
+    direct = {eid for group in groups for eid in group["confirm_check"]["chain_closed_ids"]}
+    samples = [item for item in pack.evidence if item.id in direct]
+    comparisons = lock_comparisons(samples, precs, pack)
+    if comparisons and kb_tpl["precedent_id"] in {c["case_id"] for c in comparisons}:
+        from ..evidence import kb_policy
+
+        observed = comparisons[0]["observed"]
+        kb_tpl.update(precedent_matched=False, precedent_note="", not_adopted_reason=observed,
+                      rejected_precedent_evidence_ids=list(dict.fromkeys(c["evidence_id"] for c in comparisons)),
+                      adopted_rule_ids=[r["id"] for r in rules if r.get("id")
+                                        and not kb_policy._refuted(r, samples, observed, samples)])
+    return kb_tpl
+
+
+def build_judgment_template(pack: TriagePack) -> dict:
+    """生成可直接提交的判断模板，采用首诊记录的实测证据编号、停止规则与知识库命中。"""
+    groups = pack.candidate_causes
+    kb_tpl = _knowledge_template(pack, groups if pack.stop_decision.code not in (
+        "STOP_DB_NORMAL", "STOP_EVIDENCE_INSUFFICIENT") else ())
     if pack.stop_decision.code == "STOP_DB_NORMAL":
         facts = [ev.summary for ev in pack.evidence if ev.source in ("triage.time_model", "triage.top_sql", "triage.sql_window_current")
                  and ev.kind == "measured" and ev.confirmed]
@@ -146,12 +184,12 @@ def build_judgment_template(pack: TriagePack) -> dict:
             "summary": "在本次采样范围内未发现数据库侧瓶颈", "key_metrics": facts,
             "handoff_direction": "",
         }}
-    groups = pack.candidate_causes
     if not groups or pack.stop_decision.code == "STOP_EVIDENCE_INSUFFICIENT":
-        coverage = next((ev for ev in pack.evidence if ev.source == "triage.history_coverage"), None)
+        coverage = next((ev for source in HISTORY_COVERAGE_SOURCES for ev in pack.evidence if ev.source == source), None)
         if coverage:
+            missing = "gs_asp 落表样本未覆盖所问时段" if coverage.source == "triage.lock_history_coverage" else WINDOW_EVIDENCE_GAP
             return {"status": "inconclusive", "kb_adoption": kb_tpl, "inconclusive": {
-                "confirmed_so_far": coverage.summary.split("。")[0], "missing_evidence": WINDOW_EVIDENCE_GAP,
+                "confirmed_so_far": coverage.summary.split("。")[0], "missing_evidence": missing,
                 "next_step": WINDOW_FOLLOWUP,
             }}
         known = next((ev.summary for source in ("triage.sql_window_current", "triage.time_model")
@@ -186,15 +224,16 @@ def render_judgment_template(pack: TriagePack, ledger_path: str = "", *, compact
     if compact:
         kb = tpl["kb_adoption"]
         compact_tpl = {"status": tpl["status"]}
-        if any(ev.source == "triage.history_coverage" for ev in pack.evidence):
+        if tpl["status"] == "inconclusive" and any(ev.source in HISTORY_COVERAGE_SOURCES for ev in pack.evidence):
             compact_tpl["inconclusive"] = tpl["inconclusive"]
         if tpl["status"] == "confirmed":
             compact_tpl["root_causes"] = [
                 {"candidate_id": root["evidence_ids"][0], "db_mechanism": root["db_mechanism"]} for root in tpl["root_causes"]]
             compact_tpl["actions"] = tpl["actions"]
         if kb["precedent_id"] or kb["adopted_rule_ids"]:
-            compact_tpl["kb_adoption"] = ({**kb, "precedent_note": "<写实测同异>"} if kb["precedent_id"]
-                                          else {"adopted_rule_ids": kb["adopted_rule_ids"]})
+            compact_tpl["kb_adoption"] = (kb if kb.get("rejected_precedent_evidence_ids") else
+                                          {**kb, "precedent_note": "<写实测同异>"} if kb["precedent_id"] else
+                                          {"adopted_rule_ids": kb["adopted_rule_ids"]})
         tpl = compact_tpl
     tpl_json = _json.dumps(tpl, ensure_ascii=False, separators=(",", ":"))
     led_arg = ledger_path or "<台账>"

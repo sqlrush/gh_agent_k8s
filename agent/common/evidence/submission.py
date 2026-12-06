@@ -217,6 +217,37 @@ def _resolve_actions(j, ledger, records, pool, changes, errors, context):
     return resolved
 
 
+def _link_case_evidence(j, ledger, catalog, changes):
+    """已选根因带有直接区分记录时，补上反证引用；明示的其他证据和知识编号仍须逐项过门。"""
+    from ..triage.knowledge import lock_comparisons
+
+    kb = j.kb_adoption
+    roots = j.confirmed_root_causes()
+    if (j.status != "confirmed" or len(roots) != 1 or not roots[0].candidate_id
+            or kb.rejected_precedent_evidence_ids or kb.adopted_precedent_ids
+            or any(not a.candidate_id or a.kind != "应用侧处理" or a.note for a in j.actions)):
+        return j
+    measured = grounding.entries(roots[0].confirm_check.chain_closed_ids, ledger)
+    matches = lock_comparisons(measured, ledger.kb_hits.get("precedents", ()), ledger, catalog)
+    if not matches:
+        return j
+    source = kb_policy.canonical_id(kb.precedent_id, ledger, catalog, "precedents") if kb.precedent_id else ""
+    if kb.precedent_id and source not in {m["case_id"] for m in matches}:
+        return j
+    ids = tuple(dict.fromkeys(m["evidence_id"] for m in matches))
+    reason = matches[0]["observed"]
+    rules = set()
+    for rid in kb.adopted_rule_ids:
+        entry, hit = kb_policy.resolve_reference(rid, ledger, catalog, "rules")
+        row = kb_policy._source(hit or {"id": entry.id}, catalog) if entry or hit else {}
+        if row and kb_policy._refuted(row, measured, reason, measured):
+            rules.add(rid)
+    linked = replace(kb, precedent_matched=False, precedent_note="", not_adopted_reason=reason,
+                     rejected_precedent_evidence_ids=ids, adopted_rule_ids=tuple(r for r in kb.adopted_rule_ids if r not in rules))
+    changes.append(_note("kb_adoption", kb.to_dict(), linked.to_dict(), "采用所选阻塞源的实测状态对照先例", ids))
+    return replace(j, kb_adoption=linked)
+
+
 def _safety(j):
     """原提交中的操作要素一并核验，不能通过替换正文后绕过红线。"""
     for i, act in enumerate(j.actions):
@@ -334,6 +365,7 @@ def prepare_submission(ledger, raw, *, env_profile=None, catalog=None, initial_c
     records = [x for x in data.get("actions") or () if isinstance(x, Mapping)]
     context = dict(env_profile=env_profile, catalog=catalog)
     j = _resolve_actions(j, ledger, records, pool, changes, errors, context)
+    j = _link_case_evidence(j, ledger, catalog, changes)
     original = validate(ledger, j, **context)
     current = _remove_future_handoffs(j, original, changes)
     if current != j:

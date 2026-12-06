@@ -195,6 +195,24 @@ def _nothing_collected(m) -> str:
     return out + wdr_degrade.NOTHING_COLLECTED + "\n\n" + wdr_degrade.block(m.unavailable_text)
 
 
+def emit_overview(m) -> str:
+    """用核对过的发现成文。全景表、校验回执和本地路径留在工具侧。"""
+    if m.nothing_collected:
+        return _nothing_collected(m)
+    w = m.window
+    paragraphs = [f"# WDR 报告\n\n快照 {w.begin_id}（{w.begin_ts}）至 {w.end_id}（{w.end_ts}），"
+                  f"时长 {minutes_text(w.duration_min)}。窗口总体状态为{m.overall.label()}。"]
+    if m.summary and not (m.unanchored or m.unverified):
+        paragraphs.append(m.summary)
+    for f in m.findings:
+        paragraphs.extend([f.root_cause or f.evidence_line, *f.kb_lines, *f.suggestions])
+    if m.missing:
+        paragraphs.append("以下指标越过阈值，原因尚待核实：" + "、".join(m.missing) + "。")
+    if m.unavailable_text:
+        paragraphs.append(m.unavailable_text)
+    return "\n\n".join(paragraphs) + "\n"
+
+
 def emit_markdown(m, *, compact_appendix: bool = False, appendix_dir=None) -> str:
     if getattr(m, "nothing_collected", False):
         return _nothing_collected(m)

@@ -4,7 +4,7 @@
 
 | 用户现象 / 主等待类 | 唯一主下钻方向 |
 |---|---|
-| 交易超时、整体变慢、锁等待 | `gaussdb-diagnose triage` → 锁链与阻塞根会话 `confirm --pid`（历史用 `gaussdb-lockwait --from/--to`） |
+| 交易超时、整体变慢、锁等待 | 首诊已给出锁链和证据组，直接提交判断。考虑强制断开且缺回滚风险采样时才用 `confirm --pid`（历史用 `gaussdb-lockwait --from/--to`） |
 | 死锁 | 查日志明细 `gaussdb-logparse` 或 `gaussdb-lockwait --deadlock-log -`（缺日志向用户索取时段片段） |
 | CPU 高 / 某条 SQL 慢 | 业务 Top SQL 增量 / 计划跳变 → `gaussdb-sqltune` 或 `gaussdb-explain` |
 | IO 高、临时文件落盘 | 落盘元凶 SQL → `gaussdb-sqltune` / WDR；必要时查表膨胀 `gaussdb-vacuum` |

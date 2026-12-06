@@ -13,7 +13,6 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from .. import action_risk, config as gconfig
 from .. import timeline as tl
 from ..env_profile.parsers import build_summary_line
-from ..lockmodes import LOCK_MODES, conflicts
 from ..grmp.safe_call import SafeResult, collect_stale_findings, format_unavailable, safe_run
 from ..kb import env_weight as kbenv
 from ..kb import query as kbquery
@@ -24,6 +23,7 @@ from . import changes as tchanges
 from . import dispatch as tdispatch
 from . import sql_delta as tsql
 from . import time_model as tmodel
+from .lock_chain import LockChainSummary, analyze_lock_chain, lock_evidence_fields
 
 ENV_TRIAGE_CONCURRENCY = "GSDB_TRIAGE_CONCURRENCY"
 DEFAULT_CONCURRENCY = 3
@@ -48,10 +48,12 @@ class TriageEvidence:
     kind: str = "measured"
     ts: str = ""
     waiter_pairs: Tuple[Dict[str, str], ...] = ()
+    waiter_statements: Tuple[Dict[str, Any], ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             **({"waiter_pairs": list(self.waiter_pairs)} if self.waiter_pairs else {}),
+            **({"waiter_statements": list(self.waiter_statements)} if self.waiter_statements else {}),
             "id": self.id,
             "source": self.source,
             "kind": self.kind,
@@ -64,25 +66,6 @@ class TriageEvidence:
             "objects": list(self.objects),
             "confirmed": self.confirmed,
             "ts": self.ts,
-        }
-
-
-@dataclass(frozen=True)
-class LockChainSummary:
-    """阻塞链上溯与死锁环检测摘要。"""
-    edge_count: int = 0
-    root_sessions: Tuple[Dict[str, Any], ...] = ()
-    total_waiters: int = 0
-    has_cycle: bool = False
-    long_xact_count: int = 0
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "edge_count": self.edge_count,
-            "root_sessions": list(self.root_sessions),
-            "total_waiters": self.total_waiters,
-            "has_cycle": self.has_cycle,
-            "long_xact_count": self.long_xact_count,
         }
 
 
@@ -149,172 +132,6 @@ def triage_concurrency(env: Optional[Mapping[str, str]] = None) -> int:
     except ValueError:
         return DEFAULT_CONCURRENCY
     return max(1, min(val, MAX_CONCURRENCY))
-
-
-def _lock_identifier(raw):
-    value = str(raw or "").strip()
-    return value if value.isascii() and value.isdecimal() and int(value) > 0 else ""
-
-
-def _attach_waiter_pairs(locks, chain_rows, pair_rows):
-    holders = {}
-    pid_sessions = {}
-    for row in pair_rows:
-        for role in ("holder", "waiter"):
-            pid = _lock_identifier(row.get(role + "_pid"))
-            pid_sessions.setdefault(pid, set()).add(_lock_identifier(row.get(role + "_sessionid")))
-    for row in chain_rows:
-        waiter, holder = _lock_identifier(row.get("sessionid")), _lock_identifier(row.get("block_sessionid"))
-        if waiter and holder and waiter != holder:
-            holders.setdefault(waiter, set()).add(holder)
-    pairs = {}
-    for row in pair_rows:
-        waiter = _lock_identifier(row.get("waiter_sessionid"))
-        holder = _lock_identifier(row.get("holder_sessionid"))
-        if not holder or holders.get(waiter) != {holder}:
-            continue
-        hm, wm = row.get("holder_mode"), row.get("waiter_mode")
-        if hm not in LOCK_MODES or wm not in LOCK_MODES or not conflicts(hm, wm):
-            continue
-        pair = {key: str(row.get(key) or "").strip() for key in (
-            "holder_mode", "waiter_mode", "waiter_app", "locktype", "lock_object")}
-        pid = _lock_identifier(row.get("waiter_pid"))
-        pair.update(holder_sessionid=holder, holder_pid=_lock_identifier(row.get("holder_pid")),
-                    waiter_sessionid=waiter, waiter_pid=pid if pid_sessions[pid] == {waiter} else "")
-        if pair not in pairs.setdefault(holder, []):
-            pairs[holder].append(pair)
-    roots = []
-    for root in locks.root_sessions:
-        direct = tuple(p for p in pairs.get(root["sessionid"], ()) if p["holder_pid"] == root["pid"])
-        roots.append({**root, "waiter_pairs": direct} if direct else root)
-    return replace(locks, root_sessions=tuple(roots))
-
-
-def analyze_lock_chain(
-    chain_rows: Sequence[Mapping[str, Any]],
-    long_xact_rows: Sequence[Mapping[str, Any]] = (),
-    pair_rows: Sequence[Mapping[str, Any]] = (),
-) -> LockChainSummary:
-    """纯函数上溯阻塞边(sessionid -> block_sessionid):找唯一根会话、统计下游等待者并检测死锁环。"""
-    edges: Dict[str, str] = {}
-    for r in chain_rows:
-        w = str(r.get("sessionid") or "").strip()
-        b = str(r.get("block_sessionid") or "").strip()
-        if not w or not b or w == b:
-            continue
-        edges[w] = b
-
-    xact_by_sid: Dict[str, Mapping[str, Any]] = {}
-    for r in long_xact_rows:
-        for k in ("sessionid", "pid"):
-            val = str(r.get(k) or "").strip()
-            if val:
-                xact_by_sid[val] = r
-
-    pair_by_holder: Dict[str, Dict[str, Any]] = {}
-    for r in pair_rows:
-        keys = [str(r.get(k) or "").strip() for k in ("holder_sessionid", "holder_pid")]
-        keys = [k for k in keys if k and k != "0"]
-        if not keys:
-            continue
-        wait_s = 0.0
-        try:
-            if r.get("waiter_wait_s") not in (None, ""):
-                wait_s = float(str(r.get("waiter_wait_s")).strip())
-        except (TypeError, ValueError):
-            wait_s = 0.0
-        h_age = 0.0
-        try:
-            if r.get("holder_xact_age_s") not in (None, ""):
-                h_age = float(str(r.get("holder_xact_age_s")).strip())
-        except (TypeError, ValueError):
-            h_age = 0.0
-        for hk in keys:
-            cur = pair_by_holder.setdefault(hk, {
-                "holder_pid": str(r.get("holder_pid") or hk),
-                "holder_app": str(r.get("holder_app") or "").strip(),
-                "holder_state": str(r.get("holder_state") or "").strip(),
-                "holder_xact_age_s": h_age,
-                "holder_query": str(r.get("holder_query") or "").strip(),
-                "lock_object": str(r.get("lock_object") or "").strip(),
-                "max_wait_s": wait_s,
-                "waiter_apps": [], "waiter_query": str(r.get("waiter_query") or "").strip(),
-            })
-            if not cur["holder_app"] and r.get("holder_app"):
-                cur["holder_app"] = str(r.get("holder_app")).strip()
-            if not cur["holder_state"] and r.get("holder_state"):
-                cur["holder_state"] = str(r.get("holder_state")).strip()
-            if h_age > cur["holder_xact_age_s"]:
-                cur["holder_xact_age_s"] = h_age
-            if not cur["holder_query"] and r.get("holder_query"):
-                cur["holder_query"] = str(r.get("holder_query")).strip()
-            if not cur["lock_object"] and r.get("lock_object"):
-                cur["lock_object"] = str(r.get("lock_object")).strip()
-            if wait_s > cur["max_wait_s"]:
-                cur["max_wait_s"] = wait_s
-            waiter_id = str(r.get("waiter_sessionid") or r.get("waiter_pid") or "").strip()
-            if waiter_id:
-                cur.setdefault("waiter_waits", {})[waiter_id] = max(
-                    cur.setdefault("waiter_waits", {}).get(waiter_id, 0.0), wait_s
-                )
-            wapp = str(r.get("waiter_app") or "").strip()
-            if wapp and wapp not in cur["waiter_apps"]:
-                cur["waiter_apps"].append(wapp)
-
-    has_cycle = False
-    roots_waiters: Dict[str, int] = {}
-    for waiter in edges:
-        cur = waiter
-        seen = {cur}
-        while cur in edges:
-            nxt = edges[cur]
-            if nxt in seen:
-                has_cycle = True
-                break
-            seen.add(nxt)
-            cur = nxt
-        else:
-            roots_waiters[cur] = roots_waiters.get(cur, 0) + 1
-
-    roots: List[Dict[str, Any]] = []
-    for root_id, wcnt in sorted(roots_waiters.items(), key=lambda kv: (-kv[1], kv[0])):
-        info = xact_by_sid.get(root_id, {})
-        pinfo = pair_by_holder.get(root_id, {})
-        xage = 0.0
-        try:
-            if info.get("xact_age_s") not in (None, ""):
-                xage = float(str(info.get("xact_age_s")).strip())
-        except (TypeError, ValueError):
-            xage = 0.0
-        if pinfo.get("holder_xact_age_s", 0.0) > xage:
-            xage = float(pinfo["holder_xact_age_s"])
-        qtext = str(info.get("query") or pinfo.get("holder_query") or "").strip()
-        objs = _extract_sql_objects(qtext) or _extract_sql_objects(pinfo.get("waiter_query") or "")
-        lock_obj = str(pinfo.get("lock_object") or "").strip() or (objs[0] if objs else "")
-        raw_xstart = str(info.get("xact_start") or "").strip()
-        waiter_waits = pinfo.get("waiter_waits") or {}
-        sum_wait_s = round(sum(waiter_waits.values()), 1) if waiter_waits else round(float(pinfo.get("max_wait_s") or 0.0), 1)
-        roots.append({
-            "sessionid": root_id,
-            "pid": str(info.get("pid") or pinfo.get("holder_pid") or root_id),
-            "app_name": str(info.get("application_name") or info.get("app_name") or pinfo.get("holder_app") or ""),
-            "state": str(info.get("state") or pinfo.get("holder_state") or ""),
-            "xact_start": raw_xstart,
-            "xact_age_s": round(xage, 1),
-            "max_wait_s": round(float(pinfo.get("max_wait_s") or 0.0), 1),
-            "sum_wait_s": sum_wait_s,
-            "waiter_apps": list(pinfo.get("waiter_apps") or []),
-            "lock_object": lock_obj,
-            "query": qtext[:240],
-            "waiters": wcnt,
-        })
-    return LockChainSummary(
-        edge_count=len(edges),
-        root_sessions=tuple(roots),
-        total_waiters=len(edges),
-        has_cycle=has_cycle,
-        long_xact_count=len(long_xact_rows),
-    )
 
 
 def _kb_hits_from_result(res: kbquery.QueryResult, kb_dir=None) -> Dict[str, List[Dict[str, Any]]]:
@@ -393,17 +210,8 @@ def _build_evidence(
         TriageEvidence(id="E%d" % (len(items) + 1), source=source, category=category, summary=summary, ts=kw.pop("ts", sampled_at), **kw)
     )
     tmodel.add_evidence(add, tm)
-    for r0 in locks.root_sessions:
-        age_txt = ("，事务已持续 %.1fs" % float(r0["xact_age_s"])) if float(r0.get("xact_age_s") or 0.0) > 0 else ""
-        wait_txt = ("（等待方语句最长已运行 %.1fs）" % float(r0["max_wait_s"])) if float(r0.get("max_wait_s") or 0.0) > 0 else ""
-        obj_txt = ("，对象 %s" % r0["lock_object"]) if r0.get("lock_object") else ""
-        add("triage.lock_chain", "lock",
-            "阻塞根会话 %s(%s, state=%s%s%s) 挡住 %d 个等待会话%s%s%s"
-            % (r0["pid"], r0["app_name"] or "-", r0["state"] or "-", age_txt, obj_txt, r0["waiters"], wait_txt,
-               "，等待方 " + "、".join(r0["waiter_apps"]) if r0.get("waiter_apps") else "",
-               "，持锁方语句 " + r0["query"] if r0.get("query") else ""),
-            metric="root_waiters", value=r0["waiters"], contribution_pct=None, waiter_pairs=r0.get("waiter_pairs", ()),
-            objects=tuple(dict.fromkeys(x for x in (str(r0["pid"]), r0["app_name"] or "lock", r0.get("lock_object") or "", str(r0["sessionid"])) if x)))
+    for root in locks.root_sessions:
+        add("triage.lock_chain", "lock", **lock_evidence_fields(root))
     if locks.has_cycle:
         add("triage.lock_chain", "lock", "阻塞链检测到环形等待(死锁环),涉及 %d 条阻塞边" % locks.edge_count,
             metric="lock_cycle", value=locks.edge_count, objects=("deadlock",))
@@ -415,10 +223,10 @@ def _build_evidence(
     return tuple(items)
 
 
-def _sample_sessions(runner, locks, tm, deadline, skipped):
+def _sample_sessions(runner, deadline, skipped):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return tm, None
+        return None
     sample, errors = _run_triage_tasks(
         {"snapshot": lambda: safe_run(runner, "emergency.snapshot_capture", {"limit": 200})},
         workers=1, timeout_s=remaining)
@@ -427,13 +235,17 @@ def _sample_sessions(runner, locks, tm, deadline, skipped):
     if not result or not result.ok:
         if result:
             skipped.extend(format_unavailable([result]))
-        return tm, None
-    active, waiting = tmodel.snapshot_lock_counts(result.rows, 200)
+        return None
+    return result.rows
+
+
+def _realtime_lock_model(locks, tm, sessions):
+    active, waiting = tmodel.snapshot_lock_counts(sessions, 200)
     share = None
     matched_root = ""
     if active and len(locks.root_sessions) == 1:
         root_id = str(locks.root_sessions[0]["sessionid"])
-        _, matching = tmodel.snapshot_lock_counts(result.rows, 200, root=root_id)
+        _, matching = tmodel.snapshot_lock_counts(sessions, 200, root=root_id)
         share = 100 * matching / active if matching is not None else None
         if matching and matching == waiting:
             matched_root = root_id
@@ -482,7 +294,7 @@ def _collect_lock_risk(runner, root, deadline, eid, skipped):
         held, written, waiting, age = (int(row[k]) for k in ("held_locks", "write_locks", "direct_waiters", "xact_sec"))
     except (KeyError, ValueError, TypeError, OverflowError):
         return ()
-    if not (0 <= written <= held and waiting > 0 and age + 1 >= root["xact_age_s"]):
+    if not (0 <= written <= held and waiting > 0 and age + 1 >= (root["xact_age_s"] or 0)):
         return ()
     card = action_risk.assess_terminate_session(row)
     fields = ("pid", "sessionid", "usename", "app_name", "state", "xact_sec", "held_locks", "write_locks", "direct_waiters", "used_mem_mb")
@@ -678,15 +490,16 @@ def _collect_observations(runner, request, raw, skipped, env_profile, kb_dir, de
     db_tz = str(getattr(getattr(env_profile, "version_layer", None), "db_timezone", "") or "")
     changes, stale = _change_report_and_stale(raw, skipped, db_tz)
     chain, pairs = rows("lockwait.chain"), rows("lockwait.pairs")
-    locks = _attach_waiter_pairs(analyze_lock_chain(chain, rows("health.long_xact"), pairs), chain, pairs)
+    sessions = _sample_sessions(runner, deadline, skipped) if not request.has_snap and not request.begin_time else None
+    locks = analyze_lock_chain(chain, rows("health.long_xact"), pairs, sessions or ())
     snapshots = rows("env.wdr_load_series")
     model = tmodel.analyze_time_model(
         rows("waitevent.instance_time"), rows("waitevent.events"), snapshots,
         window_seconds=window_seconds, baseline_db_ms_per_s=_baseline_db_rate(env_profile),
     )
     root_share = None
-    if not request.has_snap and not request.begin_time:
-        model, root_share = _sample_sessions(runner, locks, model, deadline, skipped)
+    if sessions is not None:
+        model, root_share = _realtime_lock_model(locks, model, sessions)
     sqls = tsql.analyze_sql_deltas(
         rows("diag.sql_baseline_compare"), rows("diag.sql_plan_drift"), rows("topsql.top_sql"),
     )
@@ -697,6 +510,7 @@ def _collect_observations(runner, request, raw, skipped, env_profile, kb_dir, de
         time_model=model, locks=locks, sqls=sqls, changes=changes, reliability=reliability,
         kb_hits=kb_hits, root_share=root_share, snapshots=snapshots, skipped=skipped, stale_findings=stale,
         history_gap=assessment.history_gap(raw, request) if not rows("diag.sql_plan_drift") else "",
+        lock_history_gap=assessment.lock_history_gap(raw, request),
         live_queries_ok=all(isinstance(raw.get(key), SafeResult) and raw[key].ok
                             for key in ("lockwait.chain", "topsql.top_sql")),
     )
@@ -708,6 +522,11 @@ def _finish_triage(runner, request, obs, *, instance_key, env_summary, env_profi
     evidence = _build_evidence(obs.time_model, obs.locks, obs.sqls, obs.changes, observed_at, env_profile)
     if obs.history_gap:
         evidence = (TriageEvidence("E1", "triage.history_coverage", "environment", obs.history_gap),)
+    if obs.lock_history_gap:
+        # 简短的未确证提交只展示前几条实测，所问锁链的覆盖边界优先，已有证据编号照旧。
+        coverage = TriageEvidence("E%d" % (len(evidence) + 1), "triage.lock_history_coverage",
+                                  "environment", obs.lock_history_gap)
+        evidence = (coverage, *evidence)
     events = assessment.timeline_events(obs)
     eval_window = request.eval_window()
     elapsed_s = time.monotonic() - started_mono

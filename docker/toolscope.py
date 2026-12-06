@@ -389,7 +389,20 @@ def _shell_result(parts, final, tail, classify):
         elif args and args[0].startswith("--session="):
             args = args[1:]
         if not parts and final[:len(target)] == target and args[:1] in (["render"], ["triage"]):
-            return "diagnose-" + args[0]
+            kind = "diagnose-" + args[0]
+            if args[0] == "render":
+                for index in range(len(args) - 1, 0, -1):
+                    if args[index].startswith("--ledger="):
+                        return kind + "\n" + args[index].partition("=")[2]
+                    if args[index] == "--ledger" and index + 1 < len(args):
+                        return kind + "\n" + args[index + 1]
+            return kind
+        if not parts and final[:len(target)] == target and args[:1] == ["emergency"] and not tail:
+            # 仅返回同一已校验入口与参数的首诊形式；调用方附原题后仍要走常规权限检查。
+            prefix = final[len(target):len(final) - len(args)]
+            return "diagnose-emergency\n" + shlex.join([
+                "python3", target[-1], *prefix, "triage", *args[1:], "--query-stdin",
+            ])
         return ""
     return " ".join([*parts, shlex.join(final)]) + tail
 

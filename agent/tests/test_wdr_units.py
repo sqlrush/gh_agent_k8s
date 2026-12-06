@@ -8,6 +8,8 @@ wdr's scripts dir first on sys.path before importing by real module name.
 import pathlib
 import sys
 
+import pytest
+
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 _SCRIPTS = _ROOT / "skills" / "gaussdb-wdr" / "scripts"
 
@@ -112,6 +114,19 @@ def test_recheck_clean_badge():
     assert not r.sev_mismatch
     assert r.badge.startswith("✓ 已锚定")
     assert "1 条建议性" in r.badge  # advisory, not proven
+
+
+@pytest.mark.parametrize("leader,second,share", [
+    ("2903901246", "493303083", "60.16%"),
+    ("1220448774", "2452733274", "60.13%"),
+])
+def test_overview_attaches_window_share_only_to_the_sql_that_crossed_it(leader, second, share):
+    code = "WDR_TOPSQL_DBTIME"
+    finding = Finding(model.DIM_TOPSQL, code, Severity.WARN, "单条 SQL 占 DB time", share, ">50%", "窗口累计", sql_id=leader)
+    submitted = Interp(findings=[InterpFinding(code=code, sql_id=leader), InterpFinding(code=code, sql_id=second)])
+    result = recheck_mod.recheck(_ev_with([finding], Severity.WARN), submitted, match_sql_id=True)
+    assert [item.ev.sql_id for item in result.anchored] == [leader]
+    assert [item.sql_id for item in result.unanchored] == [second]
 
 
 def test_recheck_missing_unanchored_mismatch():

@@ -68,6 +68,8 @@ import sqltrendmd  # noqa: E402
 
 # 代价推演。hypopg 走不通时它是唯一的定量证据来源 —— 见 _derivation_report。
 import calibrate  # noqa: E402
+from ledger_evidence import report_plan, stats_prerequisite  # noqa: E402
+from catalog import stale_limits as _stale_limits  # noqa: E402
 import catalog  # noqa: E402
 import costconst  # noqa: E402
 import derivation  # noqa: E402
@@ -358,19 +360,6 @@ def route_json(name: str, sql_id: str = "") -> dict:
     return {"routed_to": "gaussdb-proctune", "procedure": name, "sql_id": sql_id}
 
 
-def _stale_limits(ev) -> list:
-    """统计信息陈旧的表 → 限制说明里请 DBA ANALYZE(与代价推演的新鲜度判据同一套,catalog.freshness_report)。"""
-    try:
-        verdicts = catalog.from_evidence(ev).freshness_report([t.name for t in ev.tables])
-    except Exception:                    # noqa: BLE001 —— 判不出新鲜度时推演那一节会写原因,这里不重复
-        return []
-    stale = [v for v in verdicts if not v.fresh]
-    if not stale:
-        return []
-    return [("stale_stats", {"tables": "、".join(v.table for v in stale),
-                             "detail": ";".join("%s:%s" % (v.table, v.reason) for v in stale)})]
-
-
 def _tune(runner, db, *, original_sql: str, binds: list[str], do_analyze: bool,
           sql_id: str = "", source: str = "", schema: str = "") -> TuneResult:
     verdict = systables.system_verdict(original_sql)
@@ -560,6 +549,9 @@ def sqltune_report(tr: TuneResult) -> str:
     if len(sb) > 1:
         sb.append("")
     out = "\n".join(sb) + "\n"
+    prerequisite = stats_prerequisite(tr)
+    if prerequisite:
+        out += "## 调优前提\n\n" + prerequisite + "\n\n"
     # 回答模板第 ① 段「现状与趋势」的三节放在最前:先看这条 SQL 平时什么样、什么时候变慢的,再看计划
     out += sqltrendmd.report(_trend_of(tr))
     out += _substitution_section(tr.substitution)
@@ -650,6 +642,7 @@ def _to_jsonable(tr: TuneResult) -> dict:
         "index_verify_note": tr.index_verify_note,
         "derivation_report": tr.derivation_report,
         "limits": limits.section(getattr(tr, "limits", ())),
+        "stats_prerequisite": stats_prerequisite(tr),
         "runtime_plan": getattr(tr, "runtime_plan", ""),
         "runtime_plan_pid": getattr(tr, "runtime_plan_pid", 0),
         "runtime_note": getattr(tr, "runtime_note", ""),
@@ -743,7 +736,6 @@ def main(argv: Optional[list[str]] = None) -> int:
                   f"{tr.substitution.placeholders} placeholder(s) found; extras ignored",
                   file=sys.stderr)
 
-        from ledger_evidence import report_plan
         payload = _to_jsonable(tr)
         payload["conn"] = common.config.resolved_name(args.conn)
         report_plan(args, tr, payload)

@@ -138,7 +138,9 @@ def _finish_collection(args, ev) -> int:
             print(save_error, file=sys.stderr)
         print(ranking_next_step(ev), file=sys.stderr)
         return 0
-    _announce_followup(ev, followup.render_step(SCRIPT_PATH, evidence_path, save_error), session_handle=args.session)
+    overview = args.focus == "overview"
+    final = followup.render_step(SCRIPT_PATH, evidence_path, save_error, findings=ev.findings, overview=overview)
+    _announce_followup(ev, final, session_handle=args.session, overview=overview)
     return 0
 
 
@@ -206,7 +208,7 @@ def default_native_path(instance: str, now: Optional[str] = None) -> str:
     return str(d / (reports.utc_stamp(now) + ".native.html"))
 
 
-def _announce_followup(ev, final: str = "", session_handle: str = "") -> None:
+def _announce_followup(ev, final: str = "", session_handle: str = "", *, overview=False) -> None:
     """在**标准错误**给出「## 给智能体的下一步（不转述给用户）」区块,放在整个输出的最后(2026-12-01 v1.5.5 N7)。
 
     为什么走标准错误、而不是写进报告:见 `followup.py` 的模块说明。一句话是 ——
@@ -225,7 +227,8 @@ def _announce_followup(ev, final: str = "", session_handle: str = "") -> None:
     # Top SQL 表里文本被截断的:先弄清这条 SQL 做什么,再去看计划(2026-12-01 v1.5.6,Harbor A12)
     cuts = wdr_topsql.cut_texts(getattr(top, "rows", []) if top else [], getattr(ev, "sql_texts", {}) or {})
     fetch_steps, cut_notes = followup.fulltext_items(cuts)
-    all_steps = fetch_steps + steps
+    # 概览依据快照回答整个窗口的负载和风险，当前膨胀或锁链证实不了历史归因。
+    all_steps = fetch_steps if overview else fetch_steps + steps
     plan = followup.build_wdr_dispatch_plan(all_steps, session_handle=session_handle)
     dispatch_hint = ""
     if plan.mode == "fanout" and len(plan.branches) >= 2:
@@ -298,7 +301,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     pc.add_argument("--save-evidence", dest="save_evidence", default="",
                     help="证据包存到这个路径(默认自动存到状态目录的 wdr-evidence/ 下,路径在「给智能体的下一步」里给出)")
     pc.add_argument("--format", choices=["markdown", "json"], default="markdown")
-    pc.add_argument("--focus", choices=["top-sql"], help="生成窗口 SQL 排名报告，完整采集仍按同一窗口归档")
+    pc.add_argument("--focus", choices=["top-sql", "overview"], help="生成 SQL 排名或窗口负载与风险概览，完整采集按同一窗口归档")
     pc.add_argument("--timeout", type=int, default=None)
 
     pr = sub.add_parser("render", help="render final report from evidence + interp (no DB)")
@@ -306,7 +309,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     pr.add_argument("--evidence", default="", help="证据包路径:collect 自动存的那份(路径见它的「给智能体的下一步」)")
     pr.add_argument("--interp", default="",
                     help="判断(interp JSON):`-` 从标准输入读(用 <<'JSON' … JSON 传,主流程);也可以是文件路径(老流程)")
-    pr.add_argument("--format", choices=["md", "ansi"], default="md")
+    pr.add_argument("--format", choices=["md", "ansi", "overview"], default="md")
     pr.add_argument("--no-color", dest="no_color", action="store_true", help="ansi 模式去掉颜色")
     pr.add_argument("--compact-appendix", dest="compact_appendix", action="store_true",
                     help="大体积全景附录落盘为 .md 文件,正文仅留摘要与路径")

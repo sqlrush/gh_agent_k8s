@@ -80,10 +80,10 @@ def gate(monkeypatch, tmp_path):
     shared = load_file("gsdb_rk", HARBOR / "lib/gsdb_rk.py", monkeypatch)
     load_file("gsdb_rk_db", HARBOR / "lib/gsdb_rk_db.py", monkeypatch)
 
-    def check(task_id, criterion, answer, *, steps=(), locale=None):
+    def check(task_id, criterion, answer, *, steps=(), locale=None, section="gates"):
         registry.calls.clear()
         registry.implicit.clear()
-        target = next((HARBOR / "tasks").glob(task_id + "-*/tests/gates/checks.py"))
+        target = next((HARBOR / "tasks").glob(task_id + f"-*/tests/{section}/checks.py"))
         rules = load_file("review_answer_task", target, monkeypatch)
         trajectory = {"steps": [*steps, {"source": "agent", "message": answer}]}
         monkeypatch.setattr(shared, "load_trajectory", lambda: trajectory)

@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { writingResponse } from "./writing-response.js"
+import { awaitingSubmission, writingResponse } from "./writing-response.js"
+import { diagnosisQuestion, directCommand, MISSING_MATERIAL, submitTool, triageCommand } from "./diagnosis-submission.js"
 
 const FINAL_RECEIPT = "GSDB_RENDER_FINAL "
 const WRITING_RECEIPT = "GSDB_RENDER_WRITING "
@@ -49,7 +50,10 @@ function verifiedResult(result, call) {
     }
     if (!receipt.ledger_id) return
     if (prefix === TRIAGE_CLOCK) {
-      if (result.metadata?.exit === 0 && Number.isSafeInteger(receipt.deadline_ms)) return { deadline: receipt.deadline_ms }
+      if (result.metadata?.exit === 0 && Number.isSafeInteger(receipt.deadline_ms)) return {
+        deadline: receipt.deadline_ms, ledger: receipt.ledger_id, require: receipt.require_submission === true,
+        file: receipt.ledger_file, direct: receipt.require_submission === true ? directCommand(receipt) : undefined,
+      }
       return
     }
     if (!receipt.pack_id) return
@@ -59,17 +63,19 @@ function verifiedResult(result, call) {
           pack?.ledger_id === receipt.ledger_id && pack.pack_id === receipt.pack_id && pack.degraded === true &&
           pack.status === "inconclusive" && typeof pack.rendered_markdown === "string" && pack.rendered_markdown.trim() &&
           typeof receipt.repair === "string" && receipt.repair && result.output.includes(receipt.repair)) {
-        return { deadline: receipt.deadline_ms, pack }
+        return { deadline: receipt.deadline_ms, pack, ledger: receipt.ledger_id }
       }
       return
     }
     if (result.metadata?.exit !== 0) return
     if (prefix === WRITING_RECEIPT) {
       const sections = verifiedSections(result.output, receipt.sections)
-      if (sections) return { sections, fallback: receipt.fallback }
+      if (sections) return { sections, fallback: receipt.fallback, ledger: receipt.ledger_id }
     } else {
       const markdown = receipt.markdown
-      if (typeof markdown === "string" && markdown.trim() && result.output.includes(markdown.trimEnd())) return { answer: markdown }
+      if (typeof markdown === "string" && markdown.trim() && result.output.includes(markdown.trimEnd())) {
+        return { answer: markdown, ledger: receipt.ledger_id }
+      }
     }
   }
 }
@@ -175,6 +181,40 @@ export class DiagnosisTurns {
     if (s && callID) s.calls.set(callID, { user: s.user, agent: s.agent, nonce: randomUUID(), kind })
   }
 
+  async context(input) {
+    const s = this.sessions.get(input.sessionID)
+    if (!s || s.agent === "gsdb-worker") return
+    if (s.users === 1) return {s, id: s.user, parts: s.question, agent: s.agent}
+    const messages = await this.history(input.sessionID)
+    const owner = this.assistant(messages, input.messageID, input.callID)
+    const id = owner && originalTurn(messages, owner.parentID).user
+    const original = messages.find(message => message.info.role === "user" && message.info.id === id)
+    if (original) return {s, id, parts: questionParts(original.parts), agent: owner.agent}
+  }
+
+  async required(input) {
+    const context = await this.context(input)
+    if (!context) return
+    const {s, id, parts, agent} = context
+    if (!s.pending.has(id) && diagnosisQuestion(parts)) {
+      s.pending.set(id, {require: true, agent, deadline: Infinity})
+    }
+    return s.pending.get(id)
+  }
+
+  async emergency(input, prefix) {
+    const context = await this.context(input)
+    const question = context && diagnosisQuestion(context.parts)
+    if (question) return triageCommand(prefix, question)
+  }
+
+  async checkLedger(input, target) {
+    const pending = await this.required(input)
+    if (pending?.require && (!pending.ledger || (target !== pending.file && target !== pending.ledger))) {
+      throw new Error("请先完成本轮首诊，并使用该次首诊返回的台账提交判断。")
+    }
+  }
+
   shell({ sessionID, callID }, { env }) {
     const call = this.sessions.get(sessionID)?.calls.get(callID)
     if (call) env.GSDB_RENDER_CALL = call.nonce
@@ -198,6 +238,17 @@ export class DiagnosisTurns {
       if (final.compact) return localReply("", request)
       if (final.answer) return localReply(final.answer, request)
       headers.delete("content-length")
+      if (final.require) {
+        if (final.direct) {
+          const command = final.direct
+          delete final.direct
+          const call = submitTool(request, command, this.directory)
+          if (call) return call
+        }
+        if (!request.tools?.length || Date.now() >= final.deadline) return localReply(MISSING_MATERIAL, request)
+        return awaitingSubmission(body => upstream(url, {...init, headers, body: JSON.stringify(body)}),
+          request, localReply, final)
+      }
       const writing = writingRequest(request, final, id)
       return writingResponse(() => upstream(url, { ...init, headers, body: JSON.stringify(writing) }),
         writing, final.fallback, localReply, init?.signal || url?.signal)
@@ -208,8 +259,11 @@ export class DiagnosisTurns {
     const s = this.sessions.get(sessionID)
     if ((!s?.closed.size && !s?.pending.size) || !message?.id || !this.provider || model?.providerID !== this.provider) return
     const source = s.closed.has(message.id) || s.pending.has(message.id) ? { user: message.id } : originalTurn(await this.history(sessionID), message.id)
-    const final = this.active(s, source.user)
+    const closed = this.active(s, source.user)
+    const pending = s.pending.get(source.user)
+    const final = closed || (pending?.require ? pending : undefined)
     const compact = source.compact && agent === "compaction"
+    if (compact && !closed) return
     if (!final || (!compact && final.agent && final.agent !== agent)) return
     const ticket = s.tickets.get(message.id) || randomUUID()
     s.tickets.set(message.id, ticket)
@@ -223,21 +277,35 @@ export class DiagnosisTurns {
     if (!call) return
     s.calls.delete(callID)
     const final = verifiedResult(result, call)
-    if (!final) return
+    if (!final && call.kind !== "diagnose-triage") return
     // 同会话可能已排入下一条用户消息，工具 part 所属助手的 parentID 才是实际发起回合。
     const messages = await this.history(sessionID)
     const owner = this.assistant(messages, undefined, callID)
     const user = originalTurn(messages, owner?.parentID).user || (s.users === 1 ? call.user : undefined)
     if (!user) throw new Error("无法关联本次诊断回执与原用户消息")
     if (s.closed.has(user)) return
+    const prev = s.pending.get(user)
+    const agent = owner?.agent || call.agent
+    if (!final) {
+      const source = messages.find(message => message.info.role === "user" && message.info.id === user)
+      const parts = source ? questionParts(source.parts) : user === s.user ? s.question : []
+      if (!prev && diagnosisQuestion(parts)) s.pending.set(user, { require: true, agent, deadline: Date.now() + 45000 })
+      return
+    }
+    if (prev?.require && call.kind !== "diagnose-triage" && (!prev.ledger || prev.ledger !== final.ledger)) {
+      result.output = "此次提交的台账与本轮首诊不匹配。请使用本次首诊返回的台账提交。"
+      if (typeof result.metadata?.output === "string") result.metadata.output = result.output
+      return
+    }
     if (final.deadline !== undefined) {
-      const prev = s.pending.get(user)
       const deadline = Math.min(prev?.deadline ?? Infinity, final.deadline)
-      s.pending.set(user, { deadline, pack: final.pack || prev?.pack, agent: owner?.agent || call.agent })
+      const require = prev?.require || final.require
+      const pack = final.pack || (!require || prev?.ledger === final.ledger ? prev?.pack : undefined)
+      s.pending.set(user, {deadline, pack, require, agent, direct: final.direct, ledger: final.ledger,
+        file: final.file || prev?.file})
       this.active(s, user)
       return
     }
-    if (this.active(s, user)) return
     s.pending.delete(user)
     const source = messages.find(message => message.info.role === "user" && message.info.id === user)
     const question = source ? questionParts(source.parts) : user === s.user ? s.question : []
@@ -246,16 +314,19 @@ export class DiagnosisTurns {
   }
 
   async answer({ sessionID, messageID, callID }) {
-    return (await this.final({ sessionID, messageID, callID }))?.answer
+    const state = await this.final({sessionID, messageID, callID}, true)
+    return state?.require ? MISSING_MATERIAL : state?.answer
   }
 
-  async final({ sessionID, messageID, callID }) {
+  async final({ sessionID, messageID, callID }, withPending = false) {
     const s = this.sessions.get(sessionID)
     if (!s?.closed.size && !s?.pending.size) return
     const history = await this.history(sessionID)
     const owner = this.assistant(history, messageID, callID)
     if (owner?.summary === true) return
-    return this.active(s, originalTurn(history, owner?.parentID || s.user).user)
+    const user = originalTurn(history, owner?.parentID || s.user).user
+    const closed = this.active(s, user)
+    return closed || (withPending ? s.pending.get(user) : undefined)
   }
 
   active(s, user) {

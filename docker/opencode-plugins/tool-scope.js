@@ -135,8 +135,17 @@ export const GsdbToolScope = async ({ client, directory }) => {
       if (await turns.final(input)) throw new Error("本轮采证已结束。请根据本次诊断回包直接向用户作答。")
       const branch = timers.get(sessionID)
       checkWorkerStep(branch, tool, maxSteps)
+      if (tool === "skill" && args.name === "gaussdb-diagnose") await turns.required(input)
       if (tool === "bash" || tool === "shell") {
-        const kind = checkShell(directory, args, branch, limit)
+        let [kind, detail] = checkShell(directory, args, branch, limit).split("\n")
+        if (kind === "diagnose-emergency") {
+          const command = await turns.emergency(input, detail)
+          if (!command) return
+          args.command = command
+          kind = checkShell(directory, args, branch, limit)
+        }
+        if (kind === "diagnose-triage") await turns.required(input)
+        if (kind === "diagnose-render") await turns.checkLedger(input, detail)
         if (kind) turns.render(input, kind)
         return
       }

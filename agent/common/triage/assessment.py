@@ -60,10 +60,12 @@ class Observations:
     skipped: List[str]
     stale_findings: Tuple[Dict[str, Any], ...]
     history_gap: str = ""
+    lock_history_gap: str = ""
 
 
 WINDOW_EVIDENCE_GAP = "本次未取得能够解释该时段故障的历史负载记录"
 WINDOW_FOLLOWUP = "请提供故障时段的数据库运行日志，以便核对当时的慢语句或等待记录。"
+HISTORY_COVERAGE_SOURCES = ("triage.lock_history_coverage", "triage.history_coverage")
 
 
 def relative_window(query, db_timezone, now=None):
@@ -96,6 +98,21 @@ def _outside_window(row, begin, end):
         return True
     first, last = tl.parse_ts(row.get("earliest")), tl.parse_ts(row.get("latest"))
     return bool(first and last and first <= last and (last < begin or first > end))
+
+
+def lock_history_gap(raw, request):
+    """只就有明确时间范围的阻塞追问判定落表覆盖，不从其他计数推测谁挡了谁。"""
+    if not re.search(r"阻塞|锁等待|持锁|锁链|谁.{0,4}[挡堵拦]|谁.{0,4}被锁|\bblock(?:ed|ing)?\b",
+                     request.query_text, re.I):
+        return ""
+    begin, end = tl.parse_ts(request.begin_time), tl.parse_ts(request.end_time)
+    coverage = raw.get("env.obs_coverage")
+    if not begin or not end or end <= begin or not isinstance(coverage, SafeResult) or not coverage.ok:
+        return ""
+    asp = next((row for row in coverage.rows if row.get("src") == "gs_asp"), {})
+    if not _outside_window(asp, begin, end):
+        return ""
+    return "gs_asp 落表样本未覆盖所问时段，无法回看当时的阻塞链；内存样本情况未知，生产环境禁止查询 ASP 内存视图"
 
 
 def history_gap(raw, request):

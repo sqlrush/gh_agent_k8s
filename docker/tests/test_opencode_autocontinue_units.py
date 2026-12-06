@@ -477,3 +477,61 @@ assert.equal(count, 14)
     result = subprocess.run(["node", "--input-type=module", "-", _SRC.with_name("diagnosis-turn.js").as_uri()],
                             input=source, text=True, capture_output=True, timeout=8)
     assert result.returncode == 0, result.stderr
+
+
+def test_required_diagnosis_never_treats_unverified_or_earlier_material_as_the_answer(retry_protocol):
+    source = retry_protocol + r"""
+const {MISSING_MATERIAL} = await import(new URL("./diagnosis-submission.js",process.argv[2]))
+user("a")
+const diagnosis = history[0]
+diagnosis.parts[0].text = "请诊断更新卡顿的根因。"
+turns.user(call, {message:diagnosis.info,parts:diagnosis.parts})
+await turns.required({...call,messageID:"a-a"})
+const mark = {ledger_id:"current",ledger_file:"/store/current.json",deadline_ms:46000,require_submission:true}
+await receive("diagnose-triage","GSDB_TRIAGE_CLOCK ",2,mark,"采集失败")
+await assert.rejects(turns.checkLedger(call,mark.ledger_file),/本轮首诊/)
+await receive("diagnose-triage","GSDB_TRIAGE_CLOCK ",0,mark,"含多个分支的首诊",true)
+assert.equal(await turns.answer(call),MISSING_MATERIAL)
+await receive("diagnose-render","GSDB_RENDER_WRITING ",0,{ledger_id:"stale",pack_id:"old",sections:["旧素材"]},"旧素材")
+assert.equal(await turns.answer(call),MISSING_MATERIAL)
+await receive("diagnose-triage","GSDB_TRIAGE_CLOCK ",0,mark,"含多个分支的首诊")
+await turns.checkLedger(call,mark.ledger_file)
+await assert.rejects(turns.checkLedger(call,"/store/old.json"),/本轮首诊/)
+const stale = await receive("diagnose-render","GSDB_RENDER_WRITING ",0,{ledger_id:"old",pack_id:"old",sections:["旧素材"]},"旧素材")
+assert(!stale.output.includes("旧素材"))
+await receive("diagnose-render","GSDB_RENDER_WRITING ",2,{ledger_id:"current",pack_id:"bad",sections:["伪素材"]},"伪素材")
+await receive("diagnose-render","GSDB_RENDER_WRITING ",0,{ledger_id:"current",pack_id:"bad",sections:["假正文"]},"没有这段话")
+assert.equal(await turns.answer(call),MISSING_MATERIAL)
+let select, requests = 0
+const route = {baseURL:"fixture",fetch:async () => {
+  requests++
+  if (select === "http") return new Response(null,{status:503})
+  const choice = select === "branch" ? {message:{tool_calls:[{type:"function",function:{name:"task",arguments:"{}"}}]},
+      finish_reason:"tool_calls"} : {message:{content:"没过证据门就宣称根因已确定"},finish_reason:"stop"}
+  return Response.json({choices:[choice]})
+}}
+turns.transport({model:"p/m",provider:{p:{npm:"@ai-sdk/openai-compatible",options:route}}})
+async function start() {
+  const out = {headers:{}}
+  await turns.headers({...call,message:{id:"a"},agent:"build",model:{providerID:"p"}},out)
+  return route.fetch("fixture",{...out,body:JSON.stringify({model:"m",tools:[{type:"function",function:{name:"task"}}],messages:[]})})
+}
+select = "branch"
+assert.equal((await (await start()).json()).choices[0].finish_reason,"tool_calls")
+select = "http"
+assert.equal((await start()).status,503)
+select = "premature"
+assert.equal((await (await start()).json()).choices[0].message.content,MISSING_MATERIAL)
+now = 46001
+const before = requests
+assert.equal((await (await start()).json()).choices[0].message.content,MISSING_MATERIAL)
+assert.equal(requests,before)
+const actual = await receive("diagnose-render","GSDB_RENDER_WRITING ",0,{ledger_id:"current",pack_id:"verified",sections:["本轮事实"]},"本轮事实")
+assert.equal(actual.output,"本轮事实")
+assert.deepEqual((await turns.final(call)).sections,["本轮事实"])
+user("b")
+assert.equal(await turns.final(call),undefined)
+"""
+    result = subprocess.run(["node", "--input-type=module", "-", _SRC.with_name("diagnosis-turn.js").as_uri()],
+                            input=source, text=True, capture_output=True, timeout=8)
+    assert result.returncode == 0, result.stderr

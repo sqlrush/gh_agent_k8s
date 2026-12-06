@@ -299,7 +299,10 @@ def _whitelist_section(ev: HealthEvidence) -> str:
     """白名单没对齐(v1.5.9):哪条脚本没登记 / 还是旧版本、属于哪份增量、最省事怎么对齐 —— 放在报告最前面,一眼看到。
     原先 12-03 现场只看得到「布尔列转换错误」,要模型去猜「请导入最新增量」。"""
     from common.grmp import stale
-    return stale.section(ev.whitelist)
+    section = stale.section(ev.whitelist)
+    if section:
+        section += "\n以上步骤只涵盖本次巡检命中的白名单项。登录清单如另有未登记项，第二部分还需补登记那些脚本。\n\n"
+    return section
 
 
 def render_health(ev: HealthEvidence, sub_results=(), no_sub_note: str = "") -> str:

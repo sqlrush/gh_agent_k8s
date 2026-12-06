@@ -158,14 +158,17 @@ def _sort_hash_rows(runner, cat, want: int) -> tuple:
     return kept, ("" if kept else "SQL 的排序 / 哈希连接统计里没有用过排序或哈希连接内存的业务 SQL")
 
 
-def _sort_hash_finding(s: SortHash, th: Thresholds):
+def _sort_hash_finding(s: SortHash, th: Thresholds, plan_inference: str):
     kind, mb = s.main()
     if mb < th.session_hog_mb:
         return None
-    return Finding(DIM_OPERATOR, "MEM_SQL_SORT_HASH", Severity.WARN, "单次执行的%s内存需求" % kind, mb_fine(mb),
+    basis = ("unique_sql_id %s 平均每次执行的%s要处理约 %s（内存 + 落盘，实测统计），SQL：%s"
+             % (s.sql_id, kind, mb_fine(mb), trunc(s.query, 80)))
+    if plan_inference.startswith("推断："):
+        basis += "；按执行计划" + plan_inference
+    return Finding(DIM_OPERATOR, "MEM_SQL_SORT_HASH", Severity.WARN, "单次执行的%s处理量（内存与落盘）" % kind, mb_fine(mb),
                    ">=%s" % mb_fine(th.session_hog_mb),
-                   "unique_sql_id %s 平均每次执行的%s要处理约 %s（内存 + 落盘，实测统计），SQL：%s"
-                   % (s.sql_id, kind, mb_fine(mb), trunc(s.query, 80)))
+                   basis)
 
 
 # ---- 合并成一张表 -----------------------------------------------------------------------------------
@@ -266,7 +269,7 @@ def collect(runner, cat, th: Thresholds, top: int, candidates=()) -> DimResult:
     if not stats and not any(v.startswith("推断") for v in cells.values()):
         return degraded(DIM_OPERATOR, "%s；%s" % (why.rstrip("。"), (_PLAN_GAP % (plan_gap or _NO_PLAN_FALLBACK)).rstrip("。")))
     from_history = bool(candidates)
-    hits = (_sort_hash_finding(s, th) for s in stats)
+    hits = (_sort_hash_finding(s, th, cells.get(s.sql_id, "")) for s in stats)
     used_col = ["单条内存（执行历史）"] if from_history else []      # 没有执行历史这一来源时整列都是「—」,不出
     return DimResult(
         dimension=DIM_OPERATOR, available=True, source=SOURCE_WITH_HISTORY if from_history else SOURCE,

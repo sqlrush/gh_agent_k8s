@@ -13,9 +13,12 @@ import errno
 import fcntl
 import hashlib
 import json
+import os
 import pathlib
 import re
+import stat
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -65,10 +68,12 @@ class EvidenceItem:
     confirmed: bool = True
     ts: str = ""
     waiter_pairs: Tuple[Dict[str, str], ...] = ()
+    waiter_statements: Tuple[Dict[str, Any], ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             **({"waiter_pairs": list(self.waiter_pairs)} if self.waiter_pairs else {}),
+            **({"waiter_statements": list(self.waiter_statements)} if self.waiter_statements else {}),
             "id": self.id,
             "source": self.source,
             "kind": self.kind,
@@ -102,6 +107,7 @@ class EvidenceItem:
             confirmed=data.get("confirmed", True) is True,
             ts=str(data.get("ts") or "").strip(),
             waiter_pairs=tuple(dict(pair) for pair in data.get("waiter_pairs") or () if isinstance(pair, Mapping)),
+            waiter_statements=tuple(dict(s) for s in data.get("waiter_statements") or () if isinstance(s, Mapping)),
         )
 
 
@@ -253,6 +259,7 @@ class EvidenceLedger:
     stop_code: str = ""
     triage_summary: str = ""
     query_text: str = ""
+    session_digest: str = ""
 
     def by_id(self) -> Dict[str, EvidenceItem]:
         return {it.id: it for it in self.items if it.id}
@@ -301,6 +308,7 @@ class EvidenceLedger:
             "stop_code": self.stop_code,
             "triage_summary": self.triage_summary,
             "query_text": self.query_text,
+            "session_digest": self.session_digest,
         }
 
     @classmethod
@@ -331,10 +339,16 @@ class EvidenceLedger:
             stop_code=str(data.get("stop_code") or "").strip(),
             triage_summary=str(data.get("triage_summary") or "").strip(),
             query_text=str(data.get("query_text") or "").strip(),
+            session_digest=str(data.get("session_digest") or ""),
         )
 
 
-def from_triage_pack(pack: TriagePack, *, triage_summary: str = "", query_text: str = "") -> EvidenceLedger:
+def _session_digest(handle: str) -> str:
+    return hashlib.sha256(handle.encode()).hexdigest() if handle else ""
+
+
+def from_triage_pack(pack: TriagePack, *, triage_summary: str = "", query_text: str = "",
+                     session_handle: str = "") -> EvidenceLedger:
     """将首诊包(TriagePack)转换为通用证据台账(EvidenceLedger)。"""
     items = tuple(
         EvidenceItem(
@@ -351,6 +365,7 @@ def from_triage_pack(pack: TriagePack, *, triage_summary: str = "", query_text: 
             objects=ev.objects,
             confirmed=ev.confirmed,
             waiter_pairs=getattr(ev, "waiter_pairs", ()),
+            waiter_statements=getattr(ev, "waiter_statements", ()),
         )
         for ev in pack.evidence
     )
@@ -371,6 +386,7 @@ def from_triage_pack(pack: TriagePack, *, triage_summary: str = "", query_text: 
         stop_code=pack.stop_decision.code,
         triage_summary=triage_summary,
         query_text=query_text,
+        session_digest=_session_digest(session_handle),
     )
 
 
@@ -429,6 +445,50 @@ def with_retry_count(ledger: EvidenceLedger, retry_count: int) -> EvidenceLedger
 
 def _ledger_dir(instance_key: str) -> pathlib.Path:
     return gconfig.state_dir() / EVIDENCE_DIR / _slug(instance_key)
+
+
+def _read_native_record(path: pathlib.Path) -> dict:
+    """从状态目录逐级打开固定路径；仅接受普通文件和实际目录。"""
+    state = gconfig.state_dir()
+    parts = path.relative_to(state).parts
+    with ExitStack() as opened:
+        directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        opened.callback(os.close, directory)
+        for name in parts[:-1]:
+            directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            opened.callback(os.close, directory)
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, encoding="utf-8") as record:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("首诊记录类型无效")
+            data = json.load(record)
+    if not isinstance(data, dict):
+        raise ValueError("首诊记录格式无效")
+    return data
+
+
+def load_triage_detail(ledger_path: str, *, instance_key: str, session_handle: str) -> dict:
+    """只读本会话首诊登记的原始明细，台账与明细须属于同一轮。"""
+    path = pathlib.Path(ledger_path)
+    ledger_dir = _ledger_dir(instance_key)
+    state = gconfig.state_dir()
+    canonical_dir = state.resolve() / ledger_dir.relative_to(state)
+    if (instance_key != _slug(instance_key) or path.parent not in (ledger_dir, canonical_dir)
+            or not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[a-f0-9]{12}\.json", path.name)):
+        raise ValueError("请使用本次首诊返回的台账路径")
+    ledger = EvidenceLedger.from_dict(_read_native_record(ledger_dir / path.name))
+    if not session_handle or not ledger.session_digest:
+        raise ValueError("缺少首诊会话记录，请在当前会话重新首诊")
+    if (ledger.instance_key != instance_key or ledger.ledger_id != path.stem
+            or ledger.session_digest != _session_digest(session_handle)):
+        raise ValueError("这份台账不属于本次首诊会话")
+    expected = gconfig.state_dir() / "details" / "triage" / f"{ledger.ledger_id}-{instance_key}.json"
+    if pathlib.Path(ledger.pack_detail_file) != expected:
+        raise ValueError("台账没有登记本轮的首诊明细")
+    detail = _read_native_record(expected)
+    if detail.get("pack_id") != ledger.ledger_id or detail.get("instance_key") != instance_key:
+        raise ValueError("首诊明细与本次台账不匹配")
+    return detail
 
 
 def _atomic_write_json(path: pathlib.Path, payload: Mapping[str, Any]) -> pathlib.Path:

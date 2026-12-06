@@ -688,7 +688,7 @@ def collect_concurrency(runner, th: Thresholds, _top: int) -> DimResult:
     total = commit + rollback
     rb_pct = 100.0 * rollback / total if total > 0 else 0.0
     d.rows.append(["deadlocks", i64(deadlocks)])
-    d.rows.append(["commit/rollback", f"{commit}/{rollback} ({rb_pct:.1f}%回滚)"])
+    d.rows.append(["commit/rollback", f"{commit}/{rollback}（当前实例的本库自统计重置以来累计，回滚率 {rb_pct:.1f}%）"])
     # 原始值带给收尾处理算「距上次新增」(health.py 的 annotate_counters)
     d.raw.update({"deadlocks": deadlocks, "xact_commit": commit, "xact_rollback": rollback})
     if deadlocks > 0:
@@ -760,14 +760,13 @@ def collect_storage(runner, th: Thresholds, top: int) -> DimResult:
                 DIM_STORAGE, "STORAGE_LARGE", sev,
                 ("库 " if kind == "database" else "表空间 ") + name,
                 human_bytes(n), ">" + human_bytes(thr),
-                "pg_%s_size —— 只是占用量；**本内核取不到文件系统剩余空间**"
-                "（pg_stat_file 需 initial account），所以这不是「盘快满了」的判定，"
+                "pg_%s_size —— 只采集占用量，**本次取不到文件系统剩余空间**，所以这不是「盘快满了」的判定，"
                 "请结合操作系统侧的磁盘监控看"
                 % ("database" if kind == "database" else "tablespace")))
     if not d.rows:
         d.headline = "取不到占用量"
         return d
-    d.headline = ("%d 个库、%d 个表空间，最大 %s（剩余空间不可知，见证据）"
+    d.headline = ("%d 个库、%d 个表空间，最大 %s（仅采集占用量，剩余空间不可知）"
                   % (dbs, tss, human_bytes(biggest)))
     if hidden:
         d.note = ("执行账号对 %d 个库 / 表空间没有权限查看占用（%s），这几项未计入；需要时由运维用有权限的账号确认"

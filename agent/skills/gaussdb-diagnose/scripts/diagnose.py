@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gaussdb-diagnose — 通用主诊统一入口脚本(triage / merge-branches / confirm / render / trace / recheck / emergency)。
+"""gaussdb-diagnose — 通用主诊统一入口脚本(triage / detail / merge-branches / confirm / render / trace / recheck / emergency)。
 
 只读。核心约束:
   - 60 秒纪律: 以台账 started_at 为起点, 45s 渲染截止线仍未确证则直接按 D3 模板收敛;
@@ -59,9 +59,10 @@ from common.evidence.public_answer import render_public_answer  # noqa: E402
 from common.kb import catalog as kbcatalog  # noqa: E402
 from common.kb import config as kbconfig  # noqa: E402
 from common.memory import store as mem_store  # noqa: E402
-from common.triage.candidates import action_candidates, candidate_causes  # noqa: E402
+from common.triage.candidates import action_candidates, candidate_causes, fact_question  # noqa: E402
 from common.triage.assessment import relative_window  # noqa: E402
 from common.triage import compare as tcompare  # noqa: E402
+from common.triage import detail as tdetail  # noqa: E402
 from common.triage import pack as tpack  # noqa: E402
 from common.triage import summary as tsummary  # noqa: E402
 
@@ -143,6 +144,7 @@ def _cmd_triage(args: argparse.Namespace) -> int:
             args.query or "", getattr(getattr(profile, "version_layer", None), "db_timezone", ""))
     kb_dir = kbconfig.resolve_kb_dir(args.kb)
     tier = "fast" if str(args.tier or "").strip().lower() == "quick" else args.tier
+    handle = gsession.current_handle() or ""
     pack = tpack.collect_triage(
         runner,
         query_text=args.query or "",
@@ -150,7 +152,7 @@ def _cmd_triage(args: argparse.Namespace) -> int:
         tier=tier,
         env_profile=profile,
         instance_key=inst_key,
-        session_handle=gsession.current_handle() or "",
+        session_handle=handle,
         kb_dir=kb_dir if kb_dir.is_dir() else None,
         begin_snap=args.begin_snap,
         end_snap=args.end_snap,
@@ -165,7 +167,7 @@ def _cmd_triage(args: argparse.Namespace) -> int:
     )
     summary_txt = tsummary.render_triage_summary(pack)
     ledger = from_triage_pack(pack, triage_summary=summary_txt.splitlines()[0] if summary_txt else "",
-                              query_text=args.query or "")
+                              query_text=args.query or "", session_handle=handle)
     ledger_path = save_ledger(ledger)
     if args.format == "json":
         print(json.dumps({
@@ -177,7 +179,15 @@ def _cmd_triage(args: argparse.Namespace) -> int:
         print(tsummary.render_triage_stdout(pack, str(ledger_path)), end="")
     call = os.environ.get("GSDB_RENDER_CALL")
     if call:
-        clock = {"call": call, "ledger_id": ledger.ledger_id, "deadline_ms": _deadline_ms(ledger, DEFAULT_RENDER_DEADLINE_S)}
+        clock = {"call": call, "ledger_id": ledger.ledger_id, "deadline_ms": _deadline_ms(ledger, DEFAULT_RENDER_DEADLINE_S),
+                 "require_submission": not fact_question(args.query or "") and pack.stop_decision.code != "STOP_HEALTH_NO_DRILLDOWN",
+                 "ledger_file": str(ledger_path.resolve()),
+                 "session": gsession.current_handle() or ""}
+        # 单一已确证原因、无需分支和知识库取舍时，可把首诊自己的模板原样交给证据门。
+        if (pack.stop_decision.code == "STOP_EXPLAINED" and len(pack.candidate_causes) == 1
+                and pack.dispatch_plan and not pack.dispatch_plan.branches
+                and not any(pack.kb_hits.values())):
+            clock["direct_judgment"] = tsummary.build_judgment_template(pack)
         print("GSDB_TRIAGE_CLOCK " + json.dumps(clock, separators=(",", ":")), flush=True)
     return 0
 
@@ -658,6 +668,7 @@ def _add_conn_args(p: argparse.ArgumentParser) -> None:
 
 
 def _add_judgment_parsers(sub):
+    tdetail.add_parser(sub)
     p_plan = sub.add_parser("plan-branch", help="取得查询计划及本次诊断的可选处置")
     cli.add_session_arg(p_plan)
     p_plan.add_argument("--ledger", required=True)
@@ -755,6 +766,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cli.apply_session_arg(args)
     dispatch = {
         "triage": _cmd_triage,
+        "detail": tdetail.show,
         "plan-branch": _cmd_plan_branch,
         "merge-branches": _cmd_merge_branches,
         "confirm": _cmd_confirm,

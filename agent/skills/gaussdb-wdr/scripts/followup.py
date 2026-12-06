@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import shlex
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
@@ -274,7 +275,7 @@ def fulltext_items(cuts) -> Tuple[List[Step], List[str]]:
     return steps, ([_CUT_NOTE % "、".join(shown)] if shown else [])
 
 
-def render_step(script: str, evidence_path: str, save_error: str = "") -> str:
+def render_step(script: str, evidence_path: str, save_error: str = "", *, findings=(), overview=False) -> str:
     """区块最后一项:渲染报告的确切命令(2026-12-01 v1.5.5,Harbor 试跑缺陷 A)。
 
     生产容器禁止 shell 重定向写文件、禁止 write 工具:证据包 collect 已经存好(wdr_store),判断从标准输入给,
@@ -284,11 +285,21 @@ def render_step(script: str, evidence_path: str, save_error: str = "") -> str:
     if not evidence_path:
         return ("证据包没能存盘(%s),render 这一步跑不了:在回答里直接给出结论,并说明这次报告没能按版式渲染。"
                 % (save_error or "原因不明"))
-    return ("最后渲染报告:判断(interp JSON,字段见技能说明第 7 步)直接放进 heredoc 从标准输入传,"
-            "不写文件、不用 > 重定向:\n"
-            "python3 %s render --evidence %s --interp - <<'JSON'\n"
-            "{ …判断… }\n"
-            "JSON" % (shlex.quote(script), shlex.quote(evidence_path)))
+    metrics = []
+    entries = {}
+    for f in findings:
+        metrics.append(f"{f.code}：{f.metric} {f.value}" + (f" (SQL {f.sql_id})" if f.sql_id else ""))
+        entry = entries.setdefault((f.code, f.sql_id), {"code": f.code, "rootCause": ""})
+        if f.sql_id:
+            entry["sqlId"] = f.sql_id
+    mapping = "\n".join(metrics)
+    draft = {"summary": "", "findings": list(entries.values())}
+    output_format = " --format overview" if overview else ""
+    return ((mapping + "\n" if mapping else "") +
+            "最后渲染报告：按本窗实测填写下方 JSON。summary 写负载与业务对象，rootCause 写该指标的含义和证据边界。"
+            "有具体处置时填对应发现的 suggestions。编号已列全，无须查源码或证据文件。\n"
+            f"python3 {shlex.quote(script)} render --evidence {shlex.quote(evidence_path)}{output_format} --interp - <<'JSON'\n" +
+            json.dumps(draft, ensure_ascii=False) + "\nJSON")
 
 
 # 一项都没查到时(全挂)区块里只有这一句:不要重试、不要翻源码,照「无法查询的部分」那一句回答(2026-12-01 v1.5.5 缺陷 B)

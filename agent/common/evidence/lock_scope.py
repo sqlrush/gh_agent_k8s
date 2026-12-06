@@ -123,6 +123,60 @@ def waiter_review_rows(action, root, rows, ledger):
     return [*rows, *extra], ""
 
 
+def lock_sample_material(row):
+    """给写作者的逐边实测。旧台账没有等待端语句时保留缺测。"""
+    if row.source != "triage.lock_chain" or row.metric != "root_waiters":
+        return []
+    samples = getattr(row, "waiter_statements", ())
+    lines = []
+    pairs = list(row.waiter_pairs)
+    for sample in samples:
+        pairs.extend(sample.get("locks") or ())
+        subject = "等待方会话 %s" % (sample.get("sessionid") or "未知")
+        if sample.get("app"):
+            subject += "（%s）" % sample["app"]
+        sql = sample.get("query")
+        statement = subject + (" 当前语句：" + sql if sql else "：没采到等待方语句")
+        if sample.get("holder_sessionid"):
+            statement += "（该等待方所等的阻塞方会话 %s）" % sample["holder_sessionid"]
+        if sample.get("query_age_s") is not None:
+            statement += "，该等待方语句已运行 %ss" % sample["query_age_s"]
+        lines.append(statement)
+    known_edges = {(p.get("waiter_sessionid"), p.get("holder_sessionid")) for p in pairs if p.get("locktype")}
+    for sample in samples:
+        edge = sample.get("sessionid"), sample.get("holder_sessionid")
+        if known_edges and edge not in known_edges:
+            lines.append("等待方会话 %s 至阻塞方会话 %s 的锁对象明细：未采到" % edge)
+    if not samples:
+        lines.append("没采到等待方语句")
+    if not samples or any(not sample.get("query") for sample in samples):
+        lines.append("未采到等待端 SQL 的边：不得称两端语句或键值一致")
+    for pair in pairs:
+        kind = pair.get("locktype") or ""
+        if not kind:
+            continue
+        fields = ["等待方会话 " + str(pair.get("waiter_sessionid") or "未知"),
+                  "阻塞方会话 " + str(pair.get("holder_sessionid") or "未知"), "锁类型 " + kind]
+        if kind in ("relation", "tuple", "page") and pair.get("lock_object"):
+            fields.append("锁记录中的表 " + pair["lock_object"])
+        if pair.get("locktag"):
+            fields.append(("元组锁标识 " if kind == "tuple" else "锁标识 ") + pair["locktag"])
+        fields.extend((label + str(pair[key])) for key, label in
+                      (("holder_mode", "持有模式 "), ("waiter_mode", "请求模式 ")) if pair.get(key))
+        lines.append("，".join(fields))
+    if not pairs:
+        lines.append("与这条等待边匹配的锁对象明细：未采到")
+    elif all(p.get("locktype") not in ("relation", "tuple", "page") for p in pairs):
+        lines.append("锁记录未给出表或元组；语句涉及的表及键值只可用于推断")
+    if not re.search(r"事务(?:已持续|持续|年龄)", row.summary):
+        lines.append("持锁方事务年龄：未采到")
+    if not re.search(r"等待方语句(?:最长)?已运行", row.summary) and not any("query_age_s" in s for s in samples):
+        lines.append("等待方语句运行时长：未采到")
+    if "state=idle in transaction" in row.summary and "持锁方已空闲" not in row.summary:
+        lines.append("持锁方本次空闲时长：未采到")
+    return list(dict.fromkeys(lines))
+
+
 def _waiter_review_fact(row, pair):
     locktype = pair.get("locktype") or ""
     label = "事务号(transactionid)" if locktype == "transactionid" else locktype
@@ -167,7 +221,10 @@ def _tuple_sample_matches(sample, table, holders):
 
 
 def _reported_row_lock(row, table, key, holders):
-    # 数组中的类型、对象、持锁者必须来自同一条锁记录。
+    # 首诊只把直接锁对登记为该根的持锁明细；间接边不能证明根会话持有元组锁。
+    if row.source == "triage.lock_chain" and row.metric == "root_waiters" and not key:
+        if any(_tuple_sample_matches(pair, table, holders) for pair in row.waiter_pairs):
+            return True
     value = row.value
     if isinstance(value, Mapping):
         value = value.get("pairs", [value])
@@ -221,9 +278,12 @@ def session_lock_total(row, count_field="write_locks"):
 
 
 def _granted_locks(row, holders, table, write, table_level):
-    if not row.confirmed or row.kind != "measured" or row.source not in ("lockwait.pairs", "lockwait.details", "perf.locks"):
+    direct_chain = row.source == "triage.lock_chain" and row.metric == "root_waiters"
+    if not row.confirmed or row.kind != "measured":
         return
-    data = row.value
+    if not direct_chain and row.source not in ("lockwait.pairs", "lockwait.details", "perf.locks"):
+        return
+    data = row.waiter_pairs if direct_chain else row.value
     if isinstance(data, Mapping):
         data = data.get("pairs", [data])
     for lock in data if isinstance(data, (list, tuple)) else ():
@@ -231,7 +291,7 @@ def _granted_locks(row, holders, table, write, table_level):
             continue
         flags = [lock[k] for k in ("granted", "holder_granted") if k in lock]
         # lockwait.pairs 的持有方来自已授予的锁；其余来源须有明确授予状态。
-        if not flags and not (row.source == "lockwait.pairs" and lock.get("holder_mode")):
+        if not flags and not ((direct_chain or row.source == "lockwait.pairs") and lock.get("holder_mode")):
             continue
         if any(str(v).lower() not in ("true", "t", "1") for v in flags):
             continue

@@ -111,3 +111,97 @@ def test_thread_pid_reused_by_an_intermediate_session_requires_the_waiter_sessio
     case = _collect(tmp_path, _rows(pairs))
     assert_discarded_action(prepare_submission(case, _action(case, "pid=21")), "等待会话 pid=21")
     assert prepare_submission(case, _action(case, "sessionid=101")).result.ok
+
+
+def test_waiter_statement_and_locktag_survive_ledger_roundtrip_without_merging_the_clocks(tmp_path):
+    from common.evidence.grounding import _wait_times
+    from common.evidence.lock_scope import lock_sample_material
+
+    input_pair = {**_pair("101", "21", "100", "20"), "waiter_query": "update app.orders set state=9 where id=42",
+                  "locktag": "3c55:0:0:0:0:6"}
+    rows = _rows([input_pair])
+    rows["health.long_xact"] = [dict(pid="20", state="idle in transaction", xact_age_s="91", state_age_s="17")]
+    item = next(r for r in _collect(tmp_path, rows).items if r.metric == "root_waiters")
+    text = "\n".join(lock_sample_material(item))
+    assert "事务已持续 91.0s" in item.summary and "持锁方已空闲 17.0s" in item.summary
+    assert "等待方语句最长已运行 27.5s" in item.summary and not _wait_times([item])
+    assert input_pair["waiter_query"] in text and "transactionid" in text and input_pair["locktag"] in text
+    assert "锁记录中的表 app.orders" not in text and "锁记录未给出表或元组" in text
+    assert "语句涉及 app.orders" in item.summary and "没采到等待方语句" not in text
+
+
+def test_table_and_tuple_lock_objects_belong_to_their_actual_wait_edge(tmp_path):
+    from common.evidence.lock_scope import lock_sample_material
+
+    direct = {**_pair("101", "21", "100", "20"), "locktype": "relation", "lock_object": "app.outer_table",
+              "locktag": "3:4:0:0:0:0", "waiter_query": "select count(*) from app.outer_table"}
+    chain = {**_pair("102", "22", "101", "21"), "locktype": "tuple", "lock_object": "app.inner_table",
+             "locktag": "3:9:0:2a:0:5", "waiter_query": "update app.inner_table set v=3 where id=9"}
+    item = next(r for r in _collect(tmp_path, _rows([direct, chain])).items if r.metric == "root_waiters")
+    lines = lock_sample_material(item)
+    assert item.value == 2 and [p["waiter_sessionid"] for p in item.waiter_pairs] == ["101"]
+    assert any("阻塞方会话 100" in line and "锁记录中的表 app.outer_table" in line for line in lines)
+    assert any("阻塞方会话 101" in line and "锁记录中的表 app.inner_table" in line and
+               "元组锁标识 3:9:0:2a:0:5" in line for line in lines)
+    assert any("等待方会话 102" in line and chain["waiter_query"] in line for line in lines)
+    assert not any("阻塞方会话 100" in line and "app.inner_table" in line for line in lines)
+
+
+@pytest.mark.parametrize(("blocked_by", "visible"), [("100", True), ("999", False)])
+def test_emergency_waiter_sql_matches_the_same_stable_edge(tmp_path, blocked_by, visible):
+    from common.evidence.lock_scope import lock_sample_material
+
+    pair = {**_pair("101", "21", "100", "20"), "waiter_query": "<insufficient privilege>", "waiter_wait_s": None}
+    rows = _rows([pair])
+    sample = dict(sessionid="101", block_sessionid=blocked_by, state="active", query_sample="update app.b set v=1",
+                  query_sec=0, client_connection=1)
+    rows["emergency.snapshot_capture"] = [sample]
+    item = next(r for r in _collect(tmp_path, rows).items if r.metric == "root_waiters")
+    material = "\n".join(lock_sample_material(item))
+    assert (sample["query_sample"] in material) == visible
+    assert ("没采到等待方语句" in material) != visible
+    assert ("等待方语句最长已运行 0.0s" in item.summary) == visible
+    assert "持锁方本次空闲时长：未采到" in material and "持锁方已空闲" not in item.summary
+
+
+def test_legacy_ledger_never_claims_both_queries_or_idle_age():
+    from common.evidence.lock_scope import lock_sample_material
+
+    row = ledger.EvidenceItem.from_dict(dict(id="E2", source="triage.lock_chain", metric="root_waiters",
+                                            summary="根会话 7(app, state=idle in transaction，事务已持续 90s)，持锁方语句 update app.t set x=2"))
+    material = "\n".join(lock_sample_material(row))
+    assert "没采到等待方语句" in material and "双方语句" not in material
+    assert "持锁方本次空闲时长：未采到" in material and "锁对象明细：未采到" in material
+
+
+def test_root_lock_claim_accepts_its_own_direct_grant_only(tmp_path):
+    from common.evidence.lock_scope import supports_row_lock_claim, supports_table_lock_claim
+
+    direct = {**_pair("101", "21", "100", "20"), "locktype": "relation", "lock_object": "app.outer_table",
+              "locktag": "3:4:0:0:0:0"}
+    nested = {**_pair("102", "22", "101", "21"), "locktype": "tuple", "lock_object": "app.inner_table",
+              "locktag": "3:9:0:2a:0:5"}
+    item = next(r for r in _collect(tmp_path, _rows([direct, nested])).items if r.metric == "root_waiters")
+    assert supports_table_lock_claim("持有 app.outer_table 表级锁", [item])
+    assert not supports_row_lock_claim("持有 app.inner_table 行锁", [item])
+    item = next(r for r in _collect(tmp_path, _rows([nested])).items if r.metric == "root_waiters")
+    assert supports_row_lock_claim("持有 app.inner_table 行锁", [item])
+    assert not supports_row_lock_claim("持有 app.inner_table(id=42) 行锁", [item])
+
+
+def test_compact_triage_shows_live_waiter_query_and_preserves_a_submittable_template(tmp_path):
+    import json
+    from common.triage.summary import render_triage_stdout
+
+    class Runner:
+        def run(self, name, values):
+            return rows.get(name, [])
+
+    pair = {**_pair("101", "21", "100", "20"), "waiter_query": "update app.orders set state=9 where id=42",
+            "locktag": "3:4:0:0:0:6"}
+    rows = _rows([pair])
+    pack = collect_triage(Runner(), query_text="请定位当前更新为何阻塞", kb_dir=tmp_path/"absent", detail_dir=tmp_path/"details")
+    text = render_triage_stdout(pack, "/tmp/ledger.json")
+    assert pair["waiter_query"] in text and "锁记录 transactionid" in text
+    assert len(text.encode()) <= 2048 and "detail" in text
+    assert json.loads(text.splitlines()[-1])["root_causes"][0]["candidate_id"]

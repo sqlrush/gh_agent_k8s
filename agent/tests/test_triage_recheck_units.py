@@ -228,8 +228,16 @@ def test_idle_blocker_keeps_both_application_actions_in_writing_material(tmp_pat
     assert submitted.result.ok, submitted.result.violations
     assert sorted(a.role for a in submitted.judgment.actions) == sorted(("止血", "根治"))
     _, (facts, instructions) = render_writing_views(ledger, submitted)
-    assert facts.index(options[0]["action"]["text"]) < facts.index(options[1]["action"]["text"])
-    assert "推断" in instructions and "只采到持锁方语句" in instructions
+    first, separator, second = facts.partition("- P1 根治")
+    assert separator and "- P0 止血" in first
+    for section, option in zip((first, second), options):
+        action = option["action"]
+        assert "所据记录=" + "、".join(action["evidence_ids"]) in section
+        assert "目标对象=" + action["target"] in section and "审批状态=" + action["approval"] in section
+        assert action["text"] not in section
+        assert all(clause in section for clause in action["text"].rstrip("。").split("，"))
+    assert "用自己的话讲" in instructions and "没采到等待方语句" in instructions
+    assert "双方语句" not in instructions and "推断" in instructions
 
 
 def test_compact_template_keeps_applicable_rule_when_many_causes_use_space(tmp_path):
@@ -386,7 +394,10 @@ def test_triage_matches_rule_to_measured_state_and_version(tmp_path, state, vers
     assert len(stdout.encode()) <= 2048 and "subagent_type=" not in stdout
     template = json.loads(stdout.splitlines()[-1])
     if precedent:
-        assert template["kb_adoption"]["precedent_matched"] is None
+        assert template["kb_adoption"]["precedent_matched"] is (False if state == "active" else None)
+        if state == "active":
+            assert template["kb_adoption"]["not_adopted_reason"] == "state=active"
+            assert template["kb_adoption"]["rejected_precedent_evidence_ids"] == [template["root_causes"][0]["candidate_id"]]
         assert template["kb_adoption"]["adopted_rule_ids"] == (["GS-HOLD-7"] if rule else [])
         assert "原案现场" in stdout and "原案曾获审批" in stdout and "只有应用不能响应" in stdout
     if state:
@@ -625,8 +636,12 @@ def test_action_candidates_choose_only_current_applicable_lock_knowledge(tmp_pat
     assert all("回收" in a["text"] for a in relief) and all("缩短" in a["text"] for a in prevention)
     active = replace(p, evidence=tuple(replace(e, summary=e.summary.replace("state=idle in transaction", "state=active"))
                                        for e in p.evidence))
-    generic, = action_candidates(active)
-    assert not generic["action"]["kb_ref_id"] and "回收" not in generic["action"]["text"]
+    relief, prevention = [choice["action"] for choice in action_candidates(active)]
+    assert [relief["role"], prevention["role"]] == ["止血", "根治"]
+    for act in (relief, prevention):
+        assert not act["kb_ref_id"] and "回收" not in act["text"]
+        assert act["kind"] == "应用侧处理" and act["executor"] == "应用侧" and act["approval"] == "需要且待审批"
+    assert prevention["target"] == relief["target"] and "持锁区间" in prevention["text"]
 
 
 def test_action_candidates_ignore_unconfirmed_stale_and_unmeasured_load(tmp_path):

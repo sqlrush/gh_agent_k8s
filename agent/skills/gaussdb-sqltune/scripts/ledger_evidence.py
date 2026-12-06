@@ -6,6 +6,14 @@ from common.env_profile.store import instance_key_for
 from common.evidence.ledger import EvidenceItem, append_items, load_ledger, update_ledger
 
 
+def stats_prerequisite(tr):
+    for item in getattr(tr, "limits", ()):
+        if isinstance(item, tuple) and item[0] == "stale_stats":
+            return (f"第一步由 DBA 在低峰对 {item[1]['tables']} 执行 ANALYZE。"
+                    "随后用相同条件复查估算行数和计划，依据新统计评估索引或改写。")
+    return ""
+
+
 def plan_summary(ev):
     plans = ev.plan.strip()
     indexes = [i.definition for i in ev.indexes]
@@ -17,7 +25,7 @@ def plan_summary(ev):
 
 
 def diagnostic_brief(tr, evidence_id=""):
-    lines = [plan_summary(tr.evidence)]
+    lines = [line for line in (stats_prerequisite(tr), plan_summary(tr.evidence)) if line]
     lines.extend("假设索引的估算比较：%s，代价 %g → %g" % (c.ddl, c.orig_cost, c.hypo_cost)
                  for c in tr.verified_indexes)
     if tr.index_verify_note:

@@ -221,7 +221,7 @@ def _contradicts(condition, fact, reason):
 def _refuted(record, rows, reason, roots):
     if not rows or not reason:
         return False
-    notes = [record.get(k) for k in ("distinguishing_evidence", "title", "rule")]
+    notes = [record.get(k) for k in ("distinguishing_evidence", "title", "rule", "historical_observation")]
     notes.extend(_parts(record.get("anti_patterns")))
     condition = normalize(" ".join(str(n) for n in notes if n))
     objects = {o for it in roots for o in it.objects}
@@ -445,12 +445,16 @@ def _rule_operations(rid, row, body, judgment, ledger):
 
 
 def _case_errors(ledger, judgment, cat, env_version, today, refs, roots):
+    from ..triage.knowledge import lock_comparisons
+
     kb = judgment.kb_adoption
     cases = {p["id"]: p for p in ledger.kb_hits.get("precedents", ()) if isinstance(p, Mapping) and p.get("id")}
     matched = {canonical_id(pid, ledger, cat, "precedents") for pid in kb.matched_ids()}
     matched.discard("")
     for pid in matched:
         cases.setdefault(pid, {"id": pid})
+    direct = entries([eid for r in judgment.confirmed_root_causes() for eid in r.confirm_check.chain_closed_ids], ledger)
+    contradicted = {row["case_id"] for row in lock_comparisons(direct, cases.values(), ledger, cat)}
     if refs and matched and not (set(cases) - matched):
         yield "kb_adoption.rejected_precedent_evidence_ids", "gate4.refutation", "同一先例不能同时采用和证伪"
     for pid, hit in cases.items():
@@ -460,11 +464,14 @@ def _case_errors(ledger, judgment, cat, env_version, today, refs, roots):
             if adopted:
                 yield "kb_adoption.precedent_id", "gate4.inapplicable", f"先例 {pid} 不适用于当前环境"
             continue
+        if adopted and pid in contradicted:
+            yield "kb_adoption.precedent_matched", "gate4.refutation", f"先例 {pid} 的根会话状态与本次实测相反，请作为对照"
         if not adopted and not _high_score(case):
             continue
         refuted = not adopted and _refuted(case, refs, kb.not_adopted_reason, roots)
         if not adopted and not refuted:
-            yield "kb_adoption.not_adopted_reason", "gate4.precedent_not_adopted", f"请采用先例 {pid} 或以实测说明区分特征"
+            yield "kb_adoption.not_adopted_reason", "gate4.precedent_not_adopted", (
+                f"请采用先例 {pid}，或在 not_adopted_reason 说明区别并在 rejected_precedent_evidence_ids 引用实测编号")
         for i, act in enumerate(judgment.actions):
             if refuted:
                 continue

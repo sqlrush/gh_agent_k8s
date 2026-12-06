@@ -89,6 +89,16 @@ def test_instance_symptoms_and_precedent_route_to_measurement_before_knowledge()
     assert "先用 gaussdb-login 登录、由诊断技能实测，再回到这里核对适用先例与规范" in knowledge
 
 
+def test_fast_root_cause_request_reserves_a_step_to_submit_the_judgment():
+    prompt = (_ROOT / "AGENTS.md").read_text()
+    skill = (_ROOT / "skills/gaussdb-diagnose/SKILL.md").read_text()
+    route = next(line for line in prompt.splitlines() if line.startswith("| 应急止血 |"))
+    assert "明确要求先留证、先止血" in route
+    assert "正在卡死" not in route and "线上故障" not in route
+    assert "登录、首诊、`render`" in prompt and "最后一个工具步留给提交" in prompt
+    assert "最后一步始终留给提交" in skill and "取得本轮写作素材后" in skill
+
+
 ENV_PATHS = re.compile(r"/data/|/workspace|/nas/|/opt/agent|/run/|/home/")
 
 

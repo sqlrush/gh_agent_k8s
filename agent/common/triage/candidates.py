@@ -4,13 +4,14 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import date, datetime, time, timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
 
-from ..kb import types as kbtypes, versions
+from ..kb import types as kbtypes
 from ..sqlqualify import comparison_tokens
 from ..timeline import TZ_SHANGHAI, parse_ts
 from .dispatch import explicit_select
+from .knowledge import current_source, fallback_options, root_state
 
 
 _PAST_WINDOW = re.compile(
@@ -80,7 +81,7 @@ def _lock_candidate(item, shares, settings, risks):
         return None
     obj = item.objects[0] if item.objects else ""
     primary = ("pid=" + obj) if obj.isdigit() else obj
-    title = "空闲事务持锁阻塞后续请求" if "state=idle in transaction" in item.summary else "根会话持锁阻塞后续请求"
+    title = "空闲事务持锁阻塞后续请求" if root_state(item) == "idle in transaction" else "根会话持锁阻塞后续请求"
     related_shares = [s for s in shares if set(s.objects).intersection(item.objects)]
     related_risks = [r for r in risks if primary in r.objects and isinstance(r.value, dict)
                      and str(r.value.get("pid")) == obj and str(r.value.get("sessionid")) in item.objects]
@@ -165,7 +166,7 @@ def _lock_action(item):
     app = item.objects[1] if len(item.objects) > 1 else ""
     owner = (app + " 的应用负责人" if app not in ("lock", "-") and re.fullmatch(r"[a-z][a-z0-9_-]*", app, re.I)
              else "应用负责人")
-    if "state=idle in transaction" in item.summary:
+    if root_state(item) == "idle in transaction":
         text = f"由{owner}核对持锁会话 {target} 对应的业务请求，确认业务结果后提交或回滚该事务。"
     else:
         text = f"请{owner}核对持锁会话 {target} 的业务请求进度，在事务正常收尾时释放所持的锁。"
@@ -297,19 +298,16 @@ def runbook_action_material(ref, kb_dir=None):
     return {**current, "action": item.sections.get("步骤") or item.sections.get("操作步骤") or ""}
 
 
-def _kb_rows(ledger, item):
+def _kb_rows(ledger, item, catalog=None):
     from ..evidence import kb_policy
 
-    # 环境摘要的第一段为「实例别名｜产品 版本」，别名本身不作为版本号。
-    env = re.split("[，（]", ledger.env_summary.rsplit("｜", 1)[-1], maxsplit=1)[0]
-    profile = {"product": env, "version": env.split()[-1] if env.split() else ""}
-    today = date.today().isoformat()
     rows = []
     for group in ("rules", "runbooks", "precedents"):
         for row in ledger.kb_hits.get(group, ()):
             if not isinstance(row, Mapping) or not isinstance(row.get("id"), str) or not row["id"] or row.get("docset"):
                 continue
-            if row.get("not_applies") or not kb_policy._applicable(row, "", today) or versions.judge(row, profile).state != versions.APPLICABLE:
+            row = kb_policy._source(row, catalog)
+            if not current_source(row, ledger):
                 continue
             if group == "precedents" and (row.get("conclusion") != "已确认" or row.get("superseded")):
                 continue
@@ -335,7 +333,7 @@ def _kb_matches(item, row, description):
     if any(not grounding.supports_action_target(obj, [item]) for obj in grounding.identifiers(description)):
         return False
     if item.source == "triage.lock_chain":
-        if re.search(r"空闲事务|事务内空闲|idle in transaction", description, re.I) and "state=idle in transaction" not in facts:
+        if re.search(r"空闲事务|事务内空闲|idle in transaction", description, re.I) and root_state(item) != "idle in transaction":
             return False
         return bool(_LOCK_SYMPTOM.search(description) or re.search(r"空闲事务|事务内空闲|idle in transaction", description, re.I))
     if item.source == "sqltune.plan":
@@ -348,7 +346,7 @@ def _lock_knowledge(item, base, text):
         return base if re.search(r"(?:收短|缩短).{0,4}事务", text) else None
     if re.search(r"(?:先|优先)由应用侧处理(?:持锁)?事务", text):
         return base
-    if "state=idle in transaction" not in item.summary or not re.search(r"应用|连接池", text):
+    if root_state(item) != "idle in transaction" or not re.search(r"应用|连接池", text):
         return None
     methods = ((r"(?:回收|归还|释放).{0,8}连接", "回收对应的空闲连接"),
                (r"回滚.{0,8}事务", "回滚该事务"))
@@ -407,12 +405,13 @@ def _permitted(action, rows):
 
 def _action_options(item, base, rows):
     bases = [base]
-    if (item.source == "triage.lock_chain" and base.kind == "应用侧处理"
-            and "state=idle in transaction" in item.summary):
+    state = root_state(item)
+    if state in ("active", "idle in transaction") and base.kind == "应用侧处理":
+        boundary = ("将可独立的耗时步骤移至事务外，在保持业务原子性的前提下缩短持锁区间。"
+                    if state == "active" else "缩短持锁区间，确保业务完成时提交、异常退出时回滚。")
         bases.append(_action(
             item, base.target, "应用侧处理",
-            f"请应用负责人沿持锁会话 {base.target} 对应的请求核对事务边界，缩短持锁区间，"
-            "确保业务完成时提交、异常退出时回滚。",
+            f"请应用负责人核对持锁会话 {base.target} 对应请求的事务边界，" + boundary,
             "在测试环境覆盖正常和异常退出，确认请求结束时事务也已结束，再复查同业务的阻塞链。",
             "调整事务边界须保持业务操作的原子性，经测试和发布审批后实施。",
             executor="应用侧", approval="需要且待审批", role="根治"))
@@ -437,6 +436,7 @@ def action_candidates(ledger):
         if base is None:
             continue
         rows = _kb_rows(ledger, item)
+        fallbacks = fallback_options(item, rows)
         codes = {"应用侧处理": "APP", "复查观察": "CHECK", "建索引": "IDX", "收集统计信息": "STATS", "合并小事务": "BATCH"}
         seen = set()
         for action in _action_options(item, base, rows):
@@ -446,6 +446,9 @@ def action_candidates(ledger):
             if action.kb_ref_id:
                 code += "-" + action.kb_ref_id
             if code not in seen and _permitted(action, rows):
-                result.append({"candidate_id": code, "cause_candidate_id": item.id, "action": action.to_dict()})
+                choice = {"candidate_id": code, "cause_candidate_id": item.id, "action": action.to_dict()}
+                if fallbacks and action.role == "止血" and action.kind == "应用侧处理":
+                    choice["conditional_fallbacks"] = fallbacks
+                result.append(choice)
                 seen.add(code)
     return result

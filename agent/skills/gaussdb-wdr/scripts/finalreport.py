@@ -29,7 +29,7 @@ from appendix import (  # noqa: F401  (测试与旧调用方仍按 finalreport.x
 )
 from common.reports import metric_text
 from model import display_rows
-from mdreport import cut_fulltext, emit_markdown, split_tables
+from mdreport import cut_fulltext, emit_markdown, emit_overview, split_tables
 from util import minutes_text, trunc
 import wdr_degrade  # 「无法查询的部分」同因合并(2026-12-01 v1.5.5 N1)
 
@@ -102,7 +102,12 @@ class _ReportModel:
     nothing_collected: bool = False
 
 
-def format_suggestion(s: Suggestion) -> str:
+def format_suggestion(s: Suggestion, overview: bool = False) -> str:
+    if overview:
+        terms = (["需人工执行"] if s.manual else []) + ([s.risk + "风险"] if s.risk else [])
+        if s.validation and s.validation.status == "verified" and s.validation.evidence:
+            terms.append(s.validation.evidence)
+        return s.text + ("（" + "，".join(terms) + "）" if terms else "")
     out = s.text + "  风险:" + s.risk
     if s.manual:
         out += " [需人工执行]"
@@ -118,7 +123,7 @@ def default_priority(sev: Severity) -> str:
     return PRIORITIES[1] if sev >= Severity.WARN else PRIORITIES[2]
 
 
-def build_model(ev: Evidence, r: Rechecked, in_: object = None, kb_dir=None) -> _ReportModel:
+def build_model(ev: Evidence, r: Rechecked, in_: object = None, kb_dir=None, *, overview=False) -> _ReportModel:
     labels = {f.code: metric_text(f.metric) or f.dimension for f in ev.findings}
     def claim(text):
         return re.sub(r"\bWDR_[A-Z_]+\b", lambda m: labels.get(m[0], "无对应实测发现"),
@@ -141,7 +146,7 @@ def build_model(ev: Evidence, r: Rechecked, in_: object = None, kb_dir=None) -> 
             app_view=claim(getattr(inf, "app_view", "")), mechanism=claim(getattr(inf, "mechanism", "")),
             priority=getattr(inf, "priority", "") or default_priority(a.ev.severity))
         for s in a.verified:
-            fv.suggestions.append(format_suggestion(s))
+            fv.suggestions.append(format_suggestion(s, overview=overview))
         lines, dropped = kbrefs.resolve(getattr(inf, "kb_refs", []), kb_dir)
         fv.kb_lines = lines
         m.kb_dropped.extend("%s · %s" % (fv.name, x) for x in dropped)
@@ -181,13 +186,15 @@ def render_report(
     appendix_dir=None,
 ) -> str:
     """kb_dir:核对知识引用用的知识库目录;不给就按 $GSDB_KB_DIR / 安装根下的 kb/ 找。"""
-    r = recheck(ev, in_)
-    m = build_model(ev, r, in_, kb_dir if kb_dir is not None else kbrefs.default_kb_dir())
+    r = recheck(ev, in_, match_sql_id=fmt == "overview")
+    m = build_model(ev, r, in_, kb_dir if kb_dir is not None else kbrefs.default_kb_dir(), overview=fmt == "overview")
+    if fmt == "overview":
+        return emit_overview(m)
     if fmt in ("md", ""):
         return emit_markdown(m, compact_appendix=compact_appendix, appendix_dir=appendix_dir)
     if fmt == "ansi":
         return _emit_ansi(m, not no_color)
-    raise ValueError(f"--format {fmt!r}: must be md or ansi")
+    raise ValueError(f"--format {fmt!r}: must be md, ansi or overview")
 
 
 # ---- markdown emitter ----

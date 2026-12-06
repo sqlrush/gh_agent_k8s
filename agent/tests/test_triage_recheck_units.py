@@ -10,7 +10,7 @@ import pytest
 
 from common.evidence.ledger import EvidenceItem
 from common.triage import budget, compare, dispatch, pack, summary
-from common.triage.candidates import candidate_causes
+from common.triage.candidates import action_candidates, candidate_causes
 
 
 def _compare(current, baseline):
@@ -157,26 +157,35 @@ def test_current_fact_questions_and_empty_wdr_have_no_parallel_branches(tmp_path
     assert [br.id for br in items] == ["B_WDR_LOAD"]
 
 
-def test_action_templates_show_measured_target_without_choosing_action_or_authority(tmp_path):
+def _selected_action(p, selection):
+    row, = (r for r in action_candidates(p) if r["candidate_id"] == selection["candidate_id"])
+    assert "approval" not in selection and "text" not in selection
+    return row["action"]
+
+
+def test_action_templates_select_measured_target_without_granting_authority(tmp_path):
     p = _triage(tmp_path, "更新卡住，请检查锁阻塞", _live_blocker())
     full_action, = summary.build_judgment_template(p)["actions"]
     compact_action, = json.loads(summary.render_triage_stdout(p).splitlines()[-1])["actions"]
-    for action in (full_action, compact_action):
+    assert full_action["candidate_id"] == compact_action["candidate_id"]
+    for selection in (full_action, compact_action):
+        action = _selected_action(p, selection)
         assert action["target"] == p.candidate_causes[0]["primary_object"] == "pid=7"
-        assert action["kind"] == action["executor"] == action["approval"] == "未知"
-        assert action["text"] == "" and not action.get("owner")
+        assert action["kind"] == "应用侧处理" and action["executor"] == "应用侧"
+        assert action["approval"] == "需要且待审批" and action["manual"]
 
 
 def test_closed_lock_triage_keeps_approval_pending_out_of_executable_actions(tmp_path):
     pack = _triage(tmp_path, "订单更新被锁住", _live_blocker())
     output = summary.render_triage_stdout(pack, "/tmp/current_ledger.json")
     assert "下一步直接 render" in output
-    assert "应用侧" in output and "未获本次审批" in output
-    assert "收短事务" in output and "应用侧处理" in output
+    assert "应用负责人" in output and "确认业务结果后" in output
     assert "--judgment=-" in output
-    action, = json.loads(output.splitlines()[-1])["actions"]
-    assert action["target"].startswith("pid=") and action["approval"] == "未知"
-    assert action["text"] == ""
+    selection, = json.loads(output.splitlines()[-1])["actions"]
+    action = _selected_action(pack, selection)
+    assert action["target"] == "pid=7" and action["approval"] == "需要且待审批"
+    assert action["kind"] == "应用侧处理" and action["manual"]
+    assert all(row["action"]["kind"] != "结束会话" for row in action_candidates(pack))
 
 
 def test_compact_template_keeps_applicable_rule_when_many_causes_use_space(tmp_path):
@@ -187,14 +196,18 @@ def test_compact_template_keeps_applicable_rule_when_many_causes_use_space(tmp_p
     tpl = json.loads(out.splitlines()[-1])
     assert len(out.encode()) <= 2048
     assert tpl["kb_adoption"]["adopted_rule_ids"] == ["GS-DEMO"]
-    assert tpl["actions"][0]["approval"] == "未知"
+    action = _selected_action(p, tpl["actions"][0])
+    assert action["kb_ref_id"] == "GS-DEMO" and action["approval"] == "需要且待审批"
 
 
 def test_parallel_lock_plan_gives_same_approval_scope_before_submission(tmp_path):
     pack = _triage(tmp_path, "上线后更新卡住，请查锁阻塞和近期变更", _live_blocker(), session_handle="demo")
     output = summary.render_triage_stdout(pack, "/tmp/ledger.json")
     assert "mode=fanout" in output
-    assert "未获本次审批" in output and "应用侧处理" in output
+    selection, = json.loads(output.splitlines()[-1])["actions"]
+    action = _selected_action(pack, selection)
+    assert action["kind"] == "应用侧处理" and action["approval"] == "需要且待审批"
+    assert selection["candidate_id"] in output.split("判断模板")[0] and "确认业务结果后" in output
     assert "B_LOCK" in output and "B_CHANGE" in output and "已核实证据组" in output
     assert len(output.encode()) <= 2048
 
@@ -333,7 +346,10 @@ def test_triage_matches_rule_to_measured_state_and_version(tmp_path, state, vers
         assert template["kb_adoption"]["adopted_rule_ids"] == (["GS-HOLD-7"] if rule else [])
         assert "原案现场" in stdout and "原案曾获审批" in stdout and "只有应用不能响应" in stdout
     if state:
-        assert template["actions"][0]["approval"] == "未知"
+        action = _selected_action(p, template["actions"][0])
+        assert action["approval"] == "需要且待审批" and action["executor"] == "应用侧"
+        assert action["kb_ref_id"] == ("GS-HOLD-7" if rule else "")
+        assert "已审批" not in action["text"] and "断开" not in action["text"]
     else:
         assert not template.get("actions") and not p.candidate_causes
     assert "GS-RESOLVED-IN-OLD-CASE" not in stdout
@@ -498,8 +514,143 @@ def test_degraded_lock_answer_identifies_the_measured_chain_only_for_its_window(
 def test_lock_submission_hint_leaves_extra_application_changes_unselected(tmp_path):
     live = _triage(tmp_path, "订单更新被阻塞", _live_blocker())
     output = summary.render_triage_stdout(live)
-    assert "每个根因选择已有依据的动作" in output
-    assert "可只交一项" in output
+    assert "选择根因与处置编号" in output
     assert len(output.encode()) <= 2048
-    action, = json.loads(output.splitlines()[-1])["actions"]
-    assert action["approval"] == "未知" and action["text"] == ""
+    selection, = json.loads(output.splitlines()[-1])["actions"]
+    action = _selected_action(live, selection)
+    assert action["approval"] == "需要且待审批" and action["evidence_ids"] == [live.candidate_causes[0]["candidate_id"]]
+    assert all(s not in action["text"] for s in ("结束会话", "重启连接池", "外部接口"))
+
+
+def test_action_candidates_survive_plan_branch_without_crossing_roots(tmp_path):
+    from common.evidence import ActionItem, RootCause, from_triage_pack, merge_branch_results
+    from common.evidence.grounding import action_scope_error
+    from common.triage.candidates import action_candidates
+
+    sql = "SELECT amount FROM app.invoice WHERE due = 3"
+    p = _triage(tmp_path, "更新卡住，报表查询也慢：" + sql, _live_blocker())
+    ledger = from_triage_pack(p, query_text=p.query_text)
+    lock, = action_candidates(p)
+    assert [lock] == action_candidates(ledger)
+    observed = "本次语句 " + sql + "。估算执行计划：Seq Scan on invoice\n Filter: (due = 3)。已核对索引目录：未查到索引"
+    branch = {"id": "plan", "evidence": [{"source": "sqltune.plan", "metric": "observed_plan",
+                                           "summary": observed, "objects": ["app.invoice"]}]}
+    updated = merge_branch_results(ledger, [branch])
+    locked, index = action_candidates(updated)
+    assert lock == locked and index["candidate_id"] != lock["candidate_id"]
+    assert [row["action"]["target"] for row in (lock, index)] == ["pid=7", "app.invoice"]
+    assert index["action"]["kind"] == "建索引" and " (due) " in index["action"]["text"] and "测试库" in index["action"]["text"]
+    for candidate in (lock, index):
+        direct = candidate["cause_candidate_id"]
+        act = ActionItem.from_dict(candidate["action"])
+        root = RootCause.from_dict({"primary_object": act.target, "evidence_ids": [direct]})
+        assert act.evidence_ids == (direct,) and act.why and act.verify and act.risk_reason and act.manual
+        assert act.approval != "需要且已取得" and not action_scope_error(act, root, updated)
+    other = replace(updated.items[-1], summary=observed.replace("WHERE due = 3", "WHERE due = 9"))
+    assert action_candidates(replace(updated, items=(*ledger.items, other))) == [lock]
+    covered = replace(updated.items[-1], summary=observed.replace("未查到索引", "CREATE INDEX ix ON app.invoice USING btree (due)"))
+    assert action_candidates(replace(updated, items=(*ledger.items, covered)))[1]["action"]["kind"] == "复查观察"
+
+
+def test_action_candidates_choose_only_current_applicable_lock_knowledge(tmp_path):
+    from common.triage.candidates import action_candidates
+
+    p = replace(_triage(tmp_path, "更新卡住", _live_blocker()), env_summary="demo｜openGauss 5.0.3，主库")
+    body = "空闲事务持锁时优先由应用侧回收连接池并缩短事务边界。"
+    required = {"id": "GS-XACT-002", "severity": "强制", "rule": body, "versions": ["5.0.*"]}
+    book = {"id": "RB-XACT-001", "title": "空闲事务持锁", "steps": ["请应用负责人回收异常连接。"]}
+    case = {"id": "S2-20250120", "title": "空闲事务持锁", "action": body, "conclusion": "已确认"}
+    rules = [
+        {**required, "id": "R-old", "expires_at": "2000-01-01"},
+        {**required, "id": "R-other", "objects": ["app.other"]},
+        {**required, "id": "R-version", "versions": ["7.0.*"]},
+        {**required, "id": "R-deprecated", "superseded_by": "R-new"},
+        {**required, "id": "R-stats", "rule": "查询遇到全表扫描时必须收集统计信息。"},
+        required,
+    ]
+    p = replace(p, kb_hits={"rules": rules, "runbooks": [book], "precedents": [case, {**case, "id": "S-old", "superseded": [1]}]})
+    acts = [row["action"] for row in action_candidates(p)]
+    assert [a["kb_ref_id"] for a in acts] == [required["id"], book["id"], case["id"]]
+    assert all(a["kind"] == "应用侧处理" and "回收" in a["text"] and a["approval"] != "需要且已取得" for a in acts)
+    assert "缩短" in acts[0]["text"]
+    active = replace(p, evidence=tuple(replace(e, summary=e.summary.replace("state=idle in transaction", "state=active"))
+                                       for e in p.evidence))
+    generic, = action_candidates(active)
+    assert not generic["action"]["kb_ref_id"] and "回收" not in generic["action"]["text"]
+
+
+def test_action_candidates_ignore_unconfirmed_stale_and_unmeasured_load(tmp_path):
+    from common.evidence import from_triage_pack
+    from common.triage.candidates import action_candidates
+
+    p = _triage(tmp_path, "更新卡住", _live_blocker())
+    ledger = from_triage_pack(p, query_text=p.query_text)
+    for subject in (replace(ledger, query_text="昨晚更新为何阻塞"),
+                    replace(ledger, items=tuple(replace(e, ts="2000-01-01 10:00:00") for e in ledger.items)),
+                    replace(ledger, items=tuple(replace(e, confirmed=False) for e in ledger.items)),
+                    replace(ledger, items=tuple(replace(e, kind="inferred") for e in ledger.items)),
+                    replace(ledger, items=tuple(replace(e, value=0) for e in ledger.items))):
+        assert not action_candidates(subject)
+    delta = EvidenceItem("E1", "triage.sql_delta", "语句 19 故障窗口调用及累计耗时均增加", metric="sql_calls_surge",
+                         value=6000, baseline=350, objects=("19", "app.invoice"))
+    rule = {"id": "GS-XACT-003", "rule": "高频小事务写入必须优先应用侧合并小事务。"}
+    measured = replace(ledger, query_text="哪些调用推高了总耗时", items=(delta,), kb_hits={"rules": [rule]})
+    read, = action_candidates(measured)
+    assert read["action"]["kind"] == "复查观察" and read["action"]["target"] == "19" and not read["action"]["kb_ref_id"]
+    batch, = action_candidates(replace(measured, items=(replace(delta, summary=delta.summary + "，实测为高频小事务逐条提交"),)))
+    assert batch["action"]["kind"] == "合并小事务" and batch["action"]["kb_ref_id"] == rule["id"]
+
+
+@pytest.mark.parametrize("started,sampled,allowed", [
+    ("2026-10-20 09:00:05", "9:00", True),
+    ("2026-10-20 09:00:05", "09:00:04", False),
+    ("2026-10-20 09:00:05", "09:00:06", True),
+    ("2026-10-20 23:59:59", "00:00:02", True),
+    ("2026-10-20 09:00:05", "2026-10-20 09:00:06", True),
+    ("2026-10-20 09:00:05", "2026-10-19 09:00:06", False),
+])
+def test_action_candidates_plan_clock_belongs_to_this_diagnosis(started, sampled, allowed):
+    from common.evidence import EvidenceLedger
+    from common.timeline import parse_ts
+
+    plan = EvidenceItem("E1", "sqltune.plan", "本次语句 SELECT * FROM app.invoice。估算执行计划：Seq Scan on invoice。",
+                        ts=sampled, metric="observed_plan", objects=("app.invoice",))
+    ledger = EvidenceLedger("l", "demo", "openGauss 5.0.3", started_at=parse_ts(started).timestamp(), items=(plan,))
+    assert bool(action_candidates(ledger)) == allowed
+
+
+def test_action_candidates_use_only_steps_and_prerequisites_of_the_hit_runbook(tmp_path):
+    from common.kb.feature_recall import Ref
+    from common.triage.candidates import runbook_action_material
+
+    ref = Ref("runbook:RB-LCK-001", "runbook", "空闲事务持锁", 1, meta={"file": "runbooks/demo/RB-LCK-001.md"})
+    file = tmp_path / ref.meta["file"]
+    file.parent.mkdir(parents=True)
+    body = """---
+id: RB-LCK-001
+type: runbook
+title: 空闲事务持锁
+topics: [lock]
+source: 内部手册
+---
+## 摘要
+核对持锁连接并从应用侧处理。
+## 步骤
+先由应用侧回收空闲连接。
+## 执行前提
+业务负责人核实事务归属并确认可回收。
+"""
+    file.write_text(body, encoding="utf-8")
+    extracted = runbook_action_material(ref, tmp_path)
+    (tmp_path / "kb.yaml").write_text("embeddings: {source: none}\n")
+    p = pack.collect_triage(Runner(_live_blocker()), query_text="空闲事务持锁且更新卡住，先由应用侧回收空闲连接吗",
+                            kb_dir=tmp_path, detail_dir=tmp_path / "details")
+    assert p.kb_hits["runbooks"][0]["action"] == extracted["action"]
+    candidate, = action_candidates(p)
+    assert candidate["action"]["kb_ref_id"] == ref.short_id and "回收" in candidate["action"]["text"]
+    assert candidate["action"]["kb_conditions"] == ["业务负责人核实事务归属并确认可回收。"]
+    file.write_text(body.replace("id: RB-LCK-001", "id: RB-LCK-002"), encoding="utf-8")
+    assert "action" not in runbook_action_material(ref, tmp_path)
+    assert "action" not in runbook_action_material(replace(ref, meta={"file": "../RB-LCK-001.md"}), tmp_path)
+    cached = replace(ref, sections={"步骤": "归还对应的连接。", "执行前提": "经业务确认。"})
+    assert runbook_action_material(cached, tmp_path) == {"action": "归还对应的连接。", "action_conditions": ["经业务确认。"]}

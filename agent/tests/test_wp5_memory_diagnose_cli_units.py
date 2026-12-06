@@ -315,12 +315,24 @@ def test_degraded_stdin_reply_matches_its_stored_conclusion_and_tool_call(tmp_pa
 
 def test_retry_explains_how_to_resubmit_using_original_evidence(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("GSDB_HOME", str(tmp_path))
-    path = save_ledger(_make_ledger())
+    ledger = _make_ledger()
+    cli_mod = _load_diagnose_module()
+    path = save_ledger(ledger)
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(_valid_confirmed_dict(actions=[]))))
-    assert _load_diagnose_module().main(["render", "--ledger", str(path), "--judgment=-"]) == 2
+    assert cli_mod.main(["render", "--ledger", str(path), "--judgment=-"]) == 0
+    assert "写作素材" in capsys.readouterr().out and load_ledger(path).retry_count == 0
+
+    lock = replace(ledger.items[1], metric="root_waiters", objects=("1001",),
+                   summary="根会话 pid=1001，state=idle in transaction，阻塞 24 个会话")
+    ledger = replace(ledger, items=(lock,), eval_window={}, query_text="当前更新为什么被锁住")
+    path = save_ledger(ledger)
+    available, = cli_mod.action_candidates(ledger)
+    bad = {"status": "confirmed", "root_causes": [{"candidate_id": lock.id}],
+           "actions": [{"candidate_id": "A-E999-APP"}]}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(bad)))
+    assert cli_mod.main(["render", "--ledger", str(path), "--judgment=-"]) == 2
     captured = capsys.readouterr()
-    assert "gate3.empty_text" in captured.err and "原候选" in captured.err
-    assert "处置单独成句" in captured.err and "无需查阅脚本源码" in captured.err
+    assert "可选根因编号：" + lock.id in captured.err and "可选处置编号：" + available["candidate_id"] in captured.err
     assert "GSDB_RENDER_" not in captured.out
 
 
@@ -395,6 +407,7 @@ def test_diagnose_cli_merge_branches_confirm_recheck_and_emergency(tmp_path, mon
     assert cli_mod.main(["confirm", "--ledger", str(lpath), "--pid", "1001", "--table", "orders"]) == 0
     cf_out = json.loads(capsys.readouterr().out)
     assert len(cf_out["risks"]) == 2 and len(cf_out["added_evidence"]) == 3
+    assert "action_candidates" in mb_out and "action_candidates" in cf_out
 
     good_file = tmp_path / "good.json"
     data = _valid_confirmed_dict()
@@ -548,6 +561,23 @@ def test_diagnose_cli_triage_creates_ledger_and_compact_summary(tmp_path, monkey
     assert len(out.encode("utf-8")) <= 2048
 
 
+def test_plan_branch_returns_observed_plan_actions_in_same_call(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path))
+    cli_mod = _load_diagnose_module()
+    plan = EvidenceItem(id="E7", source="sqltune.plan", metric="observed_plan", objects=("app.orders",),
+                        summary="本次语句 select id from app.orders。估算执行计划：Seq Scan on orders。已核对索引目录。")
+    ledger = replace(_make_ledger(), items=(plan,), eval_window={}, query_text="查询变慢：select id from app.orders")
+    path = str(save_ledger(ledger))
+    def run_plan(command):
+        assert pathlib.Path(command[1]).name == "sqltune.py"
+        assert command[2:] == ["--ledger", path, "--format", "brief", "--sql-stdin"]
+        return cli_mod.subprocess.CompletedProcess(command, 0)
+    monkeypatch.setattr(cli_mod.subprocess, "run", run_plan)
+    assert cli_mod.main(["plan-branch", "--sql-stdin", "--ledger", path]) == 0
+    choice, = json.loads(capsys.readouterr().out)["action_candidates"]
+    assert choice["cause_candidate_id"] == plan.id and choice["action"]["evidence_ids"] == [plan.id]
+
+
 def test_triage_judgment_template_passes_gate_on_first_try(tmp_path, monkeypatch, capsys):
     """首诊包输出的判断模板填入文字后应能一次通过证据门(retry_count=0)。"""
     monkeypatch.setenv("GSDB_HOME", str(tmp_path))
@@ -577,7 +607,9 @@ def test_triage_judgment_template_passes_gate_on_first_try(tmp_path, monkeypatch
     tpl["actions"][0]["text"] = "请应用侧排查并重启 order-api 异常连接，需人工执行"
     tpl["root_causes"][0]["impact"] = "后续写入等待"
     tpl["actions"][0].update(why="释放事务持有的锁", verify="复查等锁写入", risk_reason="事务将回滚")
-    assert not prepare_submission(load_ledger(payload["ledger_file"]), tpl).result.ok
+    checked = prepare_submission(load_ledger(payload["ledger_file"]), tpl)
+    assert checked.result.ok and "重启" not in checked.judgment.actions[0].text
+    assert checked.judgment.actions[0].candidate_id == payload["pack"]["action_candidates"][0]["candidate_id"]
     tpl["actions"][0].update(text="请应用侧回收 order-api 的异常持锁连接", kind="应用侧处理",
                              executor="应用侧", approval="不需要")
     jfile = tmp_path / "j.json"

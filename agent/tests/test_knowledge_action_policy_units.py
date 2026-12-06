@@ -130,12 +130,12 @@ CASE = {"id": "S2-20250120", "type": "case", "score": 0.9, "conclusion": "已确
     ("不得不把数据库侧强制结束会话作为首选", True, True),
     ("不用审批就强制结束数据库会话", True, True),
 ])
-def test_session_prohibition_tracks_the_action_target(text, forbidden, actionable):
+def test_session_prohibition_tracks_the_action_target(text, forbidden, actionable, assert_discarded_action):
     assert kb_policy._action_matches(CASE["anti_patterns"][0], text) == forbidden
     if actionable:
         assert ("gate4.anti_pattern" in {v.rule for v in decide(text, case=CASE).violations}) == forbidden
     else:
-        # 仅含否定/无关日志清理而无可落地止血动作时，不触发禁忌误杀，但提交入口不能静默清空 actions 后放行（R2-S1）。
+        # 否定或无关步骤不构成可执行的处置，在素材中留痕。
         assert "gate4.anti_pattern" not in {v.rule for v in decide("先归还应用侧连接；" + text, case=CASE).violations}
         item = EvidenceItem("E1", "triage.lock_chain", "app.orders 的空闲事务持锁阻塞 3 个等待会话",
                             objects=("app.orders",), category="lockwait", metric="waiters", value=3, ts="10:02")
@@ -151,8 +151,7 @@ def test_session_prohibition_tracks_the_action_target(text, forbidden, actionabl
                            "evidence_ids": ["E1"], "confirm_check": checks},
         })
         sub = prepare_submission(ledger, judgment, env_profile={"version": "505.2.1"})
-        assert not sub.result.ok
-        assert "gate3.empty_text" in {v.rule for v in sub.result.violations}
+        assert_discarded_action(sub, text)
         assert "gate4.anti_pattern" not in {v.rule for v in sub.result.violations}
 
 

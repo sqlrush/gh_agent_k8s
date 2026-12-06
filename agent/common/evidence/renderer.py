@@ -454,6 +454,10 @@ def _render_confirmed_brief(
             lines.extend(_format_action_brief(replace(act, evidence_ids=bound_ids), ledger,
                                                cause_title=(root.title or root.primary_object) if root else "",
                                                catalog=catalog))
+    covered = {r.id for a in judgment.actions if (r := resolve_action_root(a, roots, ledger))}
+    for root in roots:
+        if root.id not in covered:
+            lines.append(f"- {root.title or root.primary_object}：本次没有能落地的处置建议，需要人工判断。")
 
     root_evidence = {eid for rc in roots for eid in root_ids(rc)}
     cited = root_evidence | {eid for act in judgment.actions for eid in act.evidence_ids}
@@ -606,6 +610,9 @@ def render_writing_views(
         facts.extend(["", *comparison])
     edits = dict.fromkeys((*submitted.corrections, *(corrections or ())))
     audit = _audit_lines(excluded, edits)
+    notes = [a.note for a in judgment.actions if a.candidate_id and a.note]
+    if notes:
+        audit.extend(["", "### 提交者的补充说明（留供查证）", *("- " + json.dumps(n, ensure_ascii=False) for n in notes)])
     if history:
         audit.extend(["", "### 旧案原文（保留供查证）", *history])
     instructions.append("直接回答用户。正文依据仅限以上选定事实、适用知识及提交的建议。")

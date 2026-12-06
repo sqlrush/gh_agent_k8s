@@ -143,6 +143,13 @@ def test_bound_retry_retains_a_checked_fallback_without_publishing_until_selecte
     ledger = _make_ledger(started_at=stamp)
     path = save_ledger(ledger)
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(_valid_confirmed_dict(actions=[]))))
+    assert diagnose.main(["render", "--ledger", str(path), "--judgment=-"]) == 0
+    assert load_latest(ledger.instance_key).status == "confirmed"
+    capsys.readouterr()
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path / "retry"))
+    path = save_ledger(ledger)
+    forged = _valid_confirmed_dict(actions=[{"candidate_id": "A-E999-FAKE"}])
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(forged)))
     assert diagnose.main(["render", "--ledger", str(path), "--judgment=-"]) == 2
     raw = capsys.readouterr()
     assert raw.out.startswith("GSDB_RENDER_RETRY ") and not load_latest(ledger.instance_key)

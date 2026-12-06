@@ -306,6 +306,8 @@ class ActionItem:
     kind: str = UNKNOWN_ACTION_FIELD
     executor: str = UNKNOWN_ACTION_FIELD
     approval: str = UNKNOWN_ACTION_FIELD
+    candidate_id: str = ""
+    note: str = ""
 
     def __post_init__(self):
         for name, valid in (("kind", ACTION_KINDS), ("executor", ACTION_EXECUTORS), ("approval", ACTION_APPROVALS)):
@@ -332,6 +334,10 @@ class ActionItem:
         }
         if self.root_cause_id:
             out["root_cause_id"] = self.root_cause_id
+        if self.candidate_id:
+            out["candidate_id"] = self.candidate_id
+        if self.note:
+            out["note"] = self.note
         if self.role:
             out["role"] = self.role
         if self.why:
@@ -363,6 +369,8 @@ class ActionItem:
             kind=data.get("kind"),
             executor=data.get("executor"),
             approval=data.get("approval"),
+            candidate_id=str(data.get("candidate_id") or "").strip(),
+            note=str(data.get("note") or "").strip(),
         )
 
 

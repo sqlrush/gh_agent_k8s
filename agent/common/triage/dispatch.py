@@ -91,7 +91,8 @@ def branch_command(branch: DispatchBranch, plan: DispatchPlan, ledger_path: str 
     prefix = branch.command if branch.command.startswith("python3 ") else "python3 " + branch.command
     args = list(branch.args)
     if branch.skill == "gaussdb-sqltune" and ledger_path:
-        args.extend(("--ledger", ledger_path, "--format", "brief"))
+        prefix = "python3 $GSDB_SKILLS_DIR/gaussdb-diagnose/scripts/diagnose.py plan-branch"
+        args.extend(("--ledger", ledger_path))
     until = min(plan.started_at + plan.render_deadline_s, time.time() + plan.branch_timeout_s)
     cmd = prefix + " " + shlex.join(args + ["--branch-deadline", str(int(until))])
     if branch.stdin:

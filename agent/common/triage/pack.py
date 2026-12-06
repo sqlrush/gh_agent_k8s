@@ -12,13 +12,14 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .. import action_risk, config as gconfig
 from .. import timeline as tl
+from ..env_profile.parsers import build_summary_line
 from ..lockmodes import LOCK_MODES, conflicts
 from ..grmp.safe_call import SafeResult, collect_stale_findings, format_unavailable, safe_run
 from ..kb import env_weight as kbenv
 from ..kb import query as kbquery
 from ..kb import types as kbtypes
 from . import assessment, budget as tbudget
-from .candidates import candidate_causes, fact_question, historical_question
+from .candidates import action_candidates, candidate_causes, fact_question, historical_question, kb_action_conditions, runbook_action_material
 from .dispatch import _CHANGE_CORROBORATION_RE, _SYS_OBJ_PREFIXES, _extract_sql_objects, _has_lock_conflict_signals
 from . import changes as tchanges
 from . import dispatch as tdispatch
@@ -130,6 +131,7 @@ class TriagePack:
             "kb_hits": self.kb_hits,
             "evidence": [e.to_dict() for e in self.evidence],
             "candidate_causes": self.candidate_causes,
+            "action_candidates": action_candidates(self),
             "timeline": [e.to_dict() for e in self.timeline],
             "stop_decision": self.stop_decision.to_dict(),
             "dispatch_plan": self.dispatch_plan.to_dict() if self.dispatch_plan else None,
@@ -317,35 +319,31 @@ def analyze_lock_chain(
     )
 
 
-def _kb_hits_from_result(res: kbquery.QueryResult) -> Dict[str, List[Dict[str, Any]]]:
+def _kb_hits_from_result(res: kbquery.QueryResult, kb_dir=None) -> Dict[str, List[Dict[str, Any]]]:
     out: Dict[str, List[Dict[str, Any]]] = {"precedents": [], "rules": [], "runbooks": [], "defects": [], "docs": []}
     if not res.status.attached or not res.items:
         return out
     item = res.items[0]
     for c in item.cases[:3]:
-        dist_ev = (
-            c.sections.get("区分证据")
-            or (c.meta.get("sections") or {}).get("区分证据")
-            or ""
-        )
+        conditions = kb_action_conditions(c)
+        dist_ev = c.sections.get("区分证据") or (c.meta.get("sections") or {}).get("区分证据") or ""
         out["precedents"].append({
-            "id": c.short_id, "title": c.title, "score": c.score,
-            "conclusion": c.meta.get("conclusion", ""),
+            **conditions, "id": c.short_id, "title": c.title, "score": c.score,
+            "conclusion": c.meta.get("conclusion", ""), "action": c.sections.get("处置", ""),
             "distinguishing_evidence": str(dist_ev).strip()[:200],
             "historical_observation": str(c.sections.get("现场") or "").strip()[:200],
-            "versions": list(c.meta.get("versions") or []) if isinstance(c.meta.get("versions"), (list, tuple)) else ([str(c.meta.get("versions"))] if c.meta.get("versions") else []),
-            "superseded": list(c.meta.get("superseded") or []),
-            "expires_at": str(c.meta.get("expires_at") or ""),
-            "anti_patterns": list(c.meta.get("anti_patterns") or []),
-            "action_conditions": kbtypes.as_list(c.meta.get("action_conditions")),
-            "related_runbooks": list(c.meta.get("related_runbooks") or []),
+            "versions": list(kbtypes.as_list(c.meta.get("versions"))),
+            "superseded": c.meta.get("superseded") or [], "expires_at": str(c.meta.get("expires_at") or ""),
+            "anti_patterns": list(kbtypes.as_list(c.meta.get("anti_patterns"))),
+            "action_conditions": kbtypes.as_list(conditions.get("action_conditions")),
+            "related_runbooks": list(kbtypes.as_list(c.meta.get("related_runbooks"))),
         })
     for cl in item.clauses:
         out["rules"].append({"id": cl.short_id, "title": cl.title, "score": cl.score,
-                             **kbquery.rule_metadata(cl)})
+                             **kb_action_conditions(cl), **kbquery.rule_metadata(cl)})
     for r in item.typed:
         if r.kind == "runbook":
-            out["runbooks"].append({"id": r.short_id, "title": r.title, "score": r.score})
+            out["runbooks"].append({"id": r.short_id, "title": r.title, "score": r.score, **runbook_action_material(r, kb_dir)})
         elif r.kind == "defect":
             out["defects"].append({"id": r.short_id, "title": r.title, "verdict": r.meta.get("_applies", ""), "score": r.score})
         elif r.kind == "product":
@@ -685,8 +683,8 @@ def _enrich_kb(initial, features, query_text, env_profile, kb_dir, deadline, ski
         result = enriched.get("kb", result)
         skipped.extend(errors)
     if isinstance(result, kbquery.QueryResult):
-        return _kb_hits_from_result(result)
-    return {"precedents": [], "rules": [], "runbooks": [], "defects": [], "docs": []}
+        return _kb_hits_from_result(result, kb_dir)
+    return {key: [] for key in ("precedents", "rules", "runbooks", "defects", "docs")}
 
 
 def _collect_observations(runner, request, raw, skipped, env_profile, kb_dir, deadline, window_seconds):
@@ -778,7 +776,10 @@ def collect_triage(
     started_wall, started_mono = time.time(), time.monotonic()
     workers = triage_concurrency(env)
     inst_key = str(instance_key or getattr(env_profile, "instance_key", "") or session_handle or "default")
-    env_summary = str(getattr(env_profile, "summary_line", "") or "未建档实例")
+    env_summary = getattr(env_profile, "summary_line", "")
+    if not env_summary and getattr(getattr(env_profile, "version_layer", None), "patch", ""):
+        env_summary = build_summary_line(env_profile.version_layer, env_profile.config_layer, env_profile.monitor_layer)
+    env_summary = str(env_summary or "未建档实例")
     tasks, has_snap = _build_triage_tasks(
         runner, begin_snap=begin_snap, end_snap=end_snap, base_begin_snap=base_begin_snap,
         base_end_snap=base_end_snap, begin_time=begin_time, end_time=end_time, workers=workers, timeout_s=timeout_s,

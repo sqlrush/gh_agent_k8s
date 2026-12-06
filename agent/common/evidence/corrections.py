@@ -87,6 +87,9 @@ class Material:
         return self.change(field, value, "", "复查或预测缺少所引来源支持", rows)
 
     def action(self, act, index, roots, judgment):
+        # 提交入口已按本次台账还原的候选保留完整字段，不从模型说明二次抽取做法。
+        if act.candidate_id:
+            return act
         path = f"actions[{index}]"
         root = grounding.resolve_action_root(act, roots, self.ledger)
         ids = act.evidence_ids + (root.evidence_ids + root.confirm_check.all_ids() if root else ())
@@ -106,7 +109,7 @@ class Material:
                    and act.approval == action_policy.GRANTED and not action_policy.approval_conflicts(act))
         step = action_step(text, rows, sources, granted=granted, action=act) if supported else ""
         if not step:
-            self.change(path + ".text", act.text, "", "处置正文缺少可采用的做法", rows)
+            self.change(path + ".text", act.text or act.to_dict(), "", "处置正文缺少可采用的做法", rows)
             return None
         for op, start, stop, _, _ in SequenceMatcher(None, act.text, step, autojunk=False).get_opcodes():
             if op == "delete":

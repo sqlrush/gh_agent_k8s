@@ -75,6 +75,8 @@ def prose_errors(judgment, ledger):
         data.pop("root_cause", None)
     by_id = ledger.by_id()
     for field, text in strings(data):
+        if field.startswith("actions[") and field.endswith(".note"):
+            continue  # 候选的补充说明由提交入口单独核对字段矛盾。
         claims = re.sub(r"(?:无法|不能|无需|不再)(?:推测|猜测|判断)(?:根因|原因)?", "", text)
         if _SPECULATION.search(claims):
             yield field, "gate1.no_candidate_list", "描述含有未确证原因，请只保留已核实的事实"

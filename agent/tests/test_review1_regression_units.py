@@ -235,9 +235,10 @@ def test_r1_02_dispatch_branch_args_accepted_by_every_skill_parser(monkeypatch):
             script_path = _ROOT / "skills" / rel
             assert script_path.is_file(), f"目标脚本不存在: {script_path}"
             command = tdispatch.branch_command(br, plan, "/tmp/ledger.json").split(" <<'", 1)[0]
-            argv = shlex.split(command)[2:]
+            executable, *argv = shlex.split(command)[1:]
+            actual_script = _ROOT / "skills" / executable.removeprefix("$GSDB_SKILLS_DIR/")
             assert "--branch-deadline" in argv
-            _assert_skill_parses_args(script_path, argv, monkeypatch)
+            _assert_skill_parses_args(actual_script, argv, monkeypatch)
             checked.append(br.id)
     assert len(checked) == 14 and set(checked) == {
         "B_WDR_LOAD", "B_WDR_SQL", "B_KB_NORM", "B_LOCK", "B_SQL", "B_MEM", "B_CHANGE", "B_KB",

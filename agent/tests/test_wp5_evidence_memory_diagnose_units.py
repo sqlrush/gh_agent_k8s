@@ -380,7 +380,7 @@ def test_gate1_secondary_cause_requires_measured_evidence_without_30pct_cap():
     ledger = _make_ledger()
     ledger = replace(ledger, items=tuple(replace(it, contribution_pct=18.0) if it.id == "E3" else it
                                          for it in ledger.items))
-    assert not validate(ledger, StructuredJudgment.from_dict(ok_data)).ok
+    assert validate(ledger, StructuredJudgment.from_dict(ok_data)).ok
     ok_data["actions"].append({**ok_data["actions"][1], "root_cause_id": "RC2", "text": "复查报表执行计划",
         "target": "sql_8899", "evidence_ids": ["E3"], "why": "观察扫描耗时", "verify": "复核报表耗时"})
     assert validate(ledger, StructuredJudgment.from_dict(ok_data)).ok

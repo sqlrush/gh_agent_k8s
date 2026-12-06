@@ -508,12 +508,6 @@ def _check_gate3_actions_and_guc(
 ) -> None:
     roots = judgment.confirmed_root_causes() if judgment.status == "confirmed" else ()
 
-    if judgment.status == "confirmed":
-        covered = {root.id for act in judgment.actions if act.text
-                   if (root := grounding.resolve_action_root(act, roots, ledger)) is not None}
-        for root in roots:
-            if root.id not in covered:
-                violations.append(GateViolation("actions", "gate3.empty_text", f"已确证根因 {root.id} 缺少对应建议"))
     for idx, act in enumerate(judgment.actions):
         fld = "actions[%d]" % idx
         if act.priority and act.priority not in VALID_PRIORITIES:

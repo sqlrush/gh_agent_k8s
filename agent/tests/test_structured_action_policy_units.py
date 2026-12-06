@@ -77,11 +77,11 @@ def test_required_application_failure_must_be_measured(source):
 
 @pytest.mark.parametrize("text", ["重新收集 app.orders 的统计信息来解除行锁",
                                  '更新表 "sales"."order history" 的统计信息', "确认后为 app.orders 建索引"])
-def test_pure_lock_measurements_do_not_support_query_maintenance(text):
+def test_pure_lock_measurements_do_not_support_query_maintenance(text, assert_discarded_action):
     ledger, judgment = lock_case()
     act = replace(judgment.actions[0], kind="未知", text=text)
     result = prepare_submission(ledger, replace(judgment, actions=(act,)))
-    assert "gate3.action_scope" in {v.rule for v in result.result.violations}
+    assert_discarded_action(result, act.text)
 
 
 def test_outcome_warning_does_not_become_an_instruction():
@@ -177,15 +177,15 @@ def test_confirmed_grant_preserves_only_the_supported_parameter_value():
 
 
 @pytest.mark.parametrize("kind", ["未知", "改语句"])
-def test_lock_evidence_does_not_support_rewriting_the_query(kind):
+def test_lock_evidence_does_not_support_rewriting_the_query(kind, assert_discarded_action):
     ledger, judgment = lock_case()
     action = replace(judgment.actions[0], kind=kind, target="app.orders", text="针对 app.orders 改写优化 SQL 查询语句")
     result = prepare_submission(ledger, replace(judgment, actions=(action,)))
-    assert "gate3.action_scope" in {v.rule for v in result.result.violations}
+    assert_discarded_action(result, action.text)
 
 
 @pytest.mark.parametrize("positive,adopted", [(True, False), (False, True)])
-def test_search_hits_and_prohibitions_are_not_affirmative_actions(positive, adopted):
+def test_search_hits_and_prohibitions_are_not_affirmative_actions(positive, adopted, assert_discarded_action):
     ledger, judgment = lock_case()
     rule = {"id": "GS-XACT-007", "severity": "info", "rule": "合并高频小事务" if positive else "复核等待队列",
             "anti_patterns": ["禁止合并高频小事务"]}
@@ -194,4 +194,4 @@ def test_search_hits_and_prohibitions_are_not_affirmative_actions(positive, adop
     assert not any("小事务" in s for s in kb_policy.action_sources(None, adoption, ledger, None))
     action = replace(judgment.actions[0], kind="合并小事务", text="合并高频小事务以减少提交频次")
     result = prepare_submission(ledger, replace(judgment, kb_adoption=adoption, actions=(action,)))
-    assert "gate3.action_scope" in {v.rule for v in result.result.violations}
+    assert_discarded_action(result, action.text)

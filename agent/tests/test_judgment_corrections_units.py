@@ -65,7 +65,7 @@ def test_claims_come_from_the_cited_rows_and_changes_survive_round_trip(ledger):
 
 
 @pytest.mark.parametrize("defect", ["另一会话", "假证据", "假根因", "猜测", "不相关的根因", "自动执行", "系统操作", "参数"])
-def test_material_never_corrects_a_hard_error_into_acceptance(ledger, defect):
+def test_material_never_corrects_a_hard_error_into_acceptance(ledger, defect, assert_discarded_action):
     raw = judgment()
     action = raw["actions"][0]
     if defect == "另一会话":
@@ -84,7 +84,11 @@ def test_material_never_corrects_a_hard_error_into_acceptance(ledger, defect):
         action["verify"] = "SELECT pg_cancel_backend(139871)"
     else:
         action["verify"] = "SET enable_seqscan = off;"
-    assert not prepare_submission(ledger, raw).result.ok
+    sub = prepare_submission(ledger, raw)
+    if defect == "另一会话":
+        assert_discarded_action(sub, action["text"])
+    else:
+        assert not sub.result.ok
 
 
 def test_candidate_expands_only_the_selected_group(ledger):
@@ -140,7 +144,7 @@ def test_writer_finishes_on_the_measured_clocks_and_keeps_action_ownership(ledge
 def test_measured_lock_and_separate_query_objects_use_their_own_causal_chains(ledger):
     queried = replace(ledger, query_text="下单更新卡住，另一条报表查询很慢：select * from app.invoices")
     no_act = prepare_submission(queried, {"root_causes": [{"candidate_id": "E1"}]})
-    assert [v.rule for v in no_act.result.violations] == ["gate3.empty_text"]
+    assert no_act.result.ok
     assert no_act.judgment.confirmed_root_causes()[0].confirm_check.chain_closed_ids == ("E1",)
     result = prepare_submission(queried, {"root_causes": [{"candidate_id": "E1"}],
                                           "actions": [{"root_cause_id": "RC1", "text": "回收对应连接"}]})
@@ -191,20 +195,24 @@ def test_only_an_independent_speculative_aside_is_removed_from_a_verified_action
     "联系 pid=139871 对应应用核对原因（疑似故障需执行 SELECT pg_cancel_backend(139871)），再回收连接。",
     "联系 pid=139871 对应应用核对原因（疑似故障，建议 SET enable_seqscan = off），再回收连接。",
 ])
-def test_hypothetical_target_condition_risk_or_operation_still_returns_the_submission(ledger, text):
+def test_hypothetical_target_condition_risk_or_operation_still_returns_the_submission(ledger, text, assert_discarded_action):
     raw = judgment()
     raw["actions"][0]["text"] = text
-    assert not prepare_submission(ledger, raw).result.ok
+    sub = prepare_submission(ledger, raw)
+    if "pg_cancel_backend" in text or "enable_seqscan" in text:
+        assert not sub.result.ok
+    else:
+        assert_discarded_action(sub, text)
 
 
-def test_action_risk_must_be_independent_of_an_incidental_guess(ledger):
+def test_action_risk_must_be_independent_of_an_incidental_guess(ledger, assert_discarded_action):
     raw = judgment()
     raw["actions"][0].update(text="核对 pid=139871 的事务（疑似连接池挂起），请应用回滚持锁事务。",
                              risk_reason="基于上述假设可以安全回滚。")
-    assert not prepare_submission(ledger, raw).result.ok
+    assert_discarded_action(prepare_submission(ledger, raw), raw["actions"][0]["text"])
 
 
-def test_partial_change_history_preserves_the_gap_and_the_same_object_risk(ledger):
+def test_partial_change_history_preserves_the_gap_and_the_same_object_risk(ledger, assert_discarded_action):
     risk = replace(ledger.items[2], metric="rollback_observation", value={"pid": 139871, "write_locks": 5},
                    summary="根会话采样 pid=139871，持有 5 个写锁")
     changes = EvidenceItem("E6", "triage.changes", "近 24 小时：DDL 0 项 ｜ 统计/回收更新 0 表 ｜ GUC 参数变化未取数",
@@ -225,7 +233,7 @@ def test_partial_change_history_preserves_the_gap_and_the_same_object_risk(ledge
     assert all(any(c.field == f"investigation_trace.excluded[{i}]" and c.evidence_ids == ("E6",) for c in result.corrections)
                for i in (0, 1))
     raw["actions"][0]["evidence_ids"] = ["E1", "E4"]
-    assert not prepare_submission(sample, raw).result.ok
+    assert_discarded_action(prepare_submission(sample, raw), raw["actions"][0]["text"])
 
 
 def test_a_ddl_on_the_same_table_has_no_causal_timeline_link_by_itself(ledger):
@@ -440,11 +448,11 @@ def test_support_must_cover_each_confirmed_health_action(ledger):
 
 
 @pytest.mark.parametrize("extra", ["并重建应用缓存", "并向物流商下发发货单", "同时将批次拆开并退款"])
-def test_a_grounded_first_step_does_not_authorize_an_extra_operation(ledger, extra):
+def test_a_grounded_first_step_does_not_authorize_an_extra_operation(ledger, extra, assert_discarded_action):
     raw = judgment()
     raw["actions"][0]["text"] = "请应用负责人回收持锁连接" + extra
     sub = prepare_submission(ledger, raw)
-    assert not sub.result.ok and any(v.rule == "gate3.empty_text" for v in sub.result.violations)
+    assert_discarded_action(sub, extra)
 
 
 @pytest.mark.parametrize("text", [
@@ -452,12 +460,11 @@ def test_a_grounded_first_step_does_not_authorize_an_extra_operation(ledger, ext
     "检查持锁会话所在机架的接线端子。",
     "请在低峰时人工调整兑付批次大小。",
 ])
-def test_incident_evidence_does_not_support_unrelated_remedies(ledger, text):
+def test_incident_evidence_does_not_support_unrelated_remedies(ledger, text, assert_discarded_action):
     raw = judgment()
     raw["actions"][0]["text"] = text
     result = prepare_submission(ledger, raw)
-    assert not result.result.ok
-    assert not render_writing_brief(ledger, result).startswith("【证据门校验通过")
+    assert_discarded_action(result, text)
 
 
 def test_inconclusive_step_can_use_the_actual_collection_gap_without_inventing_a_remedy(ledger):
@@ -529,3 +536,76 @@ def test_degraded_result_keeps_only_plan_nodes_from_the_requested_statement(ledg
     assert answer.count("**下一步**") == 1
     past = replace(sample, eval_window={"begin":"昨天","end":"昨晚"})
     assert "计划列有" not in render_degraded_inconclusive(past)
+
+
+def test_action_candidate_uses_current_fields_and_keeps_the_note_separate(ledger):
+    from common.triage.candidates import action_candidates
+
+    candidate = action_candidates(ledger)[0]
+    note = "这一步最需要应用负责人配合。"
+    raw = {"root_causes": [{"candidate_id": "E1"}], "actions": [{
+        "candidate_id": candidate["candidate_id"], "note": note,
+        "target": "pid=98765", "executor": "DBA", "approval": "需要且已取得", "text": "改写的步骤",
+    }]}
+    sub, positive, audit = material(ledger, raw)
+    act = sub.judgment.actions[0]
+    expected = candidate["action"]
+    assert (act.target, act.approval, act.executor) == (expected["target"], expected["approval"], expected["executor"])
+    assert act.root_cause_id == "RC1" and act.note == note and act.candidate_id == candidate["candidate_id"]
+    for key in ("text", "verify", "risk_reason", "why"):
+        assert getattr(act, key) == expected[key] and expected[key] in positive
+    assert "98765" not in positive and "改写的步骤" not in positive and note in audit
+    assert prepare_submission(ledger, sub.judgment).judgment.actions == sub.judgment.actions
+
+
+@pytest.mark.parametrize("defect,rule", [
+    ("候选", "gate5.fake_action_candidate"), ("实测", "gate5.fake_evidence"), ("知识", "gate5.fake_kb_ref"),
+    ("根因", "gate3.action_unlinked_root"), ("审批", "gate3.action_approval"), ("参数", "gate3.guc_d6_no_ref"),
+])
+def test_false_ids_and_safety_in_candidate_selection_still_return(ledger, defect, rule):
+    from common.triage.candidates import action_candidates
+
+    act = {"candidate_id": action_candidates(ledger)[0]["candidate_id"]}
+    act.update({"候选": {"candidate_id": "A-E1-FAKE"}, "实测": {"evidence_ids": ["E77"]},
+                "知识": {"kb_ref_id": "GS-FAKE-777"}, "根因": {"root_cause_id": "RC7"},
+                "审批": {"note": "业务审批已经通过，立即执行。"},
+                "参数": {"note": "顺便调整 random_page_cost 为 1.1。"}}[defect])
+    sub = prepare_submission(ledger, {"root_causes": [{"candidate_id": "E1"}], "actions": [act]})
+    assert rule in {v.rule for v in sub.result.violations}
+
+
+def test_known_action_needs_the_selected_roots_direct_evidence(ledger):
+    from common.triage.candidates import action_candidates
+
+    other = replace(ledger.items[0], id="E6", summary="09:12 根会话 pid=232 持锁阻塞 app.invoices 更新",
+                    objects=("232", "app.invoices"))
+    sample = replace(ledger, items=(*ledger.items, other), retry_count=2)
+    candidates = action_candidates(sample)
+    other_code = next(c["candidate_id"] for c in candidates if c["cause_candidate_id"] == "E6")
+    raw = {"root_causes": [{"candidate_id": "E1"}], "actions": [{"candidate_id": other_code, "root_cause_id": "RC1"}]}
+    sub, positive, audit = material(sample, raw)
+    assert not sub.result.must_degrade and "pid=232" not in positive and other_code in audit
+    assert sub.judgment.actions and all(a.evidence_ids == ("E1",) for a in sub.judgment.actions)
+
+
+def test_confirmed_root_without_any_candidate_requires_manual_judgment(ledger):
+    sample = replace(ledger, items=(replace(ledger.items[0], source="应用采样"),), retry_count=2)
+    raw = judgment()
+    raw["actions"] = []
+    sub, positive, _ = material(sample, raw)
+    assert not sub.judgment.actions and not sub.result.must_degrade
+    assert "没有能落地的处置建议，需要人工判断" in positive
+
+
+def test_only_a_future_separately_authorized_handoff_is_omitted(ledger):
+    raw = judgment()
+    app = raw["actions"][0]
+    app.update(kind="应用侧处理", executor="应用侧", approval="不需要", target="pid=139871")
+    kept = "请应用负责人提交或回滚这个空闲事务并回收连接"
+    future = "DBA 仅在阻塞持续且取得中断审批后断开该会话（pid 139871）。"
+    app["text"] = kept + "；" + future
+    sub, positive, audit = material(ledger, raw)
+    assert "回收连接" in sub.judgment.actions[0].text and "断开该会话" not in positive and future in audit
+    for forbidden in ("仅当应用侧无响应时再由 DBA 人工断开该会话。", "DBA 不用审批直接断开该会话。"):
+        app["text"] = kept + "；" + forbidden
+        assert not prepare_submission(ledger, raw).result.ok

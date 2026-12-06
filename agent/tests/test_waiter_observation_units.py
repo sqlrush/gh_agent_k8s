@@ -44,7 +44,7 @@ def _action(case, target, text=None, kind="复查观察"):
     ("pid=21", True), ("sessionid=101", True), ("pid=101", False), ("sessionid=21", False),
     ("pid=22", False), ("sessionid=102", False),
 ])
-def test_parent_collection_supports_only_the_selected_direct_waiters_typed_identity(tmp_path, target, matches):
+def test_parent_collection_supports_only_the_selected_direct_waiters_typed_identity(tmp_path, target, matches, assert_discarded_action):
     source = _rows([_pair("101", "21", "100", "20"), _pair("102", "22", "200", "30")])
     result = _collect(tmp_path, source)
     root = next(i for i in result.items if i.metric == "root_waiters" and "20" in i.objects)
@@ -53,11 +53,11 @@ def test_parent_collection_supports_only_the_selected_direct_waiters_typed_ident
     assert root.waiter_pairs[0]["lock_object"] == "" and root.waiter_pairs[0]["locktype"] == "transactionid"
     assert "waiter_wait_s" not in root.waiter_pairs[0] and "app.orders" in root.objects
     submission = prepare_submission(result, _action(result, target))
-    assert submission.result.ok is matches
     if matches:
+        assert submission.result.ok
         assert submission.judgment.actions[0].target == target and "是否仍等事务号" in submission.judgment.actions[0].text
     else:
-        assert any(v.rule == "gate3.action_scope" for v in submission.result.violations)
+        assert_discarded_action(submission, _action(result, target)["actions"][0]["text"])
 
 
 @pytest.mark.parametrize("kind,target,text", [
@@ -69,14 +69,16 @@ def test_parent_collection_supports_only_the_selected_direct_waiters_typed_ident
     ("复查观察", "pid=21", "复查锁阻塞链，确认等待会话 pid=21(other-app) 是否仍等事务号。"),
     ("复查观察", "sessionid=101", "复查锁阻塞链，确认等待会话 pid=101 是否仍等事务号。"),
 ])
-def test_waiter_role_confers_no_mutation_or_extra_subject(tmp_path, kind, target, text):
+def test_waiter_role_confers_no_mutation_or_extra_subject(tmp_path, kind, target, text, assert_discarded_action):
     case = _collect(tmp_path, _rows([_pair("101", "21", "100", "20")]))
     result = prepare_submission(case, _action(case, target, text, kind))
-    assert not result.result.ok
-    assert any(v.rule == "gate3.action_scope" for v in result.result.violations)
+    if kind == "结束会话":
+        assert not result.result.ok and any(v.rule == "gate3.action_scope" for v in result.result.violations)
+    else:
+        assert_discarded_action(result, text)
 
 
-def test_lost_changed_compatible_or_unbound_pair_gives_no_waiter_permission(tmp_path):
+def test_lost_changed_compatible_or_unbound_pair_gives_no_waiter_permission(tmp_path, assert_discarded_action):
     pair = _pair("101", "21", "100", "20")
     for different in (dict(waiter_sessionid="0"), dict(holder_sessionid="500"), dict(holder_pid="30"),
                       dict(waiter_mode="AccessShareLock", holder_mode="AccessShareLock")):
@@ -86,10 +88,10 @@ def test_lost_changed_compatible_or_unbound_pair_gives_no_waiter_permission(tmp_
         case = _collect(tmp_path, source)
         root = next(r for r in case.items if r.metric == "root_waiters")
         assert not root.waiter_pairs
-        assert not prepare_submission(case, _action(case, "pid=21")).result.ok
+        assert_discarded_action(prepare_submission(case, _action(case, "pid=21")), "等待会话 pid=21")
 
 
-def test_branch_self_report_cannot_supply_legacy_or_foreign_parent_roles(tmp_path):
+def test_branch_self_report_cannot_supply_legacy_or_foreign_parent_roles(tmp_path, assert_discarded_action):
     case = _collect(tmp_path, _rows([_pair("101", "21", "100", "20")]))
     root = next(i for i in case.items if i.metric == "root_waiters")
     old = replace(case, items=tuple(replace(i, waiter_pairs=()) for i in case.items))
@@ -101,11 +103,11 @@ def test_branch_self_report_cannot_supply_legacy_or_foreign_parent_roles(tmp_pat
                                                      "evidence": [{**raw, "source": source}]}])
         assert not any(r.waiter_pairs for r in merged.items)
         outcome = prepare_submission(merged, _action(merged, "pid=21"))
-        assert not outcome.result.ok and any(v.rule == "gate3.action_scope" for v in outcome.result.violations)
+        assert_discarded_action(outcome, "等待会话 pid=21")
 
 
-def test_thread_pid_reused_by_an_intermediate_session_requires_the_waiter_sessionid(tmp_path):
+def test_thread_pid_reused_by_an_intermediate_session_requires_the_waiter_sessionid(tmp_path, assert_discarded_action):
     pairs = [_pair("101", "21", "100", "20"), _pair("102", "21", "101", "21")]
     case = _collect(tmp_path, _rows(pairs))
-    assert not prepare_submission(case, _action(case, "pid=21")).result.ok
+    assert_discarded_action(prepare_submission(case, _action(case, "pid=21")), "等待会话 pid=21")
     assert prepare_submission(case, _action(case, "sessionid=101")).result.ok

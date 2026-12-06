@@ -173,6 +173,24 @@ def field_errors(act):
         yield "approval", "gate3.action_approval", "审批文字与本项处置的审批状态或授权对象矛盾"
 
 
+_FUTURE_END = re.compile(
+    r"(?:DBA|运维)\s*(?:仅在|仅当|只在)(?:阻塞|锁等待)(?:仍在持续|持续|仍未解除|未解除)"
+    r"(?:且|并)(?:另行)?(?:取得|获得)(?:中断|断开|结束会话)(?:操作)?(?:审批|授权|许可)后"
+    r"(?:才|再)?(?:人工)?(?:断开|结束|中断)(?:该|此)会话(?:[（(]\s*(?:pid\s*[=:]?\s*)?(\d+)\s*[)）])?[。.]?", re.I)
+
+
+def separate_future_handoff(act):
+    """只摘除独立、尚待另批的会话中断设想，不从该句推定已有任何授权。"""
+    if act.kind != "应用侧处理" or act.executor != "应用侧" or act.candidate_id:
+        return None
+    parts = re.fullmatch(r"(.+)[；;。]\s*([^；;。]+[。.]?)", act.text, re.S)
+    if not parts or not (future := _FUTURE_END.fullmatch(parts[2])):
+        return None
+    if future[1] and future[1] != session_id(act.target):
+        return None
+    return parts[1], parts[2]
+
+
 def _unapproved_index_rollout(act):
     from . import kb_policy
 

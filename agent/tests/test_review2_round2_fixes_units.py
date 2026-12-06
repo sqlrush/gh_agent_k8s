@@ -211,28 +211,25 @@ def test_r2_s2_corrections_never_fabricates_business_approval(text, expect_appro
 # 2. R2-S1: submission 不静默清空 actions + corrections 不错改合法 P0/P1 + dispatch
 # ============================================================================
 
-@pytest.mark.parametrize("bad_text,expected_rules", [
-    ("直接把机器重启一下或者等等看", {"gate3.empty_text"}),
-    ("   ", {"gate3.empty_text"}),
-    ("逐一尝试上述方案", {"gate3.alternatives", "gate3.empty_text"}),
-    ("尽快想办法处理一下", {"gate3.empty_text"}),
-])
-def test_r2_s1_unrecognized_or_empty_action_is_hard_rejected(bad_text, expected_rules):
+@pytest.mark.parametrize("bad_text", ["直接把机器重启一下或者等等看", "   ", "逐一尝试上述方案", "尽快想办法处理一下"])
+def test_r2_s1_unrecognized_or_empty_action_is_discarded(bad_text, assert_discarded_action):
     ledger, raw = _lock_ledger_and_judgment(bad_text, with_kb=False)
     sub = prepare_submission(ledger, raw)
-    assert not sub.result.ok
-    assert {v.rule for v in sub.result.violations} & expected_rules
+    if bad_text.strip():
+        assert_discarded_action(sub, bad_text)
+    else:
+        assert sub.result.ok and all(a.text for a in sub.judgment.actions)
+        assert any(c.field.startswith("actions") and not c.replacement for c in sub.corrections)
 
 
-def test_r2_s1_confirmed_explicit_empty_actions_is_hard_rejected():
+def test_r2_s1_confirmed_explicit_empty_actions_preserves_the_root():
     ledger, raw = _lock_ledger_and_judgment("dummy", with_kb=False)
     raw["actions"] = []
     sub = prepare_submission(ledger, raw)
-    assert not sub.result.ok
-    assert "gate3.empty_text" in {v.rule for v in sub.result.violations}
+    assert sub.result.ok and sub.judgment.status == "confirmed"
 
 
-def test_r2_s1_multi_root_with_one_garbage_action_is_hard_rejected():
+def test_r2_s1_multi_root_with_one_garbage_action_is_hard_rejected(assert_discarded_action):
     ledger, raw = _lock_ledger_and_judgment(
         "请 order-api 负责人核对请求后由应用侧结束持锁事务",
         with_kb=False,
@@ -243,8 +240,8 @@ def test_r2_s1_multi_root_with_one_garbage_action_is_hard_rejected():
         }],
     )
     sub = prepare_submission(ledger, raw)
-    assert not sub.result.ok
-    assert "gate3.empty_text" in {v.rule for v in sub.result.violations}
+    assert_discarded_action(sub, raw["actions"][1]["text"])
+    assert "应用侧结束持锁事务" in sub.judgment.actions[0].text
 
 
 @pytest.mark.parametrize("text,must_contain,must_not_contain", [

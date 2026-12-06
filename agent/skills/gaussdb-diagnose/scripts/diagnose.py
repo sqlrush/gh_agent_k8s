@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -57,6 +58,7 @@ from common.evidence import renderer  # noqa: E402
 from common.kb import catalog as kbcatalog  # noqa: E402
 from common.kb import config as kbconfig  # noqa: E402
 from common.memory import store as mem_store  # noqa: E402
+from common.triage.candidates import action_candidates, candidate_causes  # noqa: E402
 from common.triage import compare as tcompare  # noqa: E402
 from common.triage import pack as tpack  # noqa: E402
 from common.triage import summary as tsummary  # noqa: E402
@@ -175,6 +177,23 @@ def _cmd_triage(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_plan_branch(args):
+    """复用计划技能的只读入口，给主诊同时返回本次计划和对应处置。"""
+    script = _HERE.parents[2] / "gaussdb-sqltune" / "scripts" / "sqltune.py"
+    command = [sys.executable, str(script), "--ledger", args.ledger, "--format", "brief"]
+    command += ["--sql-stdin"] if args.sql_stdin else [str(args.sql_id)]
+    if args.session:
+        command += ["--session", args.session]
+    if args.branch_deadline is not None:
+        command += ["--branch-deadline", str(args.branch_deadline)]
+    result = subprocess.run(command)
+    if result.returncode:
+        return result.returncode
+    ledger = load_ledger(args.ledger)
+    print(json.dumps({"action_candidates": action_candidates(ledger)}, ensure_ascii=False))
+    return 0
+
+
 def _cmd_merge_branches(args: argparse.Namespace) -> int:
     try:
         ledger = _session_ledger(args)
@@ -191,6 +210,7 @@ def _cmd_merge_branches(args: argparse.Namespace) -> int:
     out = {
         "ledger_file": str(path),
         "merged_branches": len(branches),
+        "action_candidates": action_candidates(updated),
         "added_evidence_count": len(updated.items) - before,
         "total_evidence_count": len(updated.items),
         "truncated_branches": truncated,
@@ -319,6 +339,7 @@ def _cmd_confirm(args: argparse.Namespace) -> int:
         "ledger_file": str(path),
         "added_evidence": [it.to_dict() for it in updated.items[-len(new_items):]] if new_items else [],
         "risks": risks,
+        "action_candidates": action_candidates(updated),
         "skipped": format_unavailable(list(results.values())),
         "past_deadline": is_past_render_deadline(ledger),
     }, ensure_ascii=False, indent=2))
@@ -415,8 +436,13 @@ def _return_judgment(args, ledger, violations):
         bumped.retry_count, attempts - bumped.retry_count)]
     for v in violations:
         lines.append("- [%s] %s: %s" % (v.rule, v.field, v.message))
-    lines.append("沿用原候选和目标，按退回字段修改。把选定且有据的处置单独成句，再次 render。"
-                 "需要条款或风险采样时用对应技能，无需查阅脚本源码。以下是本次台账原文：")
+    roots = candidate_causes(bumped.items, query_text=bumped.query_text, eval_window=bumped.eval_window)
+    choices = action_candidates(bumped)
+    lines.append("可选根因编号：" + ("、".join(r["candidate_id"] for r in roots) or "当前没有已核实的候选"))
+    lines.append("可选处置编号：" + ("；".join(
+        "%s（%s，%s）" % (c["candidate_id"], c["cause_candidate_id"], c["action"]["kind"])
+        for c in choices) or "当前没有可选处置，需要人工判断"))
+    lines.append("按退回项核对适用规定和本次证据。再次提交时，可直接选上列编号。台账原文：")
     for item in bumped.items:
         if item.kind == "measured" and item.confirmed:
             lines.append(f"[{item.id}] {item.summary[:210]}")
@@ -609,6 +635,41 @@ def _add_conn_args(p: argparse.ArgumentParser) -> None:
     cli.add_session_arg(p)
 
 
+def _add_judgment_parsers(sub):
+    p_plan = sub.add_parser("plan-branch", help="取得查询计划及本次诊断的可选处置")
+    cli.add_session_arg(p_plan)
+    p_plan.add_argument("--ledger", required=True)
+    source = p_plan.add_mutually_exclusive_group(required=True)
+    source.add_argument("--sql-stdin", action="store_true")
+    source.add_argument("sql_id", nargs="?", type=int)
+
+    p_mb = sub.add_parser("merge-branches", help="合并子代理分支查证结果(每支 ≤1 KB)")
+    cli.add_session_arg(p_mb)
+    p_mb.add_argument("--ledger", required=True, help="台账路径或 ledger_id")
+    p_mb.add_argument("--instance-key", default=None)
+    p_mb.add_argument("--input", default="-", help="分支结果 JSON 文件路径或 '-' 读标准输入")
+
+    p_cf = sub.add_parser("confirm", help="定向确证检查与处置风险量化")
+    _add_conn_args(p_cf)
+    p_cf.add_argument("--ledger", required=True)
+    p_cf.add_argument("--instance-key", default=None)
+    p_cf.add_argument("--pid", type=int, default=None, help="阻塞根会话 pid")
+    p_cf.add_argument("--table", default="", help="逗号分隔表名")
+    p_cf.add_argument("--ddl-action", default="create_index_concurrently", help="待评估 DDL 动作名")
+    p_cf.add_argument("--timeout", type=float, default=None)
+
+    p_rd = sub.add_parser("render", help="过五道硬校验证据门并输出自然语言写作素材")
+    cli.add_session_arg(p_rd)
+    p_rd.add_argument("--ledger", required=True)
+    p_rd.add_argument("--instance-key", default=None)
+    p_rd.add_argument("--judgment", default="-", help="StructuredJudgment JSON 文件路径或 '-'")
+    p_rd.add_argument("--kb", default=None)
+    p_rd.add_argument("--deadline", type=float, default=DEFAULT_RENDER_DEADLINE_S,
+                      help="可缩短渲染时限；最长为首诊开始后 45 秒")
+    p_rd.add_argument("--peer-review", action="store_true", help="显式触发同行复核反证自检")
+    p_rd.add_argument("--peer-reviewed", action="store_true", help="已完成同行复核自检,放行终稿渲染")
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="GaussDB 主诊统一入口(只读)")
     # 子命令的空默认值不应覆盖写在子命令前的显式会话。
@@ -637,31 +698,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tri.add_argument("--timeout", type=float, default=None)
     p_tri.add_argument("--format", choices=("md", "json"), default="md")
 
-    p_mb = sub.add_parser("merge-branches", help="合并子代理分支查证结果(每支 ≤1 KB)")
-    cli.add_session_arg(p_mb)
-    p_mb.add_argument("--ledger", required=True, help="台账路径或 ledger_id")
-    p_mb.add_argument("--instance-key", default=None)
-    p_mb.add_argument("--input", default="-", help="分支结果 JSON 文件路径或 '-' 读标准输入")
-
-    p_cf = sub.add_parser("confirm", help="定向确证检查与处置风险量化")
-    _add_conn_args(p_cf)
-    p_cf.add_argument("--ledger", required=True)
-    p_cf.add_argument("--instance-key", default=None)
-    p_cf.add_argument("--pid", type=int, default=None, help="阻塞根会话 pid")
-    p_cf.add_argument("--table", default="", help="逗号分隔表名")
-    p_cf.add_argument("--ddl-action", default="create_index_concurrently", help="待评估 DDL 动作名")
-    p_cf.add_argument("--timeout", type=float, default=None)
-
-    p_rd = sub.add_parser("render", help="过五道硬校验证据门并输出自然语言写作素材")
-    cli.add_session_arg(p_rd)
-    p_rd.add_argument("--ledger", required=True)
-    p_rd.add_argument("--instance-key", default=None)
-    p_rd.add_argument("--judgment", default="-", help="StructuredJudgment JSON 文件路径或 '-'")
-    p_rd.add_argument("--kb", default=None)
-    p_rd.add_argument("--deadline", type=float, default=DEFAULT_RENDER_DEADLINE_S,
-                      help="可缩短渲染时限；最长为首诊开始后 45 秒")
-    p_rd.add_argument("--peer-review", action="store_true", help="显式触发同行复核反证自检")
-    p_rd.add_argument("--peer-reviewed", action="store_true", help="已完成同行复核自检,放行终稿渲染")
+    _add_judgment_parsers(sub)
 
     p_cmp = sub.add_parser("compare", help="深挖:故障时段与基线时段四维对比")
     _add_conn_args(p_cmp)
@@ -692,9 +729,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     args.session = args.session or args.global_session
-    cli.apply_session_arg(args)
+    if args.cmd != "plan-branch":
+        cli.apply_session_arg(args)
     dispatch = {
         "triage": _cmd_triage,
+        "plan-branch": _cmd_plan_branch,
         "merge-branches": _cmd_merge_branches,
         "confirm": _cmd_confirm,
         "render": _cmd_render,

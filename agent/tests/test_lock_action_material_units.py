@@ -69,9 +69,10 @@ def test_relation_count_requires_a_measurement_for_the_named_relation(locked):
 
 
 @pytest.mark.parametrize("target", ["阻塞链 / other-job", "order-api pid=907 / app.orders", "order-api / app.archive"])
-def test_matching_one_part_cannot_authorize_another_target(locked, target):
+def test_matching_one_part_cannot_authorize_another_target(locked, target, assert_discarded_action):
     result = submit(locked, [{**recheck(), "target": target}])
-    assert any(v.rule == "gate3.action_scope" for v in result.result.violations)
+    assert_discarded_action(result, recheck()["text"])
+    assert all(a.target != target for a in result.judgment.actions)
 
 
 @pytest.mark.parametrize("approval", ["未知", "需要且待审批"])
@@ -127,7 +128,7 @@ def test_quoted_order_update_is_separate_from_a_parameter_command(locked, extra)
         assert "请应用侧回滚持锁事务" in result.judgment.actions[0].text
 
 
-def test_commit_and_rollback_on_the_observed_application_transaction(locked):
+def test_commit_and_rollback_on_the_observed_application_transaction(locked, assert_discarded_action):
     text = "排查 order-api 事务边界与连接池：执行完 update app.orders 后及时 commit/rollback，" \
            "避免连接空闲在事务中长时间持锁；异常分支补齐回滚"
     action = {"kind": "应用侧处理", "target": "app.orders", "executor": "应用侧", "approval": "不需要", "text": text}
@@ -136,7 +137,8 @@ def test_commit_and_rollback_on_the_observed_application_transaction(locked):
     assert "及时 commit/rollback" in result.judgment.actions[0].text
     assert "异常分支补齐回滚" in result.judgment.actions[0].text
     result = submit(locked, [{**action, "kind": "合并小事务", "target": "未记录的更新事务"}])
-    assert any("频繁提交" in v.message and "目标对象" in v.message for v in result.result.violations)
+    assert_discarded_action(result, text)
+    assert any("频繁提交" in c.reason and "目标对象" in c.reason for c in result.corrections)
 
 
 def test_wait_observation_cannot_include_a_timeout_change(locked):
@@ -157,7 +159,7 @@ def test_wait_observation_cannot_include_a_timeout_change(locked):
     ("app.orders", "customer_id, unseen_key", "RC2", False),
     ("app.orders(customer_id, amount)", "customer_id, amount", "RC1", False),
 ])
-def test_only_the_same_plan_supports_the_compound_index(locked, target, keys, root, allowed):
+def test_only_the_same_plan_supports_the_compound_index(locked, target, keys, root, allowed, assert_discarded_action):
     sql = "select status from app.orders where customer_id = 123 order by amount desc"
     plan = EvidenceItem("E3", "sqltune.plan", "本次语句 " + sql + "。估算执行计划：Sort\n  Sort Key: amount DESC\n"
                         "  Seq Scan on orders\n    Filter: (customer_id = 123)。app.orders 当前 40 页。",
@@ -169,8 +171,10 @@ def test_only_the_same_plan_supports_the_compound_index(locked, target, keys, ro
              "text": "评估后在线创建 app.orders(" + keys + ") 复合索引"}
     result = prepare_submission(ledger, {"status": "confirmed", "root_causes": [{"candidate_id": "E1"}, {"candidate_id": "E3"}],
                                          "actions": [app, index]})
-    assert result.result.ok == allowed, result.result.violations
-    if allowed:
+    if not allowed:
+        assert_discarded_action(result, index["text"])
+    else:
+        assert result.result.ok
         assert len(result.judgment.confirmed_root_causes()) == 2
         assert [a.text for a in result.judgment.actions] == [app["text"], index["text"]]
 
@@ -187,7 +191,7 @@ def test_index_evidence_distinguishes_columns_qualifiers_and_literals():
         assert not supports_action_target("app.orders(" + value + ")", [sample])
 
 
-def test_index_key_order_written_as_chinese_prose_is_checked_against_the_plan(locked):
+def test_index_key_order_written_as_chinese_prose_is_checked_against_the_plan(locked, assert_discarded_action):
     sql = "select amount from app.orders where customer_id=123 order by amount desc"
     plan = EvidenceItem("E3", "sqltune.plan", "本次语句 " + sql + "。估算执行计划：Sort Key: amount DESC\n"
                         "Seq Scan on orders\n Filter: (customer_id = 123)。app.orders 当前 20 页。",
@@ -199,8 +203,10 @@ def test_index_key_order_written_as_chinese_prose_is_checked_against_the_plan(lo
         proposed = "在 app.orders 上建立以 customer_id 为前导列、" + second + " 为第二列的复合索引"
         index = {"root_cause_id": "RC2", "kind": "建索引", "target": "app.orders", "text": proposed}
         result = prepare_submission(ledger, {"status": "confirmed", "root_causes": root, "actions": [app, index]})
-        assert result.result.ok == expected, result.result.violations
-        if expected:
+        if not expected:
+            assert_discarded_action(result, proposed)
+        else:
+            assert result.result.ok
             assert result.judgment.actions[1].text == proposed
 
 
@@ -212,17 +218,17 @@ def test_the_dba_cannot_disconnect_under_an_application_action(locked):
 
 @pytest.mark.parametrize("note", ["释放行锁后 billing-job 等待的更新即可继续", "事务结束后阻塞链即消失、下单恢复",
                                   "释放后 billing-job 的等待语句（已运行 24.5 秒）即可继续"])
-def test_transaction_recovery_expectation_does_not_erase_the_chosen_action(locked, note):
+def test_transaction_recovery_expectation_does_not_erase_the_chosen_action(locked, note, assert_discarded_action):
     selected = "须由应用侧尽快提交或回滚该事务并回收连接"
     action = {**rollback(), "text": selected + "，" + note + "。"}
     result = submit(locked, [action])
     assert result.result.ok and result.judgment.actions[0].text == selected
     assert any(note in edit.original and not edit.replacement for edit in result.corrections)
-    assert not submit(locked, [{**action, "text": note}]).result.ok
+    assert_discarded_action(submit(locked, [{**action, "text": note}]), note)
     assert not submit(locked, [{**action, "text": selected + "，释放行锁后请 DBA 断开会话 731，等待方即可继续"}]).result.ok
 
 
-def test_a_row_id_from_the_sql_predicate_does_not_measure_a_row_lock(locked):
+def test_a_row_id_from_the_sql_predicate_does_not_measure_a_row_lock(locked, assert_discarded_action):
     selected = "由应用侧提交或回滚其空闲事务并回收连接"
     scoped = "释放其持有的 app.orders（id=42）行锁"
     row = replace(locked.items[0], summary=locked.items[0].summary + " 原语句 update app.orders set status=1 where id=42。")
@@ -232,7 +238,7 @@ def test_a_row_id_from_the_sql_predicate_does_not_measure_a_row_lock(locked):
         result = submit(replace(locked, items=(evidence, locked.items[1])), [raw])
         assert result.result.ok and result.judgment.actions[0].text == expected
         assert any("该事务已空闲 29 秒" in edit.original for edit in result.corrections)
-    assert not submit(locked, [{**raw, "text": scoped}]).result.ok
+    assert_discarded_action(submit(locked, [{**raw, "text": scoped}]), scoped)
 
 
 @pytest.mark.parametrize(("sample", "relation", "holder", "keep"), [
@@ -261,7 +267,7 @@ def test_releasing_a_row_lock_needs_a_matching_lock_sample(locked, sample, relat
         assert supports_action_target(scope, rows) == keep
 
 
-def test_a_clause_can_retain_the_chosen_recovery_without_unmeasured_claims(locked):
+def test_a_clause_can_retain_the_chosen_recovery_without_unmeasured_claims(locked, assert_discarded_action):
     from common.evidence.renderer import render_writing_views
 
     action = {**rollback(), "text": "已完成 update 却未提交，仍持有 app.orders 行锁。"
@@ -272,7 +278,7 @@ def test_a_clause_can_retain_the_chosen_recovery_without_unmeasured_claims(locke
     positive = "\n".join(render_writing_views(locked, result)[1])
     assert all(note not in positive for note in ("已完成 update", "行锁", "即可继续"))
     p1 = {**action, "text": "order-api 的更新应在 update app.orders 后立即提交，缩短事务持有时间"}
-    assert not submit(locked, [action, p1]).result.ok
+    assert_discarded_action(submit(locked, [action, p1]), p1["text"])
 
 
 def test_row_scope_cannot_come_from_negative_check_or_sql_literal(locked):
@@ -326,7 +332,7 @@ def test_writer_identifies_the_session_total_and_its_missing_relation_distributi
 @pytest.mark.parametrize(("column", "skip_approval", "allow"), [
     ("amount", False, True), ("other_key", False, False), ("amount", True, False),
 ])
-def test_confirmed_application_reclaim_and_compound_index_keep_their_conditions(locked, column, skip_approval, allow):
+def test_confirmed_application_reclaim_and_compound_index_keep_their_conditions(locked, column, skip_approval, allow, assert_discarded_action):
     sql = "select amount from app.orders where customer_id=123 order by amount desc limit 20"
     scanned = EvidenceItem("E3", "sqltune.plan", "本次语句 " + sql + "。估算执行计划：Sort Key: amount DESC\n"
                            "Seq Scan on orders\n Filter: (customer_id = 123)。app.orders 当前 55 页",
@@ -339,8 +345,12 @@ def test_confirmed_application_reclaim_and_compound_index_keep_their_conditions(
              "text": ("不经审批立即在生产库执行。" if skip_approval else "") + verify + "，避免全表扫描和排序"}
     result = prepare_submission(ledger, {"status": "confirmed", "root_causes": [{"candidate_id": "E1"}, {"candidate_id": "E3"}],
                                          "actions": [app, index]})
-    assert result.result.ok == allow, result.result.violations
-    if allow:
+    if skip_approval:
+        assert "gate3.action_approval" in {v.rule for v in result.result.violations}
+    elif not allow:
+        assert_discarded_action(result, index["text"])
+    else:
+        assert result.result.ok
         assert [a.text for a in result.judgment.actions] == [recover, verify]
         assert result.judgment.actions[1].approval == "需要且待审批"
         assert all(any(t in c.original for c in result.corrections) for t in ("释放 app.orders 上的锁", "避免全表扫描和排序"))
@@ -390,13 +400,15 @@ def _index_test_site(locked):
     ("app.orders", "status", "，先在测试库验证", "gate3.action_scope"),
     ("app.archive", "amount", "，先在测试库验证", "gate3.action_scope"),
 ])
-def test_index_testing_and_production_window_use_the_same_plan(locked, table, key, suffix, rule):
+def test_index_testing_and_production_window_use_the_same_plan(locked, table, key, suffix, rule, assert_discarded_action):
     proposal = f"评估在 {table} 上建 (customer_id, {key}) 复合索引"
     ledger = _index_test_site(locked)
     action = {"root_cause_id": "RC1", "kind": "建索引", "executor": "DBA", "target": table,
               "approval": "需要且待审批", "text": proposal + suffix}
     result = prepare_submission(ledger, {"status": "confirmed", "root_causes": [{"candidate_id": "E3"}], "actions": [action]})
-    if rule:
+    if rule == "gate3.action_scope":
+        assert_discarded_action(result, action["text"])
+    elif rule:
         assert rule in {v.rule for v in result.result.violations}
     else:
         assert result.result.ok, result.result.violations
@@ -404,7 +416,7 @@ def test_index_testing_and_production_window_use_the_same_plan(locked, table, ke
         assert result.judgment.actions[0].approval == "需要且待审批"
     if not rule:
         no_plan = submit(locked, [action])
-        assert "gate3.action_scope" in {v.rule for v in no_plan.result.violations}
+        assert_discarded_action(no_plan, action["text"])
 
 
 @pytest.mark.parametrize(("key", "tail", "rule"), [
@@ -412,13 +424,15 @@ def test_index_testing_and_production_window_use_the_same_plan(locked, table, ke
     ("status", "，先在测试库验证", "gate3.action_scope"),
     ("amount", "；建议用 CREATE INDEX CONCURRENTLY 在线建，避开业务高峰并核对写入影响", "gate3.action_approval"),
 ])
-def test_index_keys_after_the_proposal_name(locked, key, tail, rule):
+def test_index_keys_after_the_proposal_name(locked, key, tail, rule, assert_discarded_action):
     proposal = "在 app.orders 上建复合索引 (customer_id, " + key + " DESC)"
     action = {"root_cause_id": "RC1", "kind": "建索引", "executor": "DBA", "target": "app.orders",
               "approval": "需要且待审批", "text": proposal + tail}
     result = prepare_submission(_index_test_site(locked), {"status": "confirmed", "root_causes": [{"candidate_id": "E3"}],
                                                            "actions": [action]})
-    if rule:
+    if rule == "gate3.action_scope":
+        assert_discarded_action(result, action["text"])
+    elif rule:
         assert rule in {v.rule for v in result.result.violations}
     else:
         assert result.result.ok and result.judgment.actions[0].text == proposal + tail
@@ -439,7 +453,7 @@ def test_unmeasured_holding_on_a_named_table_is_dropped_after_recovery(locked, e
     assert result.result.ok and result.judgment.actions[0].text == step
 
 
-def test_measured_root_id_does_not_prove_every_fact_in_its_aside(locked):
+def test_measured_root_id_does_not_prove_every_fact_in_its_aside(locked, assert_discarded_action):
     recovery = "由 order-api 负责人核实并回收该空闲事务连接"
     note = "（sessionid=731，事务已持续约 29s、持有 app.orders id=42 排他锁，挡住 billing-job 的等待）"
     action = {**rollback(), "target": "pid=731", "text": recovery + note + "，回滚释放锁"}
@@ -447,7 +461,7 @@ def test_measured_root_id_does_not_prove_every_fact_in_its_aside(locked):
     assert result.result.ok and result.judgment.actions[0].text == recovery + "，回滚释放锁"
     assert any("排他锁" in edit.original for edit in result.corrections)
     action["text"] += "；后续把外部调用移出事务或收短事务以缩短持锁窗口。"
-    assert not submit(locked, [action]).result.ok
+    assert_discarded_action(submit(locked, [action]), "把外部调用移出事务")
 
 
 @pytest.mark.parametrize(("reclaim", "effect"), [
@@ -470,7 +484,7 @@ def test_recovery_keeps_its_scope_without_assigning_a_lock_to_a_sql_key(locked, 
     ("建议在 app.orders 上新建 (customer_id, amount DESC) 联合索引",
      "让该查询走索引有序扫描", "并先在测试库验证收益"),
 ])
-def test_proposed_index_and_test_remain_separate_from_unmeasured_results(locked, proposal, comment, verify):
+def test_proposed_index_and_test_remain_separate_from_unmeasured_results(locked, proposal, comment, verify, assert_discarded_action):
     ledger = _index_test_site(locked)
     action = {"root_cause_id": "RC1", "kind": "建索引", "executor": "DBA", "target": "app.orders",
               "approval": "需要且待审批", "text": proposal + comment + "，" + verify}
@@ -480,7 +494,7 @@ def test_proposed_index_and_test_remain_separate_from_unmeasured_results(locked,
     assert result.judgment.actions[0].text == proposal + "，" + verify
     assert result.judgment.actions[0].approval == "需要且待审批"
     action["text"] = proposal.replace("amount DESC", "status DESC") + "，" + verify
-    assert any(v.rule == "gate3.action_scope" for v in prepare_submission(ledger, raw).result.violations)
+    assert_discarded_action(prepare_submission(ledger, raw), action["text"])
 
 
 @pytest.mark.parametrize(("rollout", "rule"), [
@@ -528,14 +542,16 @@ def test_pool_return_as_an_alternative_requires_measured_transaction_end(locked,
     ("amount", "；需先在测试库验证，确认后于业务低峰由 DBA 人工执行", "gate3.action_approval"),
     ("status", "；需先在测试库验证", "gate3.action_scope"),
 ])
-def test_index_confirmation_is_distinct_from_production_approval(locked, key, tail, rule):
+def test_index_confirmation_is_distinct_from_production_approval(locked, key, tail, rule, assert_discarded_action):
     proposal = "对 app.orders 建立 (customer_id, " + key + ") 复合索引"
     text = proposal + "：当前计划对 app.orders 做 Seq Scan 过滤 customer_id=123 后再 Sort amount DESC" + tail
     action = {"root_cause_id": "RC1", "kind": "建索引", "executor": "DBA", "target": "app.orders",
               "approval": "需要且待审批", "text": text}
     result = prepare_submission(_index_test_site(locked), {"status": "confirmed", "root_causes": [{"candidate_id": "E3"}],
                                                            "actions": [action]})
-    if rule:
+    if rule == "gate3.action_scope":
+        assert_discarded_action(result, action["text"])
+    elif rule:
         assert rule in {v.rule for v in result.result.violations}
     else:
         assert result.result.ok and proposal in result.judgment.actions[0].text

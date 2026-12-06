@@ -77,7 +77,7 @@ def test_supported_single_and_independent_second_cause(ledger, judgment):
         "evidence_ids": ["E8"], "confirm_check": {k: ["E8"] for k in CHECKS},
     })
     ledger = replace(ledger, items=ledger.items + (second,))
-    assert not check(ledger, judgment).ok
+    assert check(ledger, judgment).ok
     judgment["actions"].append({**judgment["actions"][0], "root_cause_id": "R-scan", "target": "app.jobs",
         "evidence_ids": ["E8"], "text": "复查 app.jobs 查询执行计划", "why": "跟踪扫描耗时",
         "verify": "复查查询耗时", "risk_reason": "复查仅采集查询计划"})
@@ -473,8 +473,11 @@ def test_report_matrix_through_cli(case, ledger, judgment, tmp_path, monkeypatch
     script = pathlib.Path(__file__).resolve().parents[1] / "skills/gaussdb-diagnose/scripts/diagnose.py"
     result = subprocess.run([sys.executable, str(script), "render", "--ledger", str(path), "--judgment", "-",
                              "--kb", str(tmp_path / "kb")], input=json.dumps(judgment), text=True, capture_output=True)
-    assert result.returncode == (0 if case in (1, 2, 7) else 2), result.stderr
-    assert ("写作素材" in result.stdout) == (case in (1, 2, 7))
+    assert result.returncode == (0 if case in (1, 2, 7, 8) else 2), result.stderr
+    assert ("写作素材" in result.stdout) == (case in (1, 2, 7, 8))
+    if case == 8:
+        positive = result.stdout.split("### 正文禁提", 1)[0]
+        assert "目标对象=app.archive" not in positive
     if case == 7:
         allowed, excluded = result.stdout.split("### 正文禁提", 1)
         assert "归档行数" not in allowed and "归档行数" in excluded
@@ -522,7 +525,7 @@ def test_non_lock_cause_with_timed_measured_chain(ledger, judgment):
               "evidence_ids": ["E10"], "why": "观察日志刷写耗时", "verify": "复核提交采样"}
     judgment["actions"] = []
     ledger = replace(ledger, items=(ev,))
-    assert "gate3.empty_text" in {v.rule for v in check(ledger, judgment).violations}
+    assert check(ledger, judgment).ok
     judgment["actions"] = [action]
     assert check(ledger, judgment).ok
 

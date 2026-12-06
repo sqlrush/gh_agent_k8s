@@ -137,13 +137,11 @@ def test_r3_s1_omitted_actions_blocked_and_mandatory_rule_not_short_circuited():
     raw = _base_confirmed(action_text=None)
     raw["kb_adoption"] = {"precedent_matched": False, "precedent_note": "无先例", "adopted_rule_ids": ["GS-XACT-009"]}
     sub = prepare_submission(ledger, raw)
-    assert not sub.result.ok
-    rules = {v.rule for v in sub.result.violations}
-    assert "gate4.rule_not_followed" in rules or "gate3.empty_text" in rules
+    assert sub.result.ok
+    assert any(a.kind == "应用侧处理" for a in sub.judgment.actions)
 
     plain_sub = prepare_submission(_lock_ledger(), _base_confirmed(action_text=None))
-    assert not plain_sub.result.ok
-    assert any(v.rule == "gate3.empty_text" for v in plain_sub.result.violations)
+    assert plain_sub.result.ok and plain_sub.judgment.status == "confirmed"
 
 
 @pytest.mark.parametrize("wrong_action", [
@@ -153,10 +151,9 @@ def test_r3_s1_omitted_actions_blocked_and_mandatory_rule_not_short_circuited():
     "立即对 app.orders 执行 vacuum 清理死元组",
     "移除 app.orders 查询中的无用 order by 排序键",
 ])
-def test_r3_s1_cross_mechanism_ungrounded_actions_rejected(wrong_action: str):
+def test_r3_s1_cross_mechanism_ungrounded_actions_rejected(wrong_action: str, assert_discarded_action):
     sub = prepare_submission(_lock_ledger(), _base_confirmed(wrong_action))
-    assert not sub.result.ok, f"跨机制无依据动作漏放: {wrong_action}"
-    assert any(v.rule == "gate3.action_scope" for v in sub.result.violations)
+    assert_discarded_action(sub, wrong_action)
 
 
 def test_r3_m1_contradicting_healthy_or_db_normal_blocked_when_blocking_exists():

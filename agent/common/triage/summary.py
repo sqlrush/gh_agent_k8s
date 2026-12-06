@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import List
 
+from .candidates import action_candidates
 from .dispatch import branch_command
 from .pack import TriagePack
 
@@ -103,14 +104,13 @@ def render_triage_summary(pack: TriagePack, *, ledger_path: str = "", max_bytes:
         lines.append("下一步直接 render --judgment=-。")
     else:
         lines.append("停止评估：%s — %s" % (stop.code or "CONTINUE", stop.reason))
-    if any(item.metric == "root_waiters" and item.confirmed for item in pack.evidence):
-        lines.append("每个根因选择已有依据的动作，可只交一项。回收连接、回滚、收短事务选“应用侧处理”。"
-                     "未获本次审批不列中断，后备依原条款。")
-
     knowledge = _knowledge_line(pack.kb_hits)
     if knowledge:
         lines.append(knowledge)
     lines.extend(_evidence_lines(pack))
+    for choice in action_candidates(pack):
+        act = choice["action"]
+        lines.append("处置 %s（根因 %s）%s" % (choice["candidate_id"], choice["cause_candidate_id"], _brief(act["text"], 165)))
 
     if plan and any(br.skill == "gaussdb-sqltune" for br in plan.branches):
         lines.append("计划证据和已成立的锁链可一次提交，各挂对应处置。")
@@ -153,20 +153,17 @@ def build_judgment_template(pack: TriagePack) -> dict:
             "next_step": "",
         }}
     roots, actions = [], []
+    choices = action_candidates(pack)
     for i, group in enumerate(groups, 1):
         rid = "RC%d" % i
         roots.append({
-            "id": rid, "title": group["title"], "primary_object": group["primary_object"],
+            "id": rid, "candidate_id": group["candidate_id"], "title": group["title"], "primary_object": group["primary_object"],
             "impact": "", "app_view": "", "db_mechanism": group["title"], "evidence_ids": group["evidence_ids"],
             "confirm_check": group["confirm_check"],
         })
-        actions.append({
-            "root_cause_id": rid, "priority": "P0" if "阻塞" in group["title"] else "P1",
-            "kind": "未知", "target": "" if "、" in group["primary_object"] else group["primary_object"],
-            "executor": "未知", "approval": "未知",
-            "owner": "", "text": "", "why": "", "verify": "", "risk_reason": "",
-            "manual": True, "evidence_ids": [group["candidate_id"]],
-        })
+        first = next((row for row in choices if row["cause_candidate_id"] == group["candidate_id"]), None)
+        if first:
+            actions.append({"root_cause_id": rid, "candidate_id": first["candidate_id"]})
     return {"status": "confirmed", "root_causes": roots, "kb_adoption": kb_tpl, "actions": actions}
 
 
@@ -183,9 +180,7 @@ def render_judgment_template(pack: TriagePack, ledger_path: str = "", *, compact
         if tpl["status"] == "confirmed":
             compact_tpl["root_causes"] = [
                 {"candidate_id": root["evidence_ids"][0], "db_mechanism": root["db_mechanism"]} for root in tpl["root_causes"]]
-            compact_tpl["actions"] = [
-                {key: a[key] for key in ("root_cause_id", "priority", "kind", "target", "executor", "approval", "text")}
-                for a in tpl["actions"]]
+            compact_tpl["actions"] = tpl["actions"]
         if kb["precedent_id"] or kb["adopted_rule_ids"]:
             compact_tpl["kb_adoption"] = ({**kb, "precedent_note": "<写实测同异>"} if kb["precedent_id"]
                                           else {"adopted_rule_ids": kb["adopted_rule_ids"]})
@@ -193,11 +188,11 @@ def render_judgment_template(pack: TriagePack, ledger_path: str = "", *, compact
     tpl_json = _json.dumps(tpl, ensure_ascii=False, separators=(",", ":"))
     led_arg = ledger_path or "<台账>"
     if compact:
-        title = "判断模板（选候选，填处置）"
+        title = "判断模板（选择根因与处置编号）"
         if len((title + tpl_json).encode("utf-8")) > max_bytes:
             if tpl.get("root_causes"):
                 tpl["root_causes"] = tpl["root_causes"][:1]
-                tpl["actions"] = tpl["actions"][:1]
+                tpl["actions"] = [act for act in tpl["actions"] if act["root_cause_id"] == "RC1"][:1]
             title = "判断模板（按需增选候选、填入适用依据，全部证据见明细）"
             tpl_json = _json.dumps(tpl, ensure_ascii=False, separators=(",", ":"))
             if len((title + tpl_json).encode("utf-8")) > max_bytes:

@@ -56,6 +56,7 @@ from common import access  # noqa: E402
 from common import cli  # noqa: E402
 from common import kbsection  # noqa: E402
 from common.finding import findings_to_json  # noqa: E402
+from common.grmp import deltas  # noqa: E402
 from common.grmp import stale  # noqa: E402
 # 结果值全是字符串：bool("f") 是 True、NULL 渲染成空串而不是 None。
 # 类型/空值还原一律走这里，不用裸 int()/float()/`is None`/`or 默认值`。
@@ -80,6 +81,11 @@ BLOAT_SCRIPT = "vacuum.bloat_estimate"
 # 内核事务水位(vacuum.kernel_info,gs_get_kernel_info 原样四列)2026-11-05 起不再取:报告站在应用 / 运维 DBA 角度,
 # 不印内核内存态指标;「卡在哪个 xid、被谁卡住」由 vacuum.xmin_holder 给出。白名单里的这条脚本保留(行方已导入)。
 
+# 死元组、膨胀估算读的是按库各记一份的表统计,要切到业务库执行(common/grmp/routing.py)。没切过去时中间件在实例的
+# postgres 库上执行,那里没有业务表、结果为空 —— 不能读成「没有风险表 / 没有膨胀」,报告要写明在哪查的、为什么没切过去
+# (v1.6.1,2026-12-04 现场:白名单里 vacuum.bloat_estimate 没声明 dbName,膨胀小节整段消失、模型翻耗时日志才查出来)。
+POSTGRES_NOTE = "**这次是在实例的 postgres 库上查的，不是业务库**："
+
 MB = 1024 * 1024
 
 
@@ -96,6 +102,9 @@ class VacuumReport:
     freeze_note: str = ""                              # 取不到时的原因(中文);取到了为空
     bloat: list = field(default_factory=list)          # 膨胀估算的输入行
     bloat_note: str = ""                               # 取不到时的原因(中文)
+    table_db: str = ""          # 死元组、膨胀两项都切到了哪个业务库;空 = 直连(就在登录连的库上)或至少一项没切过去
+    dead_unrouted: str = ""     # vacuum.dead_tuples 没切到业务库的原因;空 = 切过去了 / 直连
+    bloat_unrouted: str = ""    # vacuum.bloat_estimate 同上
 
 
 def _holders(runner, limit: int) -> tuple:
@@ -134,6 +143,32 @@ def _bloat(runner, limit: int) -> tuple:
         return [], "膨胀估算取不到:" + str(exc)
 
 
+def _unrouted(runner, script: str) -> str:
+    """读业务库对象的脚本这次没切到业务库的原因(含怎么补救);空串 = 切过去了,或直连(就在登录连的库上)。"""
+    client = getattr(runner, "client", None)
+    if client is None:
+        return ""
+    try:
+        if client.routes(script):
+            return ""
+    except Exception:  # noqa: BLE001 —— 命令清单取不到:判断不了,不臆测;取数本身的错由取数去报
+        return ""
+    target = getattr(client, "target_db", "") or ""
+    if not target:
+        return ("会话没有切到业务库（登录时没给业务库，或登录写了「未直连」，原因见登录输出）。"
+                "要看业务库的表：登录时带 `--database <业务库>`，登录写「已直连」后再查")
+    return ("现场白名单里这条脚本（`%s`）没有声明 dbName，中间件没按会话的业务库「%s」切库。%s"
+            % (script, target, deltas.advice(misrouted={script})))
+
+
+def _routed_db(runner, dead_unrouted: str, bloat_unrouted: str) -> str:
+    """两项都切到业务库时返回库名(报告开头注明);直连或有一项没切过去返回空。"""
+    client = getattr(runner, "client", None)
+    if client is None or dead_unrouted or bloat_unrouted:
+        return ""
+    return getattr(client, "target_db", "") or ""
+
+
 def collect(runner, limit: int, th) -> VacuumReport:
     settings = {r["name"]: r["setting"]
                 for r in runner.run(SETTINGS_SCRIPT, {})}
@@ -149,6 +184,7 @@ def collect(runner, limit: int, th) -> VacuumReport:
                                   row.get("reloptions") or "")
         tables.append(dict(row, trigger_line=line,
                            hits=rules.evaluate(row, settings, xmin, th)))
+    dead_unrouted, bloat_unrouted = _unrouted(runner, DEAD_SCRIPT), _unrouted(runner, BLOAT_SCRIPT)
     return VacuumReport(tables=tables, settings=settings, workers=workers,
                         oldest_xmin=xmin,
                         findings=(rules.judge_tables(raw, settings, xmin, th)
@@ -156,7 +192,9 @@ def collect(runner, limit: int, th) -> VacuumReport:
                                   + bloat_mod.judge(bloat_rows)),
                         holder_note=holder_note, xid_lag=_xid_lag(runner),
                         freeze=freeze_rows, freeze_note=freeze_note,
-                        bloat=bloat_rows, bloat_note=bloat_note)
+                        bloat=bloat_rows, bloat_note=bloat_note,
+                        table_db=_routed_db(runner, dead_unrouted, bloat_unrouted),
+                        dead_unrouted=dead_unrouted, bloat_unrouted=bloat_unrouted)
 
 
 # ---------------------------------------------------------------------------
@@ -216,9 +254,15 @@ def _risk_table_section(rep: VacuumReport) -> str:
     risk = [t for t in rep.tables if t["hits"]]
     obs = [t for t in rep.tables if not t["hits"] and as_float(t.get("n_dead_tup")) > 0]
     parts: list[str] = []
-    if not risk:
+    if rep.dead_unrouted:
+        parts.append("## 风险表\n\n> " + POSTGRES_NOTE + rep.dead_unrouted + "。\n"
+                     "> 死元组统计按库各记一份，postgres 库里没有业务表 —— 下面为空（或只有 postgres 库自己的表）"
+                     "**不能说明业务库没有死元组风险表**。\n")
+        if not risk:
+            parts.append("postgres 库里没有超过阈值的表；业务库这次没查到。\n")
+    elif not risk:
         parts.append("## 风险表\n\n未发现死元组风险表 —— 查询正常返回，当前没有超过阈值的表。\n")
-    else:
+    if risk:
         rows = []
         for t in risk:
             name = "%s.%s" % (t.get("schema"), t.get("table"))
@@ -231,7 +275,7 @@ def _risk_table_section(rep: VacuumReport) -> str:
                 "%.0f" % t["trigger_line"], _last_autovac_display(t),
                 "、".join(t["hits"]),
             ])
-        parts.append("## 风险表\n\n" + render.table(
+        parts.append(("" if rep.dead_unrouted else "## 风险表\n\n") + render.table(
             ["表", "活元组", "死元组", "死元组比例", "表大小", "触发线",
              "last_autovacuum", "命中规则"], rows))
     if obs:
@@ -387,12 +431,19 @@ def _bloat_section(rep: VacuumReport) -> str:
     """
     if rep.bloat_note:
         return "\n### 表膨胀（估算）\n\n> " + rep.bloat_note + "\n"
+    where = ""
+    if rep.bloat_unrouted:
+        where = ("> " + POSTGRES_NOTE + rep.bloat_unrouted + "。\n"
+                 "> 页数、行数按库各记一份，postgres 库里没有业务表 —— 这里查不到（或只列出 postgres 库自己的表）"
+                 "**不等于业务库没有膨胀**。\n")
+        if not rep.bloat:
+            return "\n### 表膨胀（估算）\n\n" + where + "\n业务库这次没有估算。\n"
     if not rep.bloat:
         return ""
     ests = [bloat_mod.estimate(r) for r in rep.bloat]
     sized = [e for e in ests if e.pct is not None]
     sized.sort(key=lambda e: e.pct, reverse=True)
-    out = ("\n### 表膨胀（估算）\n\n"
+    out = ("\n### 表膨胀（估算）\n\n" + (where + ">\n" if where else "") +
            "> **这是估算，不是测量** —— 本内核没装 `pgstattuple`，只能按「行数 × 平均行宽」"
            "推算应占空间，误差来自 fillfactor、已删列、TOAST 外联。\n"
            "> 和死元组比例是**两件事**：死元组高 → `VACUUM` 能回收；"
@@ -432,6 +483,10 @@ def _manual_cleanup_section(rep: VacuumReport) -> str:
     """
     risk = [t for t in rep.tables if t["hits"]]
     lines = ["\n## 手工清理评估\n"]
+    if not risk and rep.dead_unrouted:
+        lines.append("postgres 库里没有命中清理规则的表；死元组这次没在业务库上查（原因见「风险表」一节），"
+                     "**不能据此说业务库没有需要手工介入的表**。\n")
+        return "".join(lines)
     if not risk:
         lines.append("未发现命中任何清理规则的表 —— 当前没有需要手工介入"
                      "的表。\n")
@@ -452,6 +507,8 @@ def _manual_cleanup_section(rep: VacuumReport) -> str:
 
 def render_markdown(rep: VacuumReport) -> str:
     out = ["# 死元组 / autovacuum 健康度评估\n"]
+    if rep.table_db:
+        out.append("> 死元组、膨胀估算在业务库「%s」上取（GUC、worker、回收阻塞源、冻结水位是整个实例的）。\n" % rep.table_db)
     out.append(_risk_table_section(rep))
     out.append(_autovac_status_section(rep))
     # 本行知识库对这些发现怎么说 —— 放在「手工清理评估」之前:处置以本行的先例与口径为首选依据。

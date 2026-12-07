@@ -488,3 +488,102 @@ def test_markdown_main_does_not_crash(monkeypatch, capsys):
     assert rc == 0
     assert "Traceback" not in out and "Traceback" not in err
     assert "# " in out  # 有标题，不是空输出
+
+
+# ---------------------------------------------------------------------------
+# 没切到业务库时要说明,不能静默为空(v1.6.1,2026-12-04 现场:白名单里 vacuum.bloat_estimate 没声明 dbName,
+# 中间件在 postgres 库上执行、返回 0 行,膨胀小节整段消失)。判断走真的 GrmpClient.routes,只把两个接口换成假响应。
+# ---------------------------------------------------------------------------
+
+import pytest  # noqa: E402
+
+from common.grmp.client import GrmpClient  # noqa: E402
+
+_BOTH = {vacuum.DEAD_SCRIPT: ["dbName", "limit"], vacuum.BLOAT_SCRIPT: ["dbName", "limit"]}
+
+
+class _Wire(GrmpClient):
+    def __init__(self, declared, target_db="", boom=False):
+        super().__init__(base_url="http://x", token="t", data_ip="10.0.0.1", path_prefix="/p", target_db=target_db)
+        self.declared, self.boom = declared, boom
+
+    def _post(self, path, payload):
+        if self.boom:
+            raise RuntimeError("命令清单取不到")
+        return {"code": "0", "result": {"hasNextPage": False, "list": [
+            {"id": str(i), "cmd_name": n, "param": [{"param_name": p} for p in ps]}
+            for i, (n, ps) in enumerate(self.declared.items())]}}
+
+
+class _RoutedRunner(_Runner):
+    def __init__(self, client, **kw):
+        super().__init__(**kw)
+        self.client = client
+
+
+@pytest.fixture(autouse=True)
+def _isolated_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("GSDB_HOME", str(tmp_path))      # 命令清单的磁盘缓存落到临时目录
+
+
+def _md(client, **kw):
+    return vacuum.render_markdown(vacuum.collect(_RoutedRunner(client, **kw), limit=20, th=_th()))
+
+
+def test_both_routed_names_the_business_db_and_keeps_the_plain_wording():
+    md = _md(_Wire(_BOTH, target_db="bamsndb"))
+    assert "业务库「bamsndb」" in md
+    assert vacuum.POSTGRES_NOTE not in md
+    assert "未发现死元组风险表" in md
+
+
+def test_bloat_not_declaring_dbname_is_explained_not_silently_dropped():
+    """现场原样:会话切到了 bamsndb、死元组那条声明了 dbName,膨胀那条没声明 → 膨胀在 postgres 上查、0 行。"""
+    declared = {vacuum.DEAD_SCRIPT: ["dbName", "limit"], vacuum.BLOAT_SCRIPT: ["limit"]}
+    rep = vacuum.collect(_RoutedRunner(_Wire(declared, target_db="bamsndb")), limit=20, th=_th())
+    assert rep.dead_unrouted == "" and rep.table_db == ""
+    md = vacuum.render_markdown(rep)
+    sec = md[md.index("### 表膨胀（估算）"):]
+    assert vacuum.POSTGRES_NOTE in sec
+    assert "`vacuum.bloat_estimate`" in sec and "dbName" in sec and "bamsndb" in sec
+    assert "scripts-align.sql" in sec
+    assert "不等于业务库没有膨胀" in sec
+    # 死元组那条切过去了:风险表照常的说法
+    assert "未发现死元组风险表" in md
+
+
+def test_session_without_business_db_does_not_claim_no_risk_tables():
+    rep = vacuum.collect(_RoutedRunner(_Wire(_BOTH, target_db="")), limit=20, th=_th())
+    assert "--database" in rep.dead_unrouted and "--database" in rep.bloat_unrouted
+    md = vacuum.render_markdown(rep)
+    assert "未发现死元组风险表" not in md
+    assert "当前没有需要手工介入的表" not in md
+    assert "不能说明业务库没有死元组风险表" in md
+    assert "不能据此说业务库没有需要手工介入的表" in md
+    assert md.count(vacuum.POSTGRES_NOTE) == 2          # 风险表、膨胀各一处
+    assert "scripts-align.sql" not in md                # 原因是会话没切库,不是白名单
+
+
+def test_unrouted_rows_still_render_with_the_note_in_front():
+    """postgres 库自己有大表时照常列出,但前面写明是 postgres 库上的。"""
+    big = _dead_row(schema="public", table="pg_side", n_live_tup="1000", n_dead_tup="900000",
+                    reltuples="1000", table_bytes=str(4096 * MB))
+    bloat = [{"schema": "public", "table": "pg_side", "relpages": "100", "real_pages": "100",
+              "reltuples": "1000", "real_bytes": str(100 * 8192), "avg_row_width": "40"}]
+    md = _md(_Wire({vacuum.DEAD_SCRIPT: ["limit"], vacuum.BLOAT_SCRIPT: ["limit"]}, target_db="bamsndb"),
+             dead=[big], bloat=bloat)
+    risk = md[md.index("## 风险表"):md.index("## autovacuum")]
+    assert risk.index(vacuum.POSTGRES_NOTE) < risk.index("public.pg_side")
+    assert risk.count("## 风险表") == 1
+    sec = md[md.index("### 表膨胀（估算）"):]
+    assert sec.index(vacuum.POSTGRES_NOTE) < sec.index("这是估算")
+
+
+def test_operation_list_unavailable_does_not_invent_a_reason():
+    client = _Wire(_BOTH, target_db="bamsndb", boom=True)
+    assert vacuum._unrouted(_RoutedRunner(client), vacuum.BLOAT_SCRIPT) == ""
+
+
+def test_direct_connection_has_no_routing_note():
+    md = vacuum.render_markdown(vacuum.collect(_Runner(), limit=20, th=_th()))
+    assert vacuum.POSTGRES_NOTE not in md and "业务库「" not in md

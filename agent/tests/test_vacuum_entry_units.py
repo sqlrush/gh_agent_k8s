@@ -58,7 +58,7 @@ def _worker_row(**kw):
 class _Runner:
     def __init__(self, dead=None, settings=None, workers=None, xmin=None,
                  version="(openGauss-lite 5.0.3 build x)", kernel_info=None,
-                 freeze=None, bloat=None, holders=None, xid_lag=None):
+                 freeze=None, bloat=None, holders=None, xid_lag=None, table_freeze=None):
         self._dead = dead if dead is not None else []
         self._settings = settings if settings is not None else _SETTINGS_ROWS
         self._workers = workers if workers is not None else []
@@ -77,6 +77,9 @@ class _Runner:
         # 走旧口径(按 oldest_xmin 列长事务)—— 既有用例都是按旧口径写的。
         self._holders = holders
         self._xid_lag = xid_lag if xid_lag is not None else []
+        # 冻结水位下钻到表(vacuum.table_freeze_age,1.6.1)。默认空 —— 既有用例与它无关;
+        # 传一个异常实例 = 这条脚本取不到(白名单没导增量等)。
+        self._table_freeze = table_freeze if table_freeze is not None else []
 
     def run(self, script, values=None):
         if script == vacuum.DEAD_SCRIPT:
@@ -98,6 +101,10 @@ class _Runner:
             return self._holders
         if script == vacuum.XID_LAG_SCRIPT:
             return self._xid_lag
+        if script == vacuum.TABLE_FREEZE_SCRIPT:
+            if isinstance(self._table_freeze, Exception):
+                raise self._table_freeze
+            return self._table_freeze
         raise AssertionError("没料到的脚本 %s" % script)
 
 
@@ -499,7 +506,8 @@ import pytest  # noqa: E402
 
 from common.grmp.client import GrmpClient  # noqa: E402
 
-_BOTH = {vacuum.DEAD_SCRIPT: ["dbName", "limit"], vacuum.BLOAT_SCRIPT: ["dbName", "limit"]}
+_BOTH = {vacuum.DEAD_SCRIPT: ["dbName", "limit"], vacuum.BLOAT_SCRIPT: ["dbName", "limit"],
+         vacuum.TABLE_FREEZE_SCRIPT: ["dbName", "limit"]}
 
 
 class _Wire(GrmpClient):
@@ -560,7 +568,7 @@ def test_session_without_business_db_does_not_claim_no_risk_tables():
     assert "当前没有需要手工介入的表" not in md
     assert "不能说明业务库没有死元组风险表" in md
     assert "不能据此说业务库没有需要手工介入的表" in md
-    assert md.count(vacuum.POSTGRES_NOTE) == 2          # 风险表、膨胀各一处
+    assert md.count(vacuum.POSTGRES_NOTE) == 3          # 风险表、表级冻结年龄、膨胀各一处
     assert "scripts-align.sql" not in md                # 原因是会话没切库,不是白名单
 
 
@@ -587,3 +595,55 @@ def test_operation_list_unavailable_does_not_invent_a_reason():
 def test_direct_connection_has_no_routing_note():
     md = vacuum.render_markdown(vacuum.collect(_Runner(), limit=20, th=_th()))
     assert vacuum.POSTGRES_NOTE not in md and "业务库「" not in md
+
+
+class _LimitHolders(_Runner):
+    """像 vacuum.xmin_holder 那样在 SQL 里按 limit 截断(按 xmin 从老到新);记下要的 limit。"""
+
+    def __init__(self, holders, **kw):
+        super().__init__(holders=holders, **kw)
+        self.holder_limits = []
+
+    def run(self, script, values=None):
+        if script == vacuum.HOLDER_SCRIPT:
+            self.holder_limits.append(int(values["limit"]))
+            return self._holders[:int(values["limit"])]
+        return super().run(script, values)
+
+
+def _many_holders(n):
+    """LCK-3 的形状:最老的是报表会话 1,后面 n-1 个业务会话都开着事务。"""
+    first = _holder(sessionid="1", application_name="report-svc", query="SELECT count(*) FROM trade.t_order",
+                    state="idle in transaction", xact_age_s="2400")
+    rest = [_holder(sessionid=str(100 + i), is_oldest="f", application_name="order-svc", xact_age_s="620",
+                    query="UPDATE trade.t_order SET status = $1 WHERE order_id = $2") for i in range(n - 1)]
+    return [first] + rest
+
+
+def test_xmin_holders_are_counted_before_the_detail_is_cut_to_limit():
+    """v1.6.1:LCK-3「阻塞回收的事务/复制槽数」报 20,实际约 160 —— 持有者原先按 --limit 20 取数后再数。
+    现在取全量计数;「回收阻塞源」一节仍按 --limit 只列最老的几个并注明,发现的证据只点名最老的 5 个。"""
+    runner = _LimitHolders(_many_holders(162), dead=[_dead_row(n_dead_tup="600000", n_live_tup="1000000")],
+                           xmin=[_xmin_row(source="replication_slot", identifier="slot_a", xmin_age_s="")])
+    rep = vacuum.collect(runner, limit=20, th=_th())
+    assert runner.holder_limits == [vacuum.HOLDER_FETCH_CAP]
+    assert len(rep.oldest_xmin) == 163 and not rep.holders_capped                 # 162 个事务 + 1 个复制槽
+    r4 = next(f for f in rep.findings if f.code == "VACUUM_XMIN_BLOCKED")
+    assert r4.value == "163"
+    assert "共 163 个（事务只列 xmin 最老的 5 个" in r4.evidence and "slot_a" in r4.evidence
+    assert r4.evidence.count("会话 1（") == 1 and "会话 103（" in r4.evidence and "会话 104（" not in r4.evidence
+    r1 = next(f for f in rep.findings if f.code == "VACUUM_OVERDUE")
+    assert "等 163 个卡住了回收" in r1.evidence and "会话 104（" not in r1.evidence
+    md = vacuum.render_markdown(rep)
+    assert "发现 163 个可能阻塞死元组回收的来源" in md
+    assert "持有 xmin 的事务只列 xmin 最老的 20 个（共 163 个来源，--limit 调整）" in md
+    assert "会话 118（" in md and "会话 119（" not in md and "slot_a" in md      # 前 20 个事务 + 复制槽
+
+
+def test_xmin_holders_fit_without_notes_and_fetch_cap_is_reported():
+    small = vacuum.collect(_LimitHolders(_many_holders(3), dead=[_dead_row(n_dead_tup="600000")]), limit=20, th=_th())
+    md = vacuum.render_markdown(small)
+    assert "只列 xmin 最老的" not in md and "取到了上限" not in md
+    assert next(f for f in small.findings if f.code == "VACUUM_XMIN_BLOCKED").value == "3"
+    full = vacuum.collect(_LimitHolders(_many_holders(vacuum.HOLDER_FETCH_CAP + 5)), limit=20, th=_th())
+    assert full.holders_capped and "取到了上限 %d 行" % vacuum.HOLDER_FETCH_CAP in vacuum.render_markdown(full)

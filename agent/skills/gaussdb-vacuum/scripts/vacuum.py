@@ -65,6 +65,7 @@ import bloat as bloat_mod  # noqa: E402
 import freeze as freeze_mod  # noqa: E402
 import render  # noqa: E402
 import rules  # noqa: E402
+import table_freeze as table_freeze_mod  # noqa: E402
 from rules import default_thresholds  # noqa: E402
 
 SKILL = "gaussdb-vacuum"
@@ -75,11 +76,16 @@ SETTINGS_SCRIPT = "vacuum.autovac_settings"
 WORKERS_SCRIPT = "vacuum.autovac_workers"
 XMIN_SCRIPT = "vacuum.oldest_xmin"
 HOLDER_SCRIPT = "vacuum.xmin_holder"     # 精确定位持有最老 xmin 的事务(2026-11-05)
+# 持有者取数上限(v1.6.1):原先按 --limit(默认 20)取,「阻塞回收的事务/复制槽数」在截断后的行上数 ——
+# 持有者多于 20 个时会严重少算。现在按这个上限取全,个数与 R4 判定按全部算,「回收阻塞源」一节仍按 --limit 只列最老的几个。
+HOLDER_FETCH_CAP = 2000
 XID_LAG_SCRIPT = "vacuum.xid_lag"
 FREEZE_SCRIPT = "vacuum.freeze_age"
+# 冻结水位下钻到表(1.6.1):业务库里事务号年龄最高的表与分区。读按库各存一份的目录,要切到业务库执行。
+TABLE_FREEZE_SCRIPT = "vacuum.table_freeze_age"
 BLOAT_SCRIPT = "vacuum.bloat_estimate"
 # 内核事务水位(vacuum.kernel_info,gs_get_kernel_info 原样四列)2026-11-05 起不再取:报告站在应用 / 运维 DBA 角度,
-# 不印内核内存态指标;「卡在哪个 xid、被谁卡住」由 vacuum.xmin_holder 给出。白名单里的这条脚本保留(行方已导入)。
+# 不印内核内存态指标;「卡在哪个 xid、被谁卡住」由 vacuum.xmin_holder 给出。白名单里的这条脚本保留(本行已导入)。
 
 # 死元组、膨胀估算读的是按库各记一份的表统计,要切到业务库执行(common/grmp/routing.py)。没切过去时中间件在实例的
 # postgres 库上执行,那里没有业务表、结果为空 —— 不能读成「没有风险表 / 没有膨胀」,报告要写明在哪查的、为什么没切过去
@@ -97,20 +103,25 @@ class VacuumReport:
     oldest_xmin: list = field(default_factory=list)   # 卡住回收的来源(rules.blockers 的结果)
     findings: list = field(default_factory=list)
     holder_note: str = ""                               # 持有者取不到时的原因(白名单还没导入新脚本等)
+    xmin_shown: int = 0         # 「回收阻塞源」一节里事务类阻塞源最多列几个(= --limit);0 = 全列
+    holders_capped: bool = False  # 持有者取满了 HOLDER_FETCH_CAP,个数可能偏少
     xid_lag: list = field(default_factory=list)         # 每个节点:oldest_xmin / next_xid
     freeze: list = field(default_factory=list)         # 每个库一行:datname/freeze_age/max_age
     freeze_note: str = ""                              # 取不到时的原因(中文);取到了为空
+    table_freeze: list = field(default_factory=list)   # 冻结水位下钻:年龄最高的表与分区(vacuum.table_freeze_age)
+    table_freeze_note: str = ""                        # 取不到时的原因(白名单没导 1.6.1 增量等)
+    table_freeze_unrouted: str = ""                    # 没切到业务库的原因;空 = 切过去了 / 直连
     bloat: list = field(default_factory=list)          # 膨胀估算的输入行
     bloat_note: str = ""                               # 取不到时的原因(中文)
-    table_db: str = ""          # 死元组、膨胀两项都切到了哪个业务库;空 = 直连(就在登录连的库上)或至少一项没切过去
+    table_db: str = ""          # 死元组、膨胀、表级冻结年龄都切到了哪个业务库;空 = 直连(就在登录连的库上)或至少一项没切过去
     dead_unrouted: str = ""     # vacuum.dead_tuples 没切到业务库的原因;空 = 切过去了 / 直连
     bloat_unrouted: str = ""    # vacuum.bloat_estimate 同上
 
 
 def _holders(runner, limit: int) -> tuple:
-    """持有 xmin 的事务。取不到返回 (None, 原因) —— 退回只看长事务的旧口径,并在报告里说明。"""
+    """持有 xmin 的事务,取全(上限 HOLDER_FETCH_CAP)。取不到返回 (None, 原因) —— 退回只看长事务的旧口径,并在报告里说明。"""
     try:
-        return runner.run(HOLDER_SCRIPT, {"limit": int(limit)}), ""
+        return runner.run(HOLDER_SCRIPT, {"limit": max(int(limit), HOLDER_FETCH_CAP)}), ""
     except (access.QueryError, common.DBError) as exc:
         return None, ("持有最老 xmin 的事务取不到,下面按「此刻有哪些长事务」列出(指不出确切的持有者):"
                       + str(exc))
@@ -133,6 +144,18 @@ def _freeze(runner) -> tuple:
         return runner.run(FREEZE_SCRIPT, {}), ""
     except (access.QueryError, common.DBError) as exc:
         return [], "冻结水位取不到:" + str(exc)
+
+
+def _table_freeze(runner, limit: int) -> tuple:
+    """冻结水位下钻到表。取不到只记原因,库级水位与其余各节照常出。
+
+    1.6.1 新加的脚本:现场没导这份增量时 Guard 报「未登记」(StaleScriptError,也是 QueryError),
+    这一节写明「指不出是哪张表」,报告开头另有「白名单没对齐」一节说怎么补。
+    """
+    try:
+        return runner.run(TABLE_FREEZE_SCRIPT, {"limit": int(limit)}), ""
+    except (access.QueryError, common.DBError) as exc:
+        return [], str(exc)
 
 
 def _bloat(runner, limit: int) -> tuple:
@@ -162,7 +185,8 @@ def _unrouted(runner, script: str) -> str:
 
 
 def _routed_db(runner, dead_unrouted: str, bloat_unrouted: str) -> str:
-    """两项都切到业务库时返回库名(报告开头注明);直连或有一项没切过去返回空。"""
+    """业务库类各项(死元组;膨胀与表级冻结年龄由调用方合成第二个参数)都切到业务库时返回库名(报告开头注明);
+    直连或有一项没切过去返回空。"""
     client = getattr(runner, "client", None)
     if client is None or dead_unrouted or bloat_unrouted:
         return ""
@@ -175,8 +199,10 @@ def collect(runner, limit: int, th) -> VacuumReport:
     raw = runner.run(DEAD_SCRIPT, {"limit": int(limit)})
     workers = runner.run(WORKERS_SCRIPT, {})
     holders, holder_note = _holders(runner, limit)
+    capped = holders is not None and len(holders) >= max(int(limit), HOLDER_FETCH_CAP)
     xmin = rules.blockers(holders, runner.run(XMIN_SCRIPT, {}), th)
     freeze_rows, freeze_note = _freeze(runner)
+    tf_rows, tf_note = _table_freeze(runner, limit)
     bloat_rows, bloat_note = _bloat(runner, limit)
     tables = []
     for row in raw:
@@ -185,15 +211,22 @@ def collect(runner, limit: int, th) -> VacuumReport:
         tables.append(dict(row, trigger_line=line,
                            hits=rules.evaluate(row, settings, xmin, th)))
     dead_unrouted, bloat_unrouted = _unrouted(runner, DEAD_SCRIPT), _unrouted(runner, BLOAT_SCRIPT)
+    tf_unrouted = "" if tf_note else _unrouted(runner, TABLE_FREEZE_SCRIPT)
+    # 没切到业务库时取回的是 postgres 库自己的表,不能写进业务库那条发现的证据
+    freeze_findings = freeze_mod.judge(freeze_rows)
+    if not tf_unrouted:
+        freeze_findings = table_freeze_mod.enrich(freeze_findings, tf_rows, freeze_mod.metric_of)
     return VacuumReport(tables=tables, settings=settings, workers=workers,
                         oldest_xmin=xmin,
                         findings=(rules.judge_tables(raw, settings, xmin, th)
-                                  + freeze_mod.judge(freeze_rows)
+                                  + freeze_findings
                                   + bloat_mod.judge(bloat_rows)),
-                        holder_note=holder_note, xid_lag=_xid_lag(runner),
+                        holder_note=holder_note, xmin_shown=max(int(limit), 1), holders_capped=capped,
+                        xid_lag=_xid_lag(runner),
                         freeze=freeze_rows, freeze_note=freeze_note,
+                        table_freeze=tf_rows, table_freeze_note=tf_note, table_freeze_unrouted=tf_unrouted,
                         bloat=bloat_rows, bloat_note=bloat_note,
-                        table_db=_routed_db(runner, dead_unrouted, bloat_unrouted),
+                        table_db=_routed_db(runner, dead_unrouted, bloat_unrouted or tf_unrouted),
                         dead_unrouted=dead_unrouted, bloat_unrouted=bloat_unrouted)
 
 
@@ -334,6 +367,18 @@ def _xmin_age_display(row: dict) -> str:
     return "已持续 %.0f 秒" % as_float(age)
 
 
+def _blocker_cut_notes(rep: VacuumReport, shown: list) -> list:
+    """事务类阻塞源被 --limit 截断、或持有者取到上限时说清楚:个数按全部算,下面只列最老的几个(v1.6.1)。"""
+    out = []
+    if len(shown) < len(rep.oldest_xmin):
+        out.append("> 持有 xmin 的事务只列 xmin 最老的 %d 个（共 %d 个来源，--limit 调整）；"
+                   "上面的个数和 R4 判定按全部 %d 个算。两阶段事务、复制槽总是全部列出。\n"
+                   % (rep.xmin_shown, len(rep.oldest_xmin), len(rep.oldest_xmin)))
+    if rep.holders_capped:
+        out.append("> 持有 xmin 的事务取到了上限 %d 行，可能没取全，个数可能偏少。\n" % HOLDER_FETCH_CAP)
+    return out
+
+
 def _xmin_blockers_section(rep: VacuumReport) -> str:
     """独立于任何一张表是否命中 R4——只看 `vacuum.oldest_xmin` 有没有返回
     行。见本文件头部注释与
@@ -344,14 +389,15 @@ def _xmin_blockers_section(rep: VacuumReport) -> str:
         return ("### 回收阻塞源（长事务 / 两阶段事务 / 复制槽）\n\n" + note +
                 "当前没有发现阻塞死元组回收的长事务、两阶段事务或复制槽"
                 "（持有 xmin 的事务都在正常并发范围内）。\n" + lag)
+    shown = rules.shown_blockers(rep.oldest_xmin, rep.xmin_shown)
     lines = [
         "### 回收阻塞源（长事务 / 两阶段事务 / 复制槽）\n",
         note.rstrip("\n") + ("\n" if note else ""),
         "发现 %d 个可能阻塞死元组回收的来源——只要它们存在，`VACUUM` 就"
         "无法回收这些快照仍可能用到的死元组，与本报告风险表里有没有表"
         "命中 R4 无关：\n" % len(rep.oldest_xmin),
-    ]
-    for x in rep.oldest_xmin:
+    ] + _blocker_cut_notes(rep, shown)
+    for x in shown:
         source = x.get("source", "?")
         label = _XMIN_SOURCE_LABELS.get(source, source)
         identifier = x.get("identifier", "?")
@@ -467,10 +513,18 @@ def _mb(n: int) -> str:
     return bloat_mod._mb(n)
 
 
+def _table_freeze_section(rep: VacuumReport) -> str:
+    """库级水位之后下钻到表(table_freeze.py)。三种降级各有说法:取不到、没切到业务库、没取到行。"""
+    if not (rep.table_freeze or rep.table_freeze_note or rep.table_freeze_unrouted):
+        return ""
+    return table_freeze_mod.section(rep.table_freeze, rep.table_freeze_note, rep.table_freeze_unrouted,
+                                    POSTGRES_NOTE, rep.freeze, freeze_mod.freeze_pct)
+
+
 def _autovac_status_section(rep: VacuumReport) -> str:
     return ("\n## autovacuum 近期运行情况\n\n" + _guc_section(rep) + "\n" +
             _workers_section(rep) + "\n" + _xmin_blockers_section(rep) +
-            _freeze_section(rep) + _bloat_section(rep))
+            _freeze_section(rep) + _table_freeze_section(rep) + _bloat_section(rep))
 
 
 
@@ -508,7 +562,8 @@ def _manual_cleanup_section(rep: VacuumReport) -> str:
 def render_markdown(rep: VacuumReport) -> str:
     out = ["# 死元组 / autovacuum 健康度评估\n"]
     if rep.table_db:
-        out.append("> 死元组、膨胀估算在业务库「%s」上取（GUC、worker、回收阻塞源、冻结水位是整个实例的）。\n" % rep.table_db)
+        out.append("> 死元组、膨胀估算、表级冻结年龄在业务库「%s」上取（GUC、worker、回收阻塞源、库级冻结水位是整个实例的）。\n"
+                   % rep.table_db)
     out.append(_risk_table_section(rep))
     out.append(_autovac_status_section(rep))
     # 本行知识库对这些发现怎么说 —— 放在「手工清理评估」之前:处置以本行的先例与口径为首选依据。

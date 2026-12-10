@@ -6,7 +6,8 @@
 钉住:
   - 有会话在执行、且有语句多在等待(推算值)时,摘要与全文的下一步先给编号 0 的 lockwait 命令,1–3 编号不变;
   - 没有会话在执行、或语句不怎么等待时不加;
-  - 摘要超上限时先压短下一步说明(命令不变),编号 0 与三条命令都保住,不超上限。
+  - 摘要超上限时先压短下一步说明(命令不变),编号 0 与三条命令都保住,不超上限;
+  - gaussdb-procinfo 给的下一步与 proctune 同一判定。
 样例是通用假名字。
 """
 import importlib
@@ -101,6 +102,11 @@ def test_the_summary_keeps_the_lock_check_and_three_commands_within_budget(proct
     assert len(out.encode("utf-8")) <= output_split.MAX_SUMMARY_BYTES
     assert "0. " in out and LOCK_CMD in out
     assert all(st.cmd in out for st in ns.steps(SESSION)) and "花在等待上" in out
+
+
+def test_procinfo_gives_the_same_lock_check_first():
+    src = (_ROOT / "skills" / "gaussdb-procinfo" / "scripts" / "procinfo.py").read_text(encoding="utf-8")
+    assert src.count("lock_first=proc_runtime_md.lock_check_due(pe.runtime)") == 2   # 全文与 JSON 两处,与 proctune 一致
 
 
 def test_no_live_session_summary_has_no_lock_check(proctune):

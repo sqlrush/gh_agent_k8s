@@ -175,7 +175,7 @@ def proc_info_report(pe: ProcEvidence, session: str = "") -> str:
     out += "\n## Runtime Attribution\n\n> " + pe.runtime_note + "\n"
     if pe.runtime is not None:
         out += "\n" + proc_runtime_md.markdown(pe.runtime)
-    out += proc_next_steps.markdown(session)
+    out += proc_next_steps.markdown(session, lock_first=proc_runtime_md.lock_check_due(pe.runtime))
 
     out += "\n## Key Parameters (GUC)\n\n"
     out += render.table(["NAME", "SETTING", "UNIT"],
@@ -194,7 +194,7 @@ def _to_jsonable(pe: ProcEvidence, session: str = "") -> dict:
         "embedded": [e.__dict__ for e in pe.embedded],
         "runtime_note": pe.runtime_note,
         "runtime": proc_runtime_md.as_json(pe.runtime) if pe.runtime is not None else None,
-        "runtime_next_steps": proc_next_steps.as_json(session),
+        "runtime_next_steps": proc_next_steps.as_json(session, lock_first=proc_runtime_md.lock_check_due(pe.runtime)),
         "gucs": [g.__dict__ for g in pe.gucs],
     }
 

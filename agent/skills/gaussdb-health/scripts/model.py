@@ -25,7 +25,7 @@ DIM_BLOAT = "Dead Tuples & Bloat"
 DIM_LWLOCK = "Lightweight Locks (LWLock)"
 DIM_LOCKS = "Transaction Locks & Blocking Chains"
 DIM_CONN = "Connections"
-# 按应用汇总的连接(v1.6.1 r2,connapps.py):跟着 Connections 一起出(--include conn 时也有)
+# 按应用汇总的连接(v1.6.2,connapps.py):跟着 Connections 一起出(--include conn 时也有)
 DIM_CONN_APPS = "Connections by App"
 DIM_LOGS = "Checkpoint / WAL / Archiving"
 DIM_REPL = "Replication / Standby"
@@ -45,7 +45,7 @@ DIM_WIN_WAITS = "Window Waits"
 DIM_WIN_TOPSQL = "Window Top SQL"
 # 按分钟、按应用的活跃会话走势(v1.6.1,只读落表的 gs_asp,asp_series.py)。空闲连接内核不采,只有活跃会话
 DIM_WIN_ASP = "Window Active Sessions by App"
-# 主机 CPU(操作系统口径,v1.6.1 r2,hostcpu.py):时段体检终点是此刻时给当前值
+# 主机 CPU(操作系统口径,v1.6.2,hostcpu.py):时段体检终点是此刻时给当前值
 DIM_HOST = "Host CPU"
 
 # 维度的中文简称(2026-12-01 v1.5.5):「无法查询的部分」「环境说明」这类合并成一句的地方用它。
@@ -124,7 +124,7 @@ class HealthEvidence:
     # 检查时刻(本机时间 'YYYY-MM-DD HH:MM:SS';2026-12-01 v1.5.5):报告抬头写一行,健康的库简短作答时要说
     # 「什么时候查的」。空 = 不写(时段体检有自己的评估时段)。进 to_dict(有才出,只增)。
     checked_at: str = ""
-    # checked_at 的口径(v1.6.1 r2):「数据库时间」(取到了库的钟点)或「本机时间」;与 gaussdb-lockwait 的「检查于」同一写法。
+    # checked_at 的口径(v1.6.2):「数据库时间」(取到了库的钟点)或「本机时间」;与 gaussdb-lockwait 的「检查于」同一写法。
     # 进 to_dict 的 checked_clock(有才出,只增)。
     checked_clock: str = ""
     # 白名单没对齐(v1.5.9):这次取数时认出的没登记 / 还是旧版本的脚本(common/grmp/stale.Finding)。

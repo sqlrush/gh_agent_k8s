@@ -108,7 +108,7 @@ def _instance(conn_name: str):
 
 
 def _clock(instance=None) -> tuple:
-    """检查时刻与口径 (YYYY-MM-DD HH:MM:SS, 口径)(v1.6.1 r2):按登录建档时测得的库钟点偏移(common/dbclock),
+    """检查时刻与口径 (YYYY-MM-DD HH:MM:SS, 口径)(v1.6.2):按登录建档时测得的库钟点偏移(common/dbclock),
     口径「数据库时间」;没测到时退回本机时间,口径「本机时间」。容器与库常不在同一时区,原先一律取本机时间,
     模型拿「检查于」去对库里的会话、快照时刻会对错时段。单列一个函数,单测可以换掉。"""
     at, basis = dbclock.db_now(instance)
@@ -123,7 +123,7 @@ class LockReport:
     deadlocks: list = field(default_factory=list)
     findings: list = field(default_factory=list)
     checked_at: str = ""          # 取数时刻 'YYYY-MM-DD HH:MM:SS'(2026-12-01 v1.5.5 N9)
-    clock: str = ""               # checked_at 的口径:「数据库时间」或「本机时间」(v1.6.1 r2,见 _clock)
+    clock: str = ""               # checked_at 的口径:「数据库时间」或「本机时间」(v1.6.2,见 _clock)
     all_pairs: list = field(default_factory=list)   # 截断前的全部阻塞对(计数用);pairs 是按 --limit 截断后的明细
     capped: bool = False          # 原始行取满了 FETCH_CAP,计数可能偏少
 
@@ -423,7 +423,7 @@ def render_markdown(rep: LockReport) -> str:
            "共 %d 条阻塞链、%d 对阻塞关系，涉及 %d 个等待会话，阻塞链最深 %d 层（检查于 %s）。\n"
            % (len(root_groups), len(rep.counted), len(waiter_ids), deepest, _at(rep))]
     out.extend(_truncation_notes(rep))
-    # 结论在最前面(v1.6.1 r2):根阻塞者的应用、账号、状态、事务时长,轮流互等 —— 不埋在明细后面
+    # 结论在最前面(v1.6.2):根阻塞者的应用、账号、状态、事务时长,轮流互等 —— 不埋在明细后面
     out.extend(nowsummary.conclusion(rep, root_groups))
     if unknown_mode_count:
         out.append("> %d 对的锁模式不在已知的 8 级矩阵里，互斥关系无法判定，"

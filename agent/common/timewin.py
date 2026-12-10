@@ -35,7 +35,7 @@ _TIME_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y
 _WINDOW_RE = re.compile(r"^\s*(\d+)\s*([smhd])\s*$", re.I)
 _UNIT_S = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 # `-ago` 前面的时长:单一单位(30m、2h),或 d/h/m/s 从大到小组合、每个单位至多一次(1h30m、2d3h、45m30s)。
-# 1.6.1 r2:用户常按「N 小时 M 分钟前」写组合写法,原先只认单一单位,被拒后报错又只提绝对时刻。
+# 1.6.2:用户常按「N 小时 M 分钟前」写组合写法,原先只认单一单位,被拒后报错又只提绝对时刻。
 _AGO_UNITS = ("d", "h", "m", "s")
 _AGO_RE = re.compile(r"^\s*" + r"\s*".join(r"(?:(\d+)\s*%s)?" % u for u in _AGO_UNITS) + r"\s*$", re.I)
 # 时刻写错时列给用户的可用写法(parse_time 的报错);相对写法只在调用方给了此刻(now)时才列。
@@ -48,7 +48,7 @@ SNAP_SLACK_WHY = "快照通常在整点后几秒才打"
 # 用户明说的时段的端点容忍(cover 的 slack,见 endpoint_slack)。WDR 快照通常在整点后几秒才打,按整点问一小时,
 # 严格「包住」就要往外多退一个快照,评估成两小时、数字约翻倍。容忍取 min(2 分钟, 所问时长的 5%):
 # 一小时容忍 2 分钟,十分钟容忍 30 秒 —— 少掉的几秒相对所问时长可以忽略,说明里如实写出差了几秒。
-# Top SQL 时段榜与首诊按时段取快照共用这一套(原在 gaussdb-topsql 的 span.py,1.6.1 r2 搬到这里)。
+# Top SQL 时段榜与首诊按时段取快照共用这一套(原在 gaussdb-topsql 的 span.py,1.6.2 搬到这里)。
 SNAP_SLACK_MAX_S = 120.0
 SNAP_SLACK_SHARE = 0.05
 # 相对写法(`Nm-ago` / `Nh-ago` / `now`)的端点容忍放宽到 min(10 分钟, 所问时长的 10%):相对写法的参照时刻是脚本
@@ -61,7 +61,7 @@ WIDEN_QUIET_S = 120
 # 宽到这个倍数以上,提醒「冲高会被摊薄」。
 DILUTE_FACTOR = 2.0
 # WDR 快照最短也保留这么久(wdr_snapshot_retention_days 取值 1~8 天)。最早的快照比这还新,
-# 就不可能是「过了保留期被清理」—— 是快照(或实例)那时才开始有(2026-12-01 v1.5.5,评测试跑发现)。
+# 就不可能是「过了保留期被清理」—— 是快照(或实例)那时才开始有(2026-12-01 v1.5.5,试跑发现)。
 MIN_RETENTION = _dt.timedelta(days=1)
 # 统计重置时刻紧跟在实例启动之后(新起的实例,库级统计在首次访问时才落时刻)时,按「实例启动」说。
 STARTUP_SLACK = _dt.timedelta(minutes=10)
@@ -239,7 +239,7 @@ def cover(want_from: _dt.datetime, want_to: _dt.datetime, points: List[Point],
 def _why_short(want_from, start, pts, reset_at, crossed, now=None, started_at=None) -> str:
     """包不住起点时,少了开头那一段的**真实**原因。
 
-    2026-12-01 v1.5.5(评测试跑发现):实例刚起几分钟、用户问的起点比实例启动还早,原先一律说「更早的快照已按保留期
+    2026-12-01 v1.5.5(试跑发现):实例刚起几分钟、用户问的起点比实例启动还早,原先一律说「更早的快照已按保留期
     清理」—— 原因说错了。分四种:跨过重启(重启前的快照不能相减);用户的起点早于实例启动 / 统计重置(那之前没有数);
     最早的快照比最短保留期(1 天)还新(快照那时才开始有,不是被清理);其余才是过了保留期。"""
     if crossed and any(p.at <= want_from for p in pts):
@@ -287,7 +287,7 @@ def _note_full(want_from, want_to, start: Point, end: Point,
 
 def _start_why(want_from: _dt.datetime, start: Point, slack: _dt.timedelta = _dt.timedelta(0)) -> str:
     """起点为什么是它。起点晚于用户起点只会发生在给了 slack 时(见 cover),差多少由 _slack_text 写。
-    给了 slack(用户明说的时段)时,快照端点和终点同一写法:快照实际打的时刻 + 比所问早多少(1.6.1 r2 复核提出:
+    给了 slack(用户明说的时段)时,快照端点和终点同一写法:快照实际打的时刻 + 比所问早多少(1.6.2 复核提出:
     「不晚于 HH:MM 的最近一个快照」按分钟读,像是快照在那一分钟之前,其实可能在这一分钟内);slack 为 0 时说明一字不变。"""
     if start.kind == "snapshot":
         if start.at > want_from:

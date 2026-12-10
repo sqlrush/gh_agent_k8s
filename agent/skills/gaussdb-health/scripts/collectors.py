@@ -291,7 +291,7 @@ def collect_conn(runner, th: Thresholds, _top: int) -> DimResult:
 
 
 def collect_conn_and_apps(runner, th: Thresholds, top: int):
-    """连接维度 + 按应用汇总的连接(v1.6.1 r2,connapps.py):--include conn 时两张表一起出。"""
+    """连接维度 + 按应用汇总的连接(v1.6.2,connapps.py):--include conn 时两张表一起出。"""
     apps = connapps.fetch(runner)
     return connapps.with_top_apps(collect_conn(runner, th, top), apps), connapps.build(runner, apps, th, top)
 
@@ -426,7 +426,7 @@ def collect_repl(runner, th: Thresholds, _top: int) -> DimResult:
     sync_note, sync_brief = _sync_commit_parts(runner, d, rows)
     standby = replseg.standby_into(runner, th, d)
     lag = replseg.lag_summary(rows, th)
-    nxt = replnext.into(rows, th, d)        # 卡在备机回放时:登录那台备库再体检的命令(v1.6.1 r2)
+    nxt = replnext.into(rows, th, d)        # 卡在备机回放时:登录那台备库再体检的命令(v1.6.2)
     if n:
         head = [f"{n} 个备库", lag, nxt, standby]
     else:
@@ -690,7 +690,7 @@ def _partitions(runner, th: Thresholds, d: DimResult) -> int:
 
 
 # --- transactions / concurrency ----------------------------------------------
-# 在 concurrency.py(v1.6.1 r2 拆出:改取全实例各库的 pg_stat_database,逐库列出);名字留在这里给 registry 与调用方
+# 在 concurrency.py(v1.6.2 拆出:改取全实例各库的 pg_stat_database,逐库列出);名字留在这里给 registry 与调用方
 collect_concurrency = concurrency.collect_concurrency
 
 

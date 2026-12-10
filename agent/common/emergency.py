@@ -1,4 +1,4 @@
-"""应急止血快报(diagnose.py emergency)的阻塞源头与会话采样小结(v1.6.1 r2 从 diagnose.py 拆出)。
+"""应急止血快报(diagnose.py emergency)的阻塞源头与会话采样小结(v1.6.2 从 diagnose.py 拆出)。
 
 两处改动:
   · **会话采样取全**。emergency.snapshot_capture 按「等锁的排前面」取数,原先只取 50 行:等锁会话一多就被它们

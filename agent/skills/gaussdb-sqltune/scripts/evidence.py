@@ -278,7 +278,7 @@ class StatsFreshness:
 
 
 def _freshness_section(ev) -> str:
-    """RELTUPLES(统计行数)与 LIVE_TUP(实时行数)并排(1.6.1 r2);少估的表在表下按 common/statsrows.py 的说法点明。"""
+    """RELTUPLES(统计行数)与 LIVE_TUP(实时行数)并排(1.6.2);少估的表在表下按 common/statsrows.py 的说法点明。"""
     tuples = {t.name: t.tuples for t in ev.tables}
     rows, notes = [], []
     for fr in ev.freshness:
@@ -435,7 +435,7 @@ def collect(runner, db, sql_text: str, do_analyze: bool, schema: str = "") -> Ev
 
 def _path_note(sql_text: str, note: str, runner) -> str:
     """SQL 里的表名都已写全 schema 时,search_path 切没切、表名补没补全都不影响 EXPLAIN 解析:说明不出。
-    评测试跑发现:表名全带 schema,报告仍提示「表名不带 schema 时 EXPLAIN 可能报对象不存在」,让人怀疑计划不可靠。"""
+    试跑发现:表名全带 schema,报告仍提示「表名不带 schema 时 EXPLAIN 可能报对象不存在」,让人怀疑计划不可靠。"""
     if not note:
         return note
     refs = extract_table_refs(sql_text)
@@ -451,7 +451,7 @@ def evidence_report(ev: Evidence) -> str:
         "# Tuning Evidence Bundle\n\n## Environment\n\n- Version: " + ev.version +
         "\n- EXPLAIN Analyzed: " + str(ev.analyzed).lower() + "（仅指是否执行了 SQL；表统计见 Statistics Freshness）\n" +
         "\n## SQL\n\n" + render.code_block("sql", ev.sql) +
-        # 计划性质写成一句人话(2026-12-01 v1.5.6,评测试跑发现):这是现在做的 EXPLAIN,不是当时实际执行的计划
+        # 计划性质写成一句人话(2026-12-01 v1.5.6,试跑发现):这是现在做的 EXPLAIN,不是当时实际执行的计划
         "\n## Execution Plan\n\n" + plankind.line(plankind.of_explain(bool(ev.analyzed))) + "\n" +
         render.code_block("", ev.plan)
     )

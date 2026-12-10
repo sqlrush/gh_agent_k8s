@@ -129,7 +129,7 @@ class Catalog:
                 last_analyze=getattr(row, "last_analyze", "") or "",
                 last_autoanalyze=getattr(row, "last_autoanalyze", "") or "")
 
-        # 统计行数少估先于页数判(1.6.1 r2):reltuples 记成 0 时页数偏离照样大,但「之后长大了」的说法是错的;
+        # 统计行数少估先于页数判(1.6.2):reltuples 记成 0 时页数偏离照样大,但「之后长大了」的说法是错的;
         # ANALYZE 时表是空的,pg_stats 里也可能一列都没有,不能说成「从未被 ANALYZE 覆盖」。判定与说法见 common/statsrows.py
         rows_note = statsrows.text(table.tuples, getattr(row, "live_tuples", 0))
         if rows_note:

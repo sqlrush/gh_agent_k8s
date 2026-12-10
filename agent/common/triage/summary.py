@@ -27,7 +27,7 @@ from . import pending as tpending
 from . import window_hint
 
 MAX_SUMMARY_BYTES = 2048
-# 多个独立候选时(r2)每多一个候选多给这么多字节、封顶 MAX_MULTI_BYTES:2 KB 只装得下一个候选的实测,
+# 多个独立候选时(v1.6.2)每多一个候选多给这么多字节、封顶 MAX_MULTI_BYTES:2 KB 只装得下一个候选的实测,
 # 后面候选的那条实测会被整条裁掉,模型只看到标题。
 EXTRA_PER_CANDIDATE_BYTES = 640
 MIN_PARTIAL_FACT_BYTES = 160         # 证据行截短后至少留这么多字节,不然整行丢掉
@@ -40,7 +40,7 @@ TRIMMED_TITLE = "判断模板（按需增选候选、填入适用依据后整段
 # 调度计划还有待跑分支、停止评估是 CONTINUE 时:首诊模板只含首诊候选,照抄提交就跳过了分支,计划证据和处置进不了台账
 PLAN_PENDING_TITLE = "判断模板（先执行上方调度计划的分支；plan-branch 回包会给出含新证据的模板，用那份提交；时限不够时才用本模板）"
 BRANCH_PENDING_TITLE = "判断模板（先执行上方调度计划的分支，回包放进判断的 branch_results 一并提交；时限不够时才只交本模板）"
-# 停止评估是 CONTINUE、原因里写着必须先做的下一步(如登录备库再首诊)时(r2):本模板还不是结论,照抄就跳过了那一步
+# 停止评估是 CONTINUE、原因里写着必须先做的下一步(如登录备库再首诊)时(v1.6.2):本模板还不是结论,照抄就跳过了那一步
 NEXT_STEP_TITLE = "判断模板（先按上方「停止评估」里的下一步执行，取到结果后再交；时限不够时才用本模板）"
 # 问连接数、所选候选解释的连接不到一半时(conn_mix.coverage):先补按应用的连接构成
 CONN_SHORT_TITLE = "判断模板（先执行上方 record 补按应用的连接构成，按新实测改写后再提交；时限不够时才用本模板）"
@@ -98,7 +98,7 @@ def _trim_to_limit(
         size = len(candidate.encode("utf-8"))
         if size <= max_bytes:
             return candidate
-        # 证据行放不下整行时截短保住前半句(r2):整行丢掉时模型只看到候选标题,看不到任何实测
+        # 证据行放不下整行时截短保住前半句(v1.6.2):整行丢掉时模型只看到候选标题,看不到任何实测
         last = kept[-1].encode("utf-8")
         room = len(last) - (size - max_bytes) - len("…".encode("utf-8"))
         if kept[-1].startswith("- [") and room >= MIN_PARTIAL_FACT_BYTES:
@@ -151,7 +151,7 @@ def _evidence_lines(pack: TriagePack) -> List[str]:
                    *replication.SOURCES, cpu_rank.CONTRAST_SOURCE, *winprobe.SOURCES, *session_mix.SOURCES, *conn_mix.SOURCES,
                    *stats_skew.SOURCES, parse_time.SOURCE)
         rows = [ev for ev in pack.evidence if ev.source in sources and ev.confirmed and ev.kind == "measured"]
-        # 停止评估里点名的证据(如下一步要登录的备库别名)排最前,其次是 potential 模板引用的实测:裁剪时不先丢(r2)
+        # 停止评估里点名的证据(如下一步要登录的备库别名)排最前,其次是 potential 模板引用的实测:裁剪时不先丢(v1.6.2)
         cited = [*_stop_refs(pack), *tpotential.cited(pack.evidence)]
         rows = sorted(rows, key=lambda ev: cited.index(ev.id) if ev.id in cited else len(cited))
         return ["- [%s] %s" % (ev.id, ev.summary) for ev in rows]
@@ -166,13 +166,13 @@ def _evidence_lines(pack: TriagePack) -> List[str]:
         if any(f["metric"] == "rollback_observation" for f in group["facts"]):
             lines.append("该根会话的回滚风险已采样。分支回包后直接 render，选用此候选即可带入。")
         for fact in group["facts"]:
-            # 多个候选时(r2)先列各候选自己的那条实测,佐证排到所有候选之后:摘要超长从末尾裁剪时,后面的候选不至于整条丢掉
+            # 多个候选时(v1.6.2)先列各候选自己的那条实测,佐证排到所有候选之后:摘要超长从末尾裁剪时,后面的候选不至于整条丢掉
             if multi and fact["id"] != group["candidate_id"]:
                 deferred.append(fact)
             elif fact["id"] not in shown:
                 lines.append("- [%s] %s" % (fact["id"], _fact_summary(fact, by_id)))
                 shown.add(fact["id"])
-    # 问连接数(r2):连接构成(客户端连接数、连接使用率、按状态与应用)不挂在候选上时也列,排在佐证之前、裁剪时不先丢
+    # 问连接数(v1.6.2):连接构成(客户端连接数、连接使用率、按状态与应用)不挂在候选上时也列,排在佐证之前、裁剪时不先丢
     for ev in (pack.evidence if conn_mix.relevant(pack.query_text) else ()):
         if ev.source == conn_mix.MIX_SOURCE and ev.id not in shown:
             lines.append("- [%s] %s" % (ev.id, ev.summary))
@@ -186,7 +186,7 @@ def _evidence_lines(pack: TriagePack) -> List[str]:
             sample = _lock_sample_line(ev)
             if sample:
                 lines.append("- [%s] %s" % (ev.id, sample))
-    # 活跃会话按等待状态的分布(r2):不挂在哪个候选上时也列出,卡在锁以外的那一拨才看得见
+    # 活跃会话按等待状态的分布(v1.6.2):不挂在哪个候选上时也列出,卡在锁以外的那一拨才看得见
     lines.extend("- [%s] %s" % (ev.id, ev.summary) for ev in pack.evidence
                  if ev.source == session_mix.WAIT_SOURCE and ev.id not in shown)
     if any(group["primary_object"] == replication.STANDBY_OBJECT for group in pack.candidate_causes):
@@ -454,7 +454,7 @@ def _has_sql(items: Sequence) -> bool:
 
 def _wait_title(pack: TriagePack) -> str:
     """首诊模板还不该直接交时的标题:调度计划还有待跑分支(停止评估是 CONTINUE),停止评估写着必须先做的下一步
-    (登录备库再首诊等,r2),或问连接数时所选候选解释的连接不到一半。可以直接交时返回空串(用原标题)。"""
+    (登录备库再首诊等,v1.6.2),或问连接数时所选候选解释的连接不到一半。可以直接交时返回空串(用原标题)。"""
     plan, stop = pack.dispatch_plan, pack.stop_decision
     if plan is not None and plan.branches and not stop.should_stop:
         planned = any(br.skill == tpending.PLAN_SKILL for br in plan.branches)
@@ -601,12 +601,12 @@ def stdout_budget(pack: TriagePack) -> int:
     同一种来源的多个候选(如多个锁源头)摘要逐条列出就够,不加预算。"""
     sources = {ev.id: ev.source for ev in pack.evidence}
     kinds = {sources.get(str(c.get("candidate_id")), str(c.get("candidate_id"))) for c in pack.candidate_causes}
-    # 没有候选、模板交 potential 时(r2):模板引用的每条支撑实测各加一段,原文都要在摘要里看得到
+    # 没有候选、模板交 potential 时(v1.6.2):模板引用的每条支撑实测各加一段,原文都要在摘要里看得到
     cited = () if pack.candidate_causes else tpotential.cited(pack.evidence)
-    # 停止评估点名的证据(如下一步要登录的备库别名)也各加一段(r2):它排在证据最前,预算不够会整条裁掉
+    # 停止评估点名的证据(如下一步要登录的备库别名)也各加一段(v1.6.2):它排在证据最前,预算不够会整条裁掉
     named = () if pack.candidate_causes else [eid for eid in _stop_refs(pack) if eid not in cited]
     extra = max(0, len(kinds) - 1, max(0, len(cited) - 1) + len(named)) * EXTRA_PER_CANDIDATE_BYTES
-    # 自动清理根候选写了两种机制(r2):标题在候选行与判断模板里各出现一次,多出的字节补上,不挤掉证据行
+    # 自动清理根候选写了两种机制(v1.6.2):标题在候选行与判断模板里各出现一次,多出的字节补上,不挤掉证据行
     extra += 2 * sum(vacuum_root.widened_bytes(str(c.get("title") or "")) for c in pack.candidate_causes)
     return min(MAX_MULTI_BYTES, MAX_SUMMARY_BYTES + extra)
 

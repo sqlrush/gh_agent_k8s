@@ -194,7 +194,7 @@ def _events_block(events: list) -> str:
     return "\n".join(out)
 
 
-# 读盘多(数据 IO 耗时高 / 读盘类等待靠前或暴涨)时同时指向两处(1.6.1 r2):WDR 窗口 SQL 排名带每条 SQL 的物理读和
+# 读盘多(数据 IO 耗时高 / 读盘类等待靠前或暴涨)时同时指向两处(1.6.2):WDR 窗口 SQL 排名带每条 SQL 的物理读和
 # 物理读冠军,topsql --by self 按自身耗时排。耗时长的语句可能只是缓存被大扫描挤掉的受害者,所以要两边对照。
 # {sb}/{se} 是窗口起止快照号,{b}/{e} 是起止时刻(_fill 填)
 _IO_STEP = ("数据 IO / 读盘耗时高:同时看两样 —— ① WDR 窗口 SQL 排名 `gaussdb-wdr collect --begin {sb} --end {se} --focus top-sql`,"
@@ -217,7 +217,7 @@ _NEXT = {
                        "`gaussdb-topsql --from '{b}' --to '{e}'` 里「等待占比」高的那几条",
     "WAIT_LWLOCK_HEAVY": "轻量锁耗时高:多是大量会话并发访问同一批数据、或写入量大(WAL 类) —— "
                          "`gaussdb-topsql --from '{b}' --to '{e}'` 看这段时间的热点 SQL;WAL 类等待看 `gaussdb-health` 的 WAL 维度(写入来源)",
-    # 解析 / 计划耗时高(1.6.1 r2,parseplan.py):按执行次数排,找只差常量、没用绑定变量、每次都硬解析的那一类语句
+    # 解析 / 计划耗时高(1.6.2,parseplan.py):按执行次数排,找只差常量、没用绑定变量、每次都硬解析的那一类语句
     "DBTIME_PARSE_HEAVY": "解析 / 计划耗时高:看这段时间执行次数最多的语句,是否同一类语句只差常量、没用绑定变量(每次都硬解析) —— "
                           "`gaussdb-topsql --from '{b}' --to '{e}' --by calls`;若语句本身没变,再看这段时间有没有统计信息更新、DDL 让计划缓存成批失效",
 }
@@ -296,7 +296,7 @@ def _window_block(win: Window, prev: Optional[Window] = None) -> str:
 
 
 # 等待事件排除了 STATUS 类(会话空等客户端命令的空闲时间),同步复制下提交等备库确认的等待也在这一类里,
-# 本报告看不到 —— 写明去哪里看(1.6.1 r2)
+# 本报告看不到 —— 写明去哪里看(1.6.2)
 STATUS_NOTE = ("> 等待事件不含 STATUS 类：其中除了会话空等客户端命令的空闲时间，还有同步复制下提交等备库确认的等待"
                "（如 wait wal sync），本报告看不到。怀疑提交慢在等备库时，看 `gaussdb-health` 的复制维度"
                "（同步提交配置、各备库落后在哪一段），以及同一时段 `gaussdb-topsql --from … --to …` 里提交语句的平均耗时与等待占比。\n")

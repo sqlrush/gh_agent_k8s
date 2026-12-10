@@ -1,4 +1,4 @@
-"""运行态计划:按 sql_id 找正在执行的会话,取它此刻实际在走的计划(gs_get_explain)。原在 sqltune.py,1.6.1 r2 挪出。
+"""运行态计划:按 sql_id 找正在执行的会话,取它此刻实际在走的计划(gs_get_explain)。原在 sqltune.py,1.6.2 挪出。
 
 返回值仍是 (plan, pid, note) 三元组(老调用按三元组解包、比较,单测按三元组替身),另带 query_start 属性:
 找活跃会话的 explain.active_pid 本来就取回了它,sqlinflight 算「此刻这一次已运行多久」直接用,不再多调一次。
@@ -63,7 +63,7 @@ KIND_NOTE = ("会话 pid=%s 取回的运行态计划是%s,而这条语句是 %s:
 def kind_mismatch(sql: str, plan: str) -> str:
     """语句类型和运行态计划对不上时返回计划那一侧的说法,对得上或判断不了时返回空串。
     只比 SELECT 与 INSERT / UPDATE / DELETE / MERGE:只读语句的计划里不会有写节点(Insert on … 等),写语句的一定有;
-    WITH 等开头判断不了类型的不比。gs_get_explain 看的是会话「此刻」的语句,可能已是同一事务里的下一条(1.6.1 r2)。"""
+    WITH 等开头判断不了类型的不比。gs_get_explain 看的是会话「此刻」的语句,可能已是同一事务里的下一条(1.6.2)。"""
     keyword, node = stmt_mod.leading_keyword(sql), _WRITE_NODE_RE.search(plan or "")
     if keyword == "select" and node:
         return "写语句的计划(%s)" % node.group(1)

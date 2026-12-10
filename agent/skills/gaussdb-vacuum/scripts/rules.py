@@ -310,7 +310,7 @@ def evaluate(table: dict, settings: dict, oldest_xmin: list,
 
     # R4：有更老的事务/复制槽挡着回收 —— 只看 oldest_xmin 里有没有条目，
     #     绝不看 xmin_age_s 是不是个可用的数字（复制槽那一路恒为空）。
-    #     只标在死元组已过触发线、或比例到了 R3 门槛的表上(1.6.1 r2,评测试跑发现):阻塞源是全实例的,
+    #     只标在死元组已过触发线、或比例到了 R3 门槛的表上(1.6.2,试跑发现):阻塞源是全实例的,
     #     死元组比例 0.x%、远低于触发线的表也挂 R4,整张风险表都是 R4、失去区分度,还把人引向不相干的表。
     #     阻塞源本身不受影响:照样在「回收阻塞源」一节列出,合并的那条 R4 发现在没有表够格时也照出(_with_r4)。
     if oldest_xmin and n_dead > 0 and (over_line or ratio >= th.dead_ratio_warn):

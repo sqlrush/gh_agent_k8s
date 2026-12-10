@@ -95,7 +95,7 @@ COMMON = {
         "access.py", "action_risk.py", "catalog_scope.py", "exec_db.py", "explain_actual.py",
         "finding_triage.py", "guc_policy.py", "histchain.py",
         "indexorder.py", "kbsection.py", "kernel_funcs.py",
-        "runclock.py", "statsrows.py",     # sqltune / explain 共用:在途语句已运行时长、统计行数少估的判定(v1.6.1 r2)
+        "runclock.py", "statsrows.py",     # sqltune / explain 共用:在途语句已运行时长、统计行数少估的判定(v1.6.2)
         "limits.py", "lockmodes.py", "output_split.py", "plankind.py", "plantree.py", "proc_locate.py", "proc_source.py", "proccall.py", "procname.py",
         "rewrite_cost.py", "rewritediff.py",
         "schema_infer.py", "search_path.py", "sqlpair.py",

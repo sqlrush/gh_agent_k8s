@@ -215,7 +215,7 @@ def collect_all(conn: str, timeout: Optional[int] = None) -> list:
     """跑完 SUB_SKILLS 里的每一个,一个失败不影响其它的继续跑;结果按 SUB_SKILLS 的顺序。
     timeout 是用户给的 --timeout;None = 没给,不往子 skill 传(见 sub_skill_argv)。
 
-    **几个子进程同时跑(v1.6.1 r2)。** 原来一个接一个跑完,本地各维度再接着跑;评测试跑发现备库全量体检
+    **几个子进程同时跑(v1.6.2)。** 原来一个接一个跑完,本地各维度再接着跑;试跑发现备库全量体检
     (取数次数最多的一种)跑一次就要一分多钟,有答题时限时占掉一大半。子进程彼此独立、各连各的(见模块说明),并行不改变任何一个的结果;
     run_sub_skill 绝不 raise,一个失败照旧记成 ok=False、不影响其它的。墙钟约等于最慢的那一路。"""
     if not SUB_SKILLS:

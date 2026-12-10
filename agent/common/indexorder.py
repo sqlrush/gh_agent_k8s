@@ -1,4 +1,4 @@
-"""索引列序与条件不配:Index Cond 里前面的列走范围、后面的列走等值(gaussdb-sqltune / gaussdb-explain 共用,1.6.1 r2)。
+"""索引列序与条件不配:Index Cond 里前面的列走范围、后面的列走等值(gaussdb-sqltune / gaussdb-explain 共用,1.6.2)。
 
 **为什么要单列一条。** 复合索引 (a, b) 上写 `a >= … AND b = …`,B-tree 只能用 a 的范围定扫描边界,b 的等值
 只能在扫过的索引项里逐条过滤:范围内的索引项全扫一遍,最后只留下几行。计划看着「走了索引」,通用规则一条都不报,

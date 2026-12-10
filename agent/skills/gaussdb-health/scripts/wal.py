@@ -13,7 +13,7 @@
 GaussDB 没有按语句记的 xlog 字节数,表与 SQL 两路用的是写入行数 —— 证据里如实写「按写入行数」。
 采样期间一行都没写的(写入已经停了),写「尚未定位到引起它的业务」并指向时段分析,不编来源。
 
-**备库上事先不取(v1.6.1 r2)。** 备库在恢复中,health.xlog_position 必报错(recovery is in progress)。原来是调用失败后
+**备库上事先不取(v1.6.2)。** 备库在恢复中,health.xlog_position 必报错(recovery is in progress)。原来是调用失败后
 按报错文本降级 —— 每次备库体检都多一次失败的中间件调用,报告里还多一个「降级的维度」。现在先看 health.overview 的
 in_recovery(概览维度取过就复用,见 snaprunner.py),是备库就不调,这一维照实写「备库不适用」(不是取数失败);
 判不出角色时照旧调用、按报错文本兜底。

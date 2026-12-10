@@ -139,7 +139,7 @@ def _screener(runner, include_system: bool, span_s: float = 0.0, lookup=None):
 
     2026-10-22 本行要求:Top SQL 排除 GaussDB 自己的系统 SQL(WDR 快照、监控采集、诊断工具查系统视图),
     报告里写明排除了几条(common/syssql.py)。正文只有 80 字,长语句按 sql_id 补取全文再判。
-    1.6.1 r2:「另有 N 条系统 SQL」按取到的全部行数(count_all,不随 --limit 变);慢提交照常入榜(common/syscommit.py);
+    1.6.2:「另有 N 条系统 SQL」按取到的全部行数(count_all,不随 --limit 变);慢提交照常入榜(common/syscommit.py);
     时段榜带上窗口长度(span_s),审计那一句另按「平均几个会话在查审计」判。
     lookup:补全文用的 syssql.full_text_lookup;调用方传进来,补过的全文接着给「涉及的表」用(_tables)。
     """
@@ -159,7 +159,7 @@ def _tail_lines(system_sql: Optional[dict], rows=()) -> list:
     """榜单末尾的几行(各占一行,空的不出):
     ① 「另有 N 条系统 SQL 未列入(合计 X 秒)」(2026-12-01 v1.5.5 N5,口径见 syssql.Screening.footer,不转述);
     ② 被排除的审计日志查询合计耗时大时单独一句(2026-12-01 v1.5.5 现场反馈第 2 项,要转述;见 Screening.audit_note);
-    ③ 慢提交照常入榜时说明它为什么在榜上(1.6.1 r2,要转述;见 common/syscommit.py)。"""
+    ③ 慢提交照常入榜时说明它为什么在榜上(1.6.2,要转述;见 common/syscommit.py)。"""
     sysq = system_sql or {}
     promoted = set((sysq.get("commit") or {}).get("promoted") or ())
     labels = "、".join("#%d" % (i + 1) for i, r in enumerate(rows) if str(getattr(r, "sql_id", "")) in promoted)
@@ -254,7 +254,7 @@ def _query_foot(hints: list, rows=(), tables=None) -> str:
     return foot
 
 
-# 1.6.1 r2:QUERY 截断的行在后面附「〔表：…〕」—— 长 SELECT 常断在 FROM 之后,看不到表名(见 sqltables.py)
+# 1.6.2:QUERY 截断的行在后面附「〔表：…〕」—— 长 SELECT 常断在 FROM 之后,看不到表名(见 sqltables.py)
 _TABLE_FOOT = "\n> QUERY 截断的行，后面「〔表：…〕」是按 sql_id 取全文解析出的涉及表（取不到全文的不附）。\n"
 
 

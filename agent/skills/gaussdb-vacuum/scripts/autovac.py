@@ -1,6 +1,6 @@
-"""在跑的 autovacuum worker:为什么跑(触发原因)、限不限速。纯函数(1.6.1 r2)。
+"""在跑的 autovacuum worker:为什么跑(触发原因)、限不限速。纯函数(1.6.2)。
 
-缘由(评测试跑发现):判断「清理把盘打满、业务读盘变慢」要两样事实,原来报告里没有或散着:
+缘由(试跑发现):判断「清理把盘打满、业务读盘变慢」要两样事实,原来报告里没有或散着:
   · 限速参数:关键 GUC 表没有 autovacuum_vacuum_cost_delay / autovacuum_vacuum_cost_limit。限速间隔为 0
     (或 -1 且沿用的 vacuum_cost_delay 为 0)时清理不限速、全速读写;有 worker 在跑时单独点出来。
   · 触发原因:worker 是防回卷(语句带 to prevent wraparound,或表年龄到了强制冻结阈值)还是死元组过了触发线,

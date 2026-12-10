@@ -70,7 +70,7 @@ class Observations:
     cpu_sessions: tuple = ()    # 问 CPU 时:此刻在 CPU 上的会话集中在哪条语句(cpu_rank.session_evidence)
     cpu_contrast: tuple = ()    # 问 CPU 时:总耗时榜第一却主要耗在数据 IO 的语句(cpu_rank.contrast)
     window_facts: tuple = ()    # 所问时段那几分钟留下的实测(winprobe.Fact:活跃会话、快照对计数、峰值)
-    session_mix: tuple = ()     # 此刻会话 / 连接的构成(session_mix、conn_mix,r2):等待分布、提交等同步备、拼常量、空闲连接大户
+    session_mix: tuple = ()     # 此刻会话 / 连接的构成(session_mix、conn_mix,v1.6.2):等待分布、提交等同步备、拼常量、空闲连接大户
     wait_delta: tuple = ()      # 窗口模式有基线时:IO 类等待事件两段的次数与单次耗时(wait_event_delta.evidence)
 
 

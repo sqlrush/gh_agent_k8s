@@ -126,7 +126,7 @@ def message(runner, raw_id: str, degraded: str = "", maybe_running: bool = True)
     return "\n".join(lines)
 
 
-# 「还在执行」(评测试跑发现:按 id 调优一条正在跑的语句,说明里只有重启 / 老化 / 统计没开,
+# 「还在执行」(试跑发现:按 id 调优一条正在跑的语句,说明里只有重启 / 老化 / 统计没开,
 # 跟着的通用提示又让 DBA 去开语句跟踪 —— 其实别的语句都查得到,只是这条还没跑完)
 _RUNNING_CAUSE = ("**语句还在执行** —— 语句级的执行统计在执行结束时才计入这两个视图;刚从活动会话、内存或锁排行里拿到的 sql_id "
                   "多半是这种情况:用 gaussdb-explain 的 explain.py --pid <pid> 看运行态计划,gaussdb-memanalyze 看内存")

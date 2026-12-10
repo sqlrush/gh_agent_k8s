@@ -55,7 +55,7 @@ def _plan_state(r: TrendReport) -> str:
 def _begin(r: TrendReport) -> _dt.datetime:
     """起点那一段的起始快照时刻(变慢就在它之后的那一段里开始);没记下快照时刻时退回 onset_floor 那个整点。
     快照不在整点(比如每小时第 53 分)时按整点取窗,topsql 按容忍去包整点,两段各会宽出一小时,
-    「起点后」那段还会多带一个变慢前的小时;用快照时刻作边界就对齐了(1.6.1 r2)。"""
+    「起点后」那段还会多带一个变慢前的小时;用快照时刻作边界就对齐了(1.6.2)。"""
     p = onset_point(r)
     try:
         return _dt.datetime.strptime(getattr(p, "since", "") or "", CMD_FMT)

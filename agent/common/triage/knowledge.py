@@ -176,7 +176,7 @@ def _absolute_ban(row, body):
 
 def fallback_options(item, rows):
     """即使应用回收和授权尚未发生，也可交代规范的条件路径，不创建可执行的结束会话动作。"""
-    from . import vacuum_root   # 根会话是自动清理时不给「断开」类后备(r2,口径同 common/lockholder.py)
+    from . import vacuum_root   # 根会话是自动清理时不给「断开」类后备(v1.6.2,口径同 common/lockholder.py)
     if not root_state(item) or vacuum_root.kind(item) or any(_absolute_ban(row, body) for _, row, body in rows):
         return []
     options = []
@@ -229,7 +229,7 @@ def knowledge_guidance(judgment, ledger, catalog=None):
     return {"comparisons": comparisons, "fallbacks": fallbacks}
 
 
-# 事务内空闲的根会话(r2):止血只有「负责人核对后提交或回滚」,负责人联系不上时没有下一步;知识库有条目时才有
+# 事务内空闲的根会话(v1.6.2):止血只有「负责人核对后提交或回滚」,负责人联系不上时没有下一步;知识库有条目时才有
 # 「由 DBA 结束该会话」的后备。这里内置一条同样只作说明的条件后备(不生成「结束会话」处置,执行仍须另批、人工做)。
 # 只给事务内空闲的根:正在执行的会话(含同一过程重复拉起)、自动清理、停在提交上的会话,结束它们的代价与做法不同,不给;
 # 知识库条文禁止断开会话、本次已采用知识库给的后备、或判断里已有结束该会话的处置时也不给。
@@ -305,7 +305,7 @@ def manual_paragraphs(options):
             % (manual_text(o), o["target"], o["approval"]) for o in options]
 
 
-# 根会话的直接等待方是排队中的排他 DDL(r2):DDL 还没拿到锁、后面的读写都排在它后面。先由 DBA 取消(或发起方撤回)这条
+# 根会话的直接等待方是排队中的排他 DDL(v1.6.2):DDL 还没拿到锁、后面的读写都排在它后面。先由 DBA 取消(或发起方撤回)这条
 # DDL 就能放行后面的请求,再处理根会话。判定在 evidence/lock_scope.queued_ddl_waiter(证据门放行用同一个函数);
 # 措辞、执行人与自动清理根会话那条「DBA 取消被挡的 DDL」对齐(vacuum_root.NO_SIDE_EFFECT);自动清理根会话走它自己的处置。
 QUEUED_DDL_CODE = "DDL"

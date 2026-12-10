@@ -119,7 +119,7 @@ class Thresholds:
     # 不受影响 —— 拿它当判据会把统计完好的表判成「从未分析」。
     stale_page_drift: float = 0.10
     # 冻结行数(reltuples)不到实时行数(n_live_tup)的这个比例、且实时行数过了 stale_min_rows 时,标题先说「统计行数」
-    # (v1.6.1 r2):统计被记成 0 行(或远少于实际)时优化器按约 1 行估,这比「页数偏离」更要紧
+    # (v1.6.2):统计被记成 0 行(或远少于实际)时优化器按约 1 行估,这比「页数偏离」更要紧
     stale_rows_ratio: float = 0.10
     rollback_pct: float = 10        # 回滚率 >%
     rollback_floor: int = 1000      # 事务总数下限

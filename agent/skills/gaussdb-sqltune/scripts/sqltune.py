@@ -439,7 +439,7 @@ def tune_by_id(runner, db, raw_id: str, binds: list[str], do_analyze: bool,
         # 「表名写全」按第一段给(写成 `fl, public.<表>` 没法照抄)。
         # 之后不让整条调优失败:现状与趋势不依赖 EXPLAIN,降级照常给出(planskip,与写语句那条路同一做法)。
         err = exc
-        # SQL 里的表名都已带 schema 时 search_path 不是原因,不附(1.6.1 r2:表名全写了 schema 仍教人 ALTER ROLE,是误导)
+        # SQL 里的表名都已带 schema 时 search_path 不是原因,不附(1.6.2:表名全写了 schema 仍教人 ALTER ROLE,是误导)
         if ("does not exist" in str(exc) and schema and "ALTER ROLE" not in str(exc)
                 and sqlqualify.unqualified_tables(sql_text, mysql=compat.is_mysql_like(runner))):
             err = _with_note(exc, f"这条 SQL 的执行 schema 是 {schema}({_SCHEMA_SOURCE_LABEL.get(schema_source, schema_source)}),"

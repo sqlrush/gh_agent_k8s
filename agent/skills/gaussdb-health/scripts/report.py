@@ -179,7 +179,7 @@ def _evidence_with_source(f) -> str:
 def _title(ev: HealthEvidence) -> str:
     out = (f"# Health Evidence — {ev.conn} ({ev.target})\n\n" if ev.target
            else f"# Health Evidence — {ev.conn}\n\n")
-    # 检查时间(2026-12-01 v1.5.5):健康的库简短作答时要说清「什么时候查的」(评测试跑发现)
+    # 检查时间(2026-12-01 v1.5.5):健康的库简短作答时要说清「什么时候查的」(试跑发现)
     if ev.checked_at:
         clock = f"（{ev.checked_clock}）" if getattr(ev, "checked_clock", "") else ""
         out = out.rstrip("\n") + f"\n检查时间：{ev.checked_at}{clock}\n\n"

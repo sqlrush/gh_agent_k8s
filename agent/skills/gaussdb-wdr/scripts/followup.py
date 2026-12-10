@@ -144,7 +144,7 @@ _SKEW_OTHER_NOTE = ("等待集中在 %s 类：本工具没有对应的下钻命�
 _WAIT_HEAVY_CODE = "WDR_DBTIME_WAIT_HEAVY"
 _WAIT_HEAVY_HEAD = "时间主要花在等待上，不是 CPU 不够；"
 
-# DB time 判定为「全体一起变慢、单次全变长」(wdr_culprit.BROAD_CODE)时的第一步(2026-12-09,评测试跑发现):
+# DB time 判定为「全体一起变慢、单次全变长」(wdr_culprit.BROAD_CODE)时的第一步(2026-12-09,试跑发现):
 # 原来磁盘 IO 等待集中就引导「元凶请求在 Top SQL 里按耗时和物理读找」、直接给物理读冠军的 sqltune 命令,
 # 可报告自己已经判了全体一起变慢 —— 问题多半在实例外(存储响应变慢),那条命令会把模型带去调单条 SQL。
 # 这时先对比上一窗口与本窗口各等待事件的次数和单次耗时(gaussdb-waitevent 跨两个窗口时逐窗口列出),
@@ -437,7 +437,7 @@ def _stale_note(stale_s: Optional[float]) -> str:
     return _STALE_NOTE % int(stale_s // 60) if stale_s > STALE_AFTER_S else ""
 
 
-# Top SQL 表里文本被截断的(2026-12-01 v1.5.6,评测试跑发现:截断的文本被按列名猜成不存在的表)。
+# Top SQL 表里文本被截断的(2026-12-01 v1.5.6,试跑发现:截断的文本被按列名猜成不存在的表)。
 # 证据包里已给全文的,只提醒照全文说;证据包里也放不全的,先用 gaussdb-sqlfetch 按 sql_id 取全文。
 _FETCH_CMD = "python3 $GSDB_SKILLS_DIR/gaussdb-sqlfetch/scripts/sqlfetch.py {sql_id}"
 _FETCH_WHY = ("Top SQL 表里这条的文本被截断、证据包里也放不全：先用 gaussdb-sqlfetch 取全文，再解释它做什么"
@@ -455,7 +455,7 @@ def fulltext_items(cuts) -> Tuple[List[Step], List[str]]:
 
 
 def render_step(script: str, evidence_path: str, save_error: str = "", *, findings=(), overview=False) -> str:
-    """区块最后一项:渲染报告的确切命令(2026-12-01 v1.5.5,评测试跑发现)。
+    """区块最后一项:渲染报告的确切命令(2026-12-01 v1.5.5,试跑发现)。
 
     生产容器禁止 shell 重定向写文件、禁止 write 工具:证据包 collect 已经存好(wdr_store),判断从标准输入给,
     用加引号的 heredoc(`<<'JSON'`,正文里的 $、反引号都不展开)。命令行顶格写 —— heredoc 的收尾 JSON 必须单独顶格一行,

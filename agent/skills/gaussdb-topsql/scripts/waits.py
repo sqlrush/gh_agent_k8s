@@ -71,7 +71,7 @@ def board_note(rows: Iterable, by: str) -> str:
                      % CPU_DEF)
     if by in SELF_KEYS:
         lines.append("按自身耗时排:%s。自身耗时含数据 IO，问「谁最吃 CPU」用 `--by cpu`（只算 CPU）。" % SELF_DEF)
-    # 事务提交(COMMIT / END)单独说:它等的是写日志落盘 / 同步备确认,不是锁(1.6.1 r2,见 common/syscommit.py)
+    # 事务提交(COMMIT / END)单独说:它等的是写日志落盘 / 同步备确认,不是锁(1.6.2,见 common/syscommit.py)
     commits = {i for i, r in enumerate(rows) if syscommit.is_commit(getattr(r, "query", ""))}
     if commits:
         lines.append(syscommit.HINT % "、".join("#%d" % (i + 1) for i in sorted(commits)))

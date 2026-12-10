@@ -26,7 +26,7 @@ _PAST_WINDOW = re.compile(
 )
 _ONGOING = re.compile(r"一直到现在|至今仍|目前仍|现在(?:仍|还|依然)|直到现在|此刻仍")
 GENERIC_BASIS = "依据是所据记录里的实测读数。"   # 没有专门说法的来源:选择理由只指回所引实测,不另下断言
-# 过去的时间词只落在变更事件的分句里(「昨晚上线了一个版本」)、那一句又没说现象,而现象没说已恢复:问的是此刻(r2)
+# 过去的时间词只落在变更事件的分句里(「昨晚上线了一个版本」)、那一句又没说现象,而现象没说已恢复:问的是此刻(v1.6.2)
 _CHANGE_EVENT = re.compile(r"上线|发布|发版|变更|升级|部署|割接|改了|调整了")
 _SYMPTOM = re.compile(r"慢|卡|超时|报错|失败|高|满|故障|异常|阻塞|堵|抖")
 _RECOVERED = re.compile(r"好了|恢复|消失|结束了|过去了|停了")
@@ -258,7 +258,7 @@ def candidate_causes(items, *, query_text="", eval_window=None):
                 candidate = _candidate(item, title, "SQL " + item.objects[0])
         if candidate:
             found.append(candidate)
-    # 统计失真是读那张表的语句变慢的上游原因(r2):排在最前,模板与摘要先给它
+    # 统计失真是读那张表的语句变慢的上游原因(v1.6.2):排在最前,模板与摘要先给它
     upstream = {it.id for it in rows if it.source == stats_skew.SOURCE}
     return sorted(found, key=lambda c: c["candidate_id"] not in upstream)
 

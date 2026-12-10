@@ -1,4 +1,4 @@
-"""事务与并发维度(v1.6.1 r2,从 collectors.collect_concurrency 拆出)。
+"""事务与并发维度(v1.6.2,从 collectors.collect_concurrency 拆出)。
 
 **为什么改。** 原来只取 health.db_concurrency(`WHERE datname=current_database()`),而中间件默认连 postgres 库
 —— 取到的是 postgres 库自己那一行,业务库的回滚、死锁一个都不在里面,报告却写「当前实例的本库」,读报告的人据此说

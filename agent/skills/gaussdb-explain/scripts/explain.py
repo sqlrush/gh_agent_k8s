@@ -27,7 +27,7 @@ for _anc in _HERE.parents:  # locate common/ (repo root or install dir)
 
 import common  # noqa: E402
 from common import access, compat, sqlrefs  # noqa: E402
-from common import indexorder  # noqa: E402  —— 索引列序与条件不配(与 gaussdb-sqltune 共用,1.6.1 r2)
+from common import indexorder  # noqa: E402  —— 索引列序与条件不配(与 gaussdb-sqltune 共用,1.6.2)
 from common import cli  # noqa: E402
 from common import exec_db  # noqa: E402
 from common import kernel_funcs as kf  # noqa: E402
@@ -248,7 +248,7 @@ def explain_report(sql_text: str, plan: str, findings: list[Finding],
     if history:
         out += plankind.line(plankind.ACTUAL_HISTORY) + "\n> 来源:" + _history_source(history) + "\n\n"
         out += render.code_block("", history.plan) + "\n## 当前估算计划\n\n"
-    # 2026-12-01 v1.5.6(评测试跑发现):计划性质写成一句人话放在最前 —— 原来只有「来源:EXPLAIN 模板(explain.plan_text)」,
+    # 2026-12-01 v1.5.6(试跑发现):计划性质写成一句人话放在最前 —— 原来只有「来源:EXPLAIN 模板(explain.plan_text)」,
     # 模型没看懂这是现在做的估算,把它说成「当时实际执行的计划」
     kind_line = plankind.line(kind)
     out += kind_line + ("\n" if kind_line else "")      # 与「来源」隔一空行:渲染成两段,不并成一行

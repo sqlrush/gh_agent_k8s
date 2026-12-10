@@ -10,7 +10,7 @@ it — not the LLM:
                                                       rising edge can't be told yet
     flat   never rose meaningfully                 -> no incident in this window
 
-1.6.1 r2:只按百分比判时,大实例上每分钟稳定涨几百 MB、窗口里只涨了一两个百分点,会被判成 flat。
+1.6.2:只按百分比判时,大实例上每分钟稳定涨几百 MB、窗口里只涨了一两个百分点,会被判成 flat。
 知道采样间隔时再看绝对增速(大部分间隔都在涨、平均每分钟涨幅过门槛 → rising),并估算到上限还要多久。
 """
 from __future__ import annotations

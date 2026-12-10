@@ -135,7 +135,7 @@ DB_CLOCK, LOCAL_CLOCK = dbclock.LABEL_DB, dbclock.LABEL_LOCAL
 
 
 def checked_time(dims, local_at: str) -> tuple:
-    """报告头「检查时间」(时刻, 口径)(v1.6.1 r2)。本次已取到库的钟点(事务与并发维取 health.live_counters 时带回的
+    """报告头「检查时间」(时刻, 口径)(v1.6.2)。本次已取到库的钟点(事务与并发维取 health.live_counters 时带回的
     now,不多一次中间件调用)就用它 —— 现场 Pod 的时区可能和数据库不同,本机时间会和库里的时刻对不上。
     取不到时先记成本机时间;入口(main)再按登录时记下的偏移换成库的钟点(with_db_clock)。"""
     db_now = next((str(d.raw["db_now"]) for d in dims if getattr(d, "raw", None) and d.raw.get("db_now")), "")
@@ -514,7 +514,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         # （比如 --include overview）时不必白跑三个子进程。
         # 超时只传用户给的(没给是 None):原先总拼 --timeout 30,经中间件时子 skill 每次都打
         # 「--timeout 不会生效」(2026-12-01 v1.5.5 N4,见 aggregate.sub_skill_argv)。
-        # 子 skill 在后台并行跑,本地维度同时采,最后一起汇总(v1.6.1 r2,见 aggregate.start_all)。
+        # 子 skill 在后台并行跑,本地维度同时采,最后一起汇总(v1.6.2,见 aggregate.start_all)。
         if any(_sub_skill_in_scope(s, inc_set, exc_set) for s in aggregate.SUB_SKILLS):
             pending = aggregate.start_all(args.conn, args.timeout)
         else:

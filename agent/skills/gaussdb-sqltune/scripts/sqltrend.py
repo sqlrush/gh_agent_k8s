@@ -247,7 +247,7 @@ def onset_point(r: "TrendReport") -> Optional[HourPoint]:
 
 def onset_span(r: "TrendReport", hour: str) -> str:
     """「变慢从哪开始」的写法:有快照时刻时只写快照区间。小时标按结束快照取整,快照不在整点(比如第 06 分)时
-    「从 21:00 那一小时起」实际是 20:06 之后就变慢了,照抄小时标会把起点说晚将近一小时(1.6.1 r2)。没记快照时刻时退回小时标。"""
+    「从 21:00 那一小时起」实际是 20:06 之后就变慢了,照抄小时标会把起点说晚将近一小时(1.6.2)。没记快照时刻时退回小时标。"""
     p = next((q for q in r.points if q.hour == hour), None)
     if p is not None and p.since and p.until:
         return "快照 %s 到快照 %s 之间" % (p.since, p.until)

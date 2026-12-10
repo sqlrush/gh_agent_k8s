@@ -152,7 +152,7 @@ def rerun_hint(cov: Optional[timewin.Coverage], points, window_mode: bool) -> st
     """口径行末尾的重跑写法(`--from/--to` 用):宽出不到「醒目提示」的程度(window_warning 不出)、
     但仍比要的多出 WIDEN_QUIET_S 以上,且两端有能收紧的时刻时,给一条能直接复制的 `--from … --to …`。
 
-    评测试跑发现:按整点问一小时、快照又不在容忍范围内时,实际评估两小时(正好两倍,不到醒目提示的门槛),
+    试跑发现:按整点问一小时、快照又不在容忍范围内时,实际评估两小时(正好两倍,不到醒目提示的门槛),
     口径行只写「比你要的宽 60 分钟」,不说怎么重跑。"""
     if window_mode or cov is None or cov.start is None or cov.end is None or widened(cov):
         return ""
@@ -169,7 +169,7 @@ def tighter(cov: timewin.Coverage, points) -> Optional[tuple]:
     起点比用户起点早 WIDEN_QUIET_S 以上时,换成用户起点之后最近的一个快照 / 采样 —— 前提是换过去少掉的那段
     (× MISS_WEIGHT)比原来多吞的那段短;终点比用户终点晚 WIDEN_QUIET_S 以上时同理换成用户终点之前最近的一个
     (终点是此刻时不动)。
-    评测试跑发现:原先只建议改起点、写「--to 不变」,终点被推到后一个快照时照着重跑仍多吞一段;
+    试跑发现:原先只建议改起点、写「--to 不变」,终点被推到后一个快照时照着重跑仍多吞一段;
     「--to 不变」也容易被读成不写 --to(= 到此刻)。所以两端都写明。"""
     inner = sorted((p for p in points or () if p.kind != "live" and cov.start.at < p.at < cov.end.at),
                    key=lambda p: p.at)

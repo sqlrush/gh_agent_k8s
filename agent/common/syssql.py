@@ -352,7 +352,7 @@ class Screening:
     covered_seconds: float = 0.0
     unresolved_ids: tuple = ()
     unresolved_rows: tuple = ()
-    # 1.6.1 r2(只增,默认 = 原行为):scanned 见 screen 的 count_all;promoted_ids / commit_* 见 syscommit;span_seconds 窗口长度
+    # 1.6.2(只增,默认 = 原行为):scanned 见 screen 的 count_all;promoted_ids / commit_* 见 syscommit;span_seconds 窗口长度
     scanned: int = 0
     promoted_ids: tuple = ()
     commit_count: int = 0
@@ -507,7 +507,7 @@ def screen(rows: Iterable, *, sql_id: Callable, text: Callable, want: Optional[i
            span_seconds: float = 0.0) -> Screening:
     """按原序返回可确认的业务，分别记下系统 SQL 和归属待核的候选。
 
-    1.6.1 r2 加的三个参数,默认值都是原行为:count_all 榜满后把其余行也过一遍、只数系统 SQL(补全文另限
+    1.6.2 加的三个参数,默认值都是原行为:count_all 榜满后把其余行也过一遍、只数系统 SQL(补全文另限
     TAIL_MAX_LOOKUPS 次),「另有 N 条」不随 --limit 变,footer 写明「取到的前 M 条里」;commit 见 common/syscommit.py
     (慢提交照常入榜,其余排除并单独计数);span_seconds 时段榜窗口长度(见 AUDIT_NOTE_BUSY_SESSIONS)。
     """

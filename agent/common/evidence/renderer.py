@@ -221,7 +221,7 @@ def _has_unflushed_asp_gap(ledger: EvidenceLedger) -> bool:
     )
 
 
-# 写作要求共用一句(r2):用户自述的现象不当实测;排除项按实测量级写,不写成绝对
+# 写作要求共用一句(v1.6.2):用户自述的现象不当实测;排除项按实测量级写,不写成绝对
 _REPORTED_AND_EXCLUDED = ("- 现象与排除项：用户报告的现象（使用率、耗时、落后量等）没有本次实测读数的，写成「您反馈的……」，"
                           "不写成已确证；排除项按实测量级写「占比小、不是主要来源」，不写「完全不占」「停了毫无作用」。")
 
@@ -448,7 +448,7 @@ def _excluded_brief(ledger, judgment, cited, unrelated_events):
     cited_text = " ".join(it.summary for it in ledger.items if it.id in cited)
     readings = asked.readings(cited_text)
 
-    def free(o):   # 可以列进禁提:不是根因 / 所引证据的对象,不是口径(快照号),也不是复述已引用读数的另一种写法(r2)
+    def free(o):   # 可以列进禁提:不是根因 / 所引证据的对象,不是口径(快照号),也不是复述已引用读数的另一种写法(v1.6.2)
         o = str(o).strip()
         return not (o in _GENERIC_OBJECTS or _is_active_obj(o, exact, bare_tables, pids, sqls) or _cited_name(o, cited_text)
                     or asked.scope_text(o) or asked.restates(o, readings))

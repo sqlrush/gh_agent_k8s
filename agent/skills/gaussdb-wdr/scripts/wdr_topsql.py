@@ -34,8 +34,8 @@ NO_TEXT = "文本未采集"
 # 元凶的维度 → 在 item 元组里的下标
 _CHAMP_IDX = (("CPU", 4), ("溢出", 5), ("物理读", 6), ("调用", 2))
 
-# ---- 表里截断的 SQL 文本(2026-12-01 v1.5.6,评测试跑发现)------------------------------------------------
-# 评测试跑发现:Top SQL 表里一条自连接语句的文本被截断,只剩选择列表和第一张表,
+# ---- 表里截断的 SQL 文本(2026-12-01 v1.5.6,试跑发现)------------------------------------------------
+# 试跑发现:Top SQL 表里一条自连接语句的文本被截断,只剩选择列表和第一张表,
 # 模型没取全文,按列名猜成和另一张表关联 —— 库里根本没有那张表。脚本层兜底两件事:
 #   ① 表格里截断的格子带明确的标记(TRUNC_MARK),不再只是一个容易看漏的「…」;
 #   ② collect 的证据包在 Top SQL 表后列出被截断那几条的全文(前 FULLTEXT_ROWS 条、每条最多 FULLTEXT_CHARS 字,
@@ -221,7 +221,7 @@ def _audit_basis(db_time_us: int) -> tuple:
     return (db_time_us / 1e6, _AUDIT_BASIS_DBTIME) if db_time_us > 0 else (None, "本榜涵盖总耗时")
 
 
-# 入榜门槛截掉的那几条在表后逐条列出(2026-12-09,评测试跑发现):原来只写「占 DB time 不足 0.5% 的 2 条未列入」,
+# 入榜门槛截掉的那几条在表后逐条列出(2026-12-09,试跑发现):原来只写「占 DB time 不足 0.5% 的 2 条未列入」,
 # 不给编号,问「前 10 条」时只靠 WDR 答不全。截掉的只会是按耗时排在前 top 名里的(门槛只截这一段),条数有限。
 ENTRY_CUT_SHOWN = 10
 
@@ -253,7 +253,7 @@ COMMIT_CHECK = syscommit.CommitCheck(avg_ms=_commit_avg_ms, calls=lambda it: it[
 
 
 def screen_options(opt) -> dict:
-    """排行过 syssql.screen 时与 Top SQL 技能同一口径(2026-12-09,评测试跑发现):
+    """排行过 syssql.screen 时与 Top SQL 技能同一口径(2026-12-09,试跑发现):
     系统 SQL 按取到的全部行数数(条数不随取多少行变)、慢提交照常入榜、审计查询按窗口长度另判一次。"""
     return {"count_all": True, "commit": COMMIT_CHECK, "span_seconds": float(getattr(opt, "window_s", 0) or 0)}
 
@@ -270,8 +270,8 @@ def _topsql_footer(screening, cut: list, min_pct: float, db_time_us: int = 0, to
     """Top SQL 表之后的几行(一行一句,没有就空串):
     ① 排除了几条系统 SQL(2026-12-01 v1.5.5 N5),不转述;
     ② 被排除的审计日志查询合计耗时大时单独一句(2026-12-01 v1.5.5 现场反馈第 2 项),要转述;
-    ③ 入榜门槛截掉的几条,逐条给 sql_id 与耗时(2026-12-09,评测试跑发现;原来只在 ① 里带个条数);
-    ④ 慢提交照常入榜时的说明与去向(2026-12-09,评测试跑发现;见 common/syscommit.py)。"""
+    ③ 入榜门槛截掉的几条,逐条给 sql_id 与耗时(2026-12-09,试跑发现;原来只在 ① 里带个条数);
+    ④ 慢提交照常入榜时的说明与去向(2026-12-09,试跑发现;见 common/syscommit.py)。"""
     audit = screening.audit_note(*_audit_basis(db_time_us))
     lines = (screening.footer(), audit, _cut_line(cut, min_pct, db_time_us, top), *_commit_lines(screening))
     return "\n".join(x for x in lines if x)

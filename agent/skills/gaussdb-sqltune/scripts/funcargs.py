@@ -1,7 +1,7 @@
 """占位符落在函数参数里、而那个位置只能是字符串常量时给什么合成值(date_trunc 的精度、to_char 的格式 …)。
 
 归一化文本把这些常量也换成了 ?(`date_trunc(?, col)`)。兜底的 1 代进去成了 `date_trunc(1, col)`,真库 EXPLAIN 报
-function date_trunc(integer, …) does not exist,整条调优拿不到计划(评测试跑发现)。函数签名是确定的:按「函数名 + 第几个
+function date_trunc(integer, …) does not exist,整条调优拿不到计划(试跑发现)。函数签名是确定的:按「函数名 + 第几个
 参数 + 共几个参数」直接给值,不靠列类型和左侧上下文猜。
 """
 from __future__ import annotations

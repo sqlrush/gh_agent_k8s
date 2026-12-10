@@ -62,7 +62,7 @@ class CompareReport:
     config_diffs: Tuple[Dict[str, Any], ...] = ()
     evidence: Tuple[EvidenceItem, ...] = ()
     skipped_items: Tuple[str, ...] = ()
-    new_sqls: Tuple[Dict[str, Any], ...] = ()                 # 基线窗口里没有的语句(compare_more,r2)
+    new_sqls: Tuple[Dict[str, Any], ...] = ()                 # 基线窗口里没有的语句(compare_more,v1.6.2)
     parse_cur: Optional[Tuple[float, float, float]] = None    # 解析 / 计划耗时(秒, DB_TIME 秒, 占比 %)
     parse_base: Optional[Tuple[float, float, float]] = None
     io_events: Tuple[twed.EventDelta, ...] = ()               # IO 事件两段的次数与单次耗时(wait_event_delta)
@@ -319,7 +319,7 @@ def collect_compare(
 def _render_sql_windows(sqls: Sequence[tsql.SqlDeltaItem], new_sqls: Sequence[Mapping[str, Any]] = ()) -> List[str]:
     every = [s for s in sqls if not s.is_maintenance]
     business = every[:3]
-    # 基线里没有的语句排在有增量的后面,按故障窗口耗时补列最大的两条(r2):不然窗口里最重的新语句可能不在列
+    # 基线里没有的语句排在有增量的后面,按故障窗口耗时补列最大的两条(v1.6.2):不然窗口里最重的新语句可能不在列
     unobserved = sorted((s for s in every[3:] if s.delta_db_ms is None), key=lambda s: -(s.cur_db_ms or 0))[:2]
     business = [*business, *unobserved]
     lines = ["- **Top SQL 窗口计时**："] if business or new_sqls else []

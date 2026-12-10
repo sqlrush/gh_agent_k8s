@@ -52,7 +52,7 @@ _NEGATED = re.compile(r"(?:不是|并非)\s*(?:cpu|处理器)|(?:与|跟|和)\s*
                       r"|(?:cpu|处理器)\s*(?:使用率|利用率|占用率?)?\s*(?:并?不高|不忙|正常|很低|偏低|没满|没有?打满|不算高)", re.I)
 
 
-# 「变慢」类问法(r2):不点名 CPU 时也看此刻在 CPU 上的会话是否集中在一条语句,但只用首轮那一次采样、不补采,
+# 「变慢」类问法(v1.6.2):不点名 CPU 时也看此刻在 CPU 上的会话是否集中在一条语句,但只用首轮那一次采样、不补采,
 # 不多调中间件、不加耗时。只认整体变慢的说法;「卡住」「超时」多半是在等(锁、提交),不在此列。
 _SLOW = re.compile(r"变慢|越来越慢|慢了|很慢|明显慢|都慢|特别慢|慢得", re.I)
 
@@ -126,7 +126,7 @@ def _brief(query: str) -> str:
 def session_evidence(series: Sequence[Sequence[Mapping[str, Any]]],
                      exclude: Optional[Callable[[Mapping[str, Any]], bool]] = None) -> Tuple[Dict[str, Any], ...]:
     """在 CPU 上的会话集中在一条语句时,返回它的证据字段(objects 首项是语句号)。
-    exclude(r2):拼常量那一拨(session_mix.cohort_filter)每个会话一条语句,不计入分母 —— 它已单列候选,
+    exclude(v1.6.2):拼常量那一拨(session_mix.cohort_filter)每个会话一条语句,不计入分母 —— 它已单列候选,
     算进来会把真正集中的那条语句的占比摊薄到门槛以下。"""
     every = [row for rows in series for row in _on_cpu(rows)]
     on_cpu = [row for row in every if not (exclude and exclude(row))]

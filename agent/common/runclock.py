@@ -1,4 +1,4 @@
-"""正在执行的语句「已运行多久」:数据库此刻时间 − pg_stat_activity.query_start(gaussdb-explain / gaussdb-sqltune 共用,1.6.1 r2)。
+"""正在执行的语句「已运行多久」:数据库此刻时间 − pg_stat_activity.query_start(gaussdb-explain / gaussdb-sqltune 共用,1.6.2)。
 
 「此刻」取数据库的钟点,不取本机时钟:被测机与数据库的时钟可以不一致(时钟偏差;回放环境里库里的钟点还会整体平移到
 题面时刻),拿本机时钟去减会差出几小时。数据库此刻时间优先按登录建档时测得的库钟点偏移推算(common/dbclock,

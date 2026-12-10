@@ -130,7 +130,7 @@ def sql_fetch(runner, raw_id: str) -> FetchResult:
             # 只报一句 "not found ... check enable_stmt_track" 会把人往配置方向带,
             # 而真正该做的是换一条路:手上已经有 SQL 文本(比如 WDR 报告的 SQL 附录、
             # 大盘的 sql_id 抽屉)时,直接用 --sql-stdin 传进来,不必再按 id 碰运气。
-            # 1.6.1 r2:先看它是不是正在执行 —— 语句级统计在执行结束时才计入这两个视图,执行中的语句按 id 一定查不到;
+            # 1.6.2:先看它是不是正在执行 —— 语句级统计在执行结束时才计入这两个视图,执行中的语句按 id 一定查不到;
             # 原因与文本去处由 common/sqlnotfound 统一说明(与 sqltune / explain 同一口径,「统计没开」只作有条件的原因)
             sess, checked = sqlnotfound.running_session(runner, sid)
             if sess is not None:

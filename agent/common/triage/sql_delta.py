@@ -12,7 +12,7 @@ _MAINT_SQL_RE = re.compile(
     re.I,
 )
 _RATIO_THRESHOLD = 2.0
-# 会话设置与事务控制(r2):连接池与驱动每次都发,调用次数极大,累计榜第一常是 COMMIT —— 不作业务元凶。
+# 会话设置与事务控制(v1.6.2):连接池与驱动每次都发,调用次数极大,累计榜第一常是 COMMIT —— 不作业务元凶。
 # 例外是慢提交(平均耗时与调用次数都过 syscommit 的门槛):同步提交变慢时慢的恰恰是 COMMIT,照常参与排行。
 _TXN_CONTROL_RE = re.compile(r"(?is)^\s*(?:begin|start\s+transaction|rollback|abort|savepoint|release\b|set\s)")
 

@@ -85,9 +85,9 @@ def _read_only_review(action, holder_apps):
 
 
 def _withdraw_blocked(action, locks, selected):
-    """根会话是自动清理时(r2):它不能取消或断开,止血只能落在直接被它挡住、还没拿到锁的等待会话上 ——
+    """根会话是自动清理时(v1.6.2):它不能取消或断开,止血只能落在直接被它挡住、还没拿到锁的等待会话上 ——
     取消该会话正在等锁的语句或请发起方撤回。只放行这一种:不是结束会话、不带别的操作,等待边直接指向该根会话。
-    并列的另一种(r2):根会话是普通业务会话、所选等待方是排队中的排他 DDL(queued_ddl_waiter),其余条件相同。"""
+    并列的另一种(v1.6.2):根会话是普通业务会话、所选等待方是排队中的排他 DDL(queued_ddl_waiter),其余条件相同。"""
     from ..triage import vacuum_root
 
     if action.kind == "结束会话" or action_policy.advice_operations(action) or not re.search(r"取消|撤回", action.text):
@@ -99,7 +99,7 @@ def _withdraw_blocked(action, locks, selected):
                for p in selected)
 
 
-# 根会话是普通业务会话时(r2):直接等它的只有一条还没拿到锁的排他 DDL、后面还有会话排在 DDL 后面 —— DDL 还没改动
+# 根会话是普通业务会话时(v1.6.2):直接等它的只有一条还没拿到锁的排他 DDL、后面还有会话排在 DDL 后面 —— DDL 还没改动
 # 任何数据,先取消(或撤回)它就能放行排在它后面的请求。只认请求排他锁、采到的语句是改结构的 DDL(下列动词开头);
 # 等锁的普通读写、显式 LOCK TABLE、TRUNCATE / VACUUM FULL 这类不放行,语句没采到也不认。
 EXCLUSIVE_DDL_MODE = "AccessExclusiveLock"

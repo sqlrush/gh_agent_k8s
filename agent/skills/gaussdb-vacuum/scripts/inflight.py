@@ -1,6 +1,6 @@
 """正在进行的 VACUUM:autovacuum worker 此刻在清哪些表;持有事务号的会话里,哪些只是在做 lazy VACUUM。纯函数。
 
-1.6.1 r2,两件事:
+1.6.2,两件事:
   · 表正被 autovacuum worker 清理时,「autovacuum 没追上」(R1)不成立 —— 它正在追。照报 R1 会把例行清理说成问题,
     诱导人另起一条手工 VACUUM。
   · lazy VACUUM(包括 autovacuum worker 做的清理)带着「正在 VACUUM」的标记,别的 VACUUM 计算回收下限时会跳过它,

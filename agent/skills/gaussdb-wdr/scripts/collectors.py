@@ -20,9 +20,9 @@ from native import WindowUnavailable, generate_native, load_window
 from util import f2, i64, mib, summarize_err, trunc
 import wdr_degrade  # noqa: E402  —— 采集器兜底与「无法查询的部分」合并(2026-12-01 v1.5.5)
 import wdr_lowcpu  # noqa: E402  —— 榜首 CPU 极低时按数据 IO 分流:读盘 / 阻塞睡眠 / 待定(2026-12-08 v1.6.1)
-import wdr_culprit  # noqa: E402  —— DB time 元凶和上一窗口比,看上升来自谁(2026-12-09,评测试跑发现)
-import wdr_newsql  # noqa: E402  —— 窗口内新出现的语句按起点为零计入排行(2026-12-09,评测试跑发现)
-import wdr_timemodel  # noqa: E402  —— 时间模型各项与上一窗口比(2026-12-09,评测试跑发现)
+import wdr_culprit  # noqa: E402  —— DB time 元凶和上一窗口比,看上升来自谁(2026-12-09,试跑发现)
+import wdr_newsql  # noqa: E402  —— 窗口内新出现的语句按起点为零计入排行(2026-12-09,试跑发现)
+import wdr_timemodel  # noqa: E402  —— 时间模型各项与上一窗口比(2026-12-09,试跑发现)
 # Top SQL 的展示与取舍小函数(2026-12-01 v1.5.5 拆出)。这里原样导出:老调用方与测试按 collectors.X 取
 from wdr_topsql import (  # noqa: E402,F401
     NO_TEXT, SQL_BRIEF, SQL_TEXT_MAX, _archive_texts, _champion_line, _champions, _clip_sql, _empty_headline,
@@ -274,7 +274,7 @@ def _top_selection(opt, measured, wide, lookup, width, has_gaps):
     opt.spill_champ = (by_spill[0], by_spill[5], by_spill[0] in shown) if by_spill and by_spill[5] > 0 else ()
     off = [(_with_text(it, lookup), labels) for it, labels in _off_list(champs, shown)] if items else []
     _archive_texts(opt, items + [it for it, _ in off])
-    # 门槛截掉、又没作为榜外元凶列出的,表后逐条列 sql_id 与耗时(2026-12-09,评测试跑发现:原来只给条数)
+    # 门槛截掉、又没作为榜外元凶列出的,表后逐条列 sql_id 与耗时(2026-12-09,试跑发现:原来只给条数)
     off_ids = {it[0] for it, _ in off}
     cut = [it for it in wide[:int(opt.top)] if it[0] in set(cut_ids) - off_ids]
     return db_time_us, min_pct, items, champs, off, cut

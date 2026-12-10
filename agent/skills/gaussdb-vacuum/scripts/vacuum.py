@@ -593,7 +593,7 @@ def _freeze_due(rep: VacuumReport) -> float:
 
 
 def _freeze_pointer(rep: VacuumReport) -> str:
-    """死元组规则之外,冻结水位要手工处置时接的一句(1.6.1 r2):免得结语写成「没有需要手工介入的表」,
+    """死元组规则之外,冻结水位要手工处置时接的一句(1.6.2):免得结语写成「没有需要手工介入的表」,
     和上一节「事务号冻结水位」的手工 VACUUM FREEZE 处置自相矛盾。"""
     due = _freeze_due(rep)
     if due < 0:

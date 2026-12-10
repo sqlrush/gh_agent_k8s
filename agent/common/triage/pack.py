@@ -497,7 +497,7 @@ def _build_triage_tasks(
     }
     if tcpu.relevant(query_text):
         tasks[tcpu.TASK] = tcpu.task(runner)
-        if not has_snap and not begin_time:    # 问此刻 CPU:最近两个快照区间的解析 / 计划耗时占比(r2)
+        if not has_snap and not begin_time:    # 问此刻 CPU:最近两个快照区间的解析 / 计划耗时占比(v1.6.2)
             tasks[tparse.SOURCE] = lambda: tparse.observe(runner)
     if tconn.relevant(query_text):    # 问连接数:按应用 / 状态的连接构成(含空闲连接)
         tasks[tconn.SCRIPT] = tconn.task(runner)
@@ -577,7 +577,7 @@ def _param(env_profile, name):
 
 
 def _session_mix(runner, raw, rows, series, env_profile, deadline, skipped):
-    """此刻会话 / 连接的构成(r2)。有一拨停在提交上等同步备、复制分段又还没取时,补取一次 health.replication 作佐证。"""
+    """此刻会话 / 连接的构成(v1.6.2)。有一拨停在提交上等同步备、复制分段又还没取时,补取一次 health.replication 作佐证。"""
     found = [*tmix.observe(series, _param(env_profile, "synchronous_commit")),
              *tconn.observe(rows(tconn.SCRIPT), _param(env_profile, "max_connections")),
              *tstats.evidence(rows(tstats.SCRIPT))]
@@ -627,7 +627,7 @@ def _collect_observations(runner, request, raw, skipped, env_profile, kb_dir, de
             running = trunning.observe(sessions, resample, deadline=deadline)
         if tcpu.relevant(question) and current:   # 问 CPU:此刻在 CPU 上的会话归属(cpu_rank)
             series = [sessions] if io_question else tcpu.sample_series(sessions, resample, deadline=deadline)
-        elif tcpu.slow_question(question) and current:   # 「变慢」:只用首轮那次采样,不为它补采(r2)
+        elif tcpu.slow_question(question) and current:   # 「变慢」:只用首轮那次采样,不为它补采(v1.6.2)
             series = [sessions]
     cpu_sessions = tcpu.session_evidence(series, exclude=tmix.cohort_filter(series))
     mix = _session_mix(runner, raw, rows, series or ([sessions] if sessions is not None else []), env_profile,

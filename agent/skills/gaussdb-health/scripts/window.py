@@ -199,7 +199,8 @@ def dim_load(dl: Delta, span_s: float, th: WinThresholds) -> Tuple[DimResult, bo
                       % (aas, IDLE_SESSIONS))
         return d, True
     d.headline = "DB time %.1f 秒、平均活跃会话 %.2f%s" % (
-        db, aas, "" if share is None else "、CPU 占 %.0f%%" % share)
+        # 写全「CPU 占 DB time」并点明不是使用率(v1.6.1 r2):只写「CPU 占 67%」会被读成主机 CPU 使用率 67%
+        db, aas, "" if share is None else "、CPU 占 DB time %.0f%%（不是主机 CPU 使用率）" % share)
     if share is not None and share < th.cpu_share_notice:
         d.findings.append(Finding(
             DIM_WIN_LOAD, "WIN_WAIT_HEAVY", Severity.NOTICE, "CPU 占 DB time", "%.1f%%" % share,

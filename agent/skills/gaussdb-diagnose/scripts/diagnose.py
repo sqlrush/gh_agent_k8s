@@ -733,7 +733,7 @@ def _cmd_emergency(args: argparse.Namespace) -> int:
     ]
     lines.extend(gemergency.blocker_lines(results["lockwait"], snap))
     lines.extend(gemergency.snapshot_lines(snap))
-    # 此刻热点从会话采样里算;累计榜第一去掉事务控制后只作背景(r2,common/triage/emergency_hot.py)
+    # 此刻热点从会话采样里算;累计榜第一去掉事务控制后只作背景(v1.6.2,common/triage/emergency_hot.py)
     lines.extend(emergency_hot.hot_lines(snap.rows if snap.ok else (), results["topsql"].rows))
     if results["ddl"].rows:
         lines.append("- **近 4h 近期 DDL**：命中 %d 条变更，请核对是否与止血对象重合" % len(results["ddl"].rows))

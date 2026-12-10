@@ -170,6 +170,11 @@ def wait_heavy(rt: Runtime) -> List[StmtStat]:
             if id(s) not in elsewhere and (split_pct(s) or (0, 0, 0))[2] >= WAIT_HEAVY_PCT]
 
 
+def lock_check_due(rt: Optional[Runtime]) -> bool:
+    """此刻有会话在执行这个过程,且有语句多在等待(推算值):下一步先查锁等待(proc_next_steps 的编号 0)。"""
+    return bool(rt is not None and rt.sessions_ok and rt.calls and wait_heavy(rt))
+
+
 def _lines_of(stmts) -> str:
     return "、".join(dict.fromkeys(str(s.line) for s in stmts))   # 同一行可能有几条 SQL_ID,行号只写一次
 

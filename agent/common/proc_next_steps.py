@@ -37,6 +37,20 @@ class Step:
     why: str
     cmd: str
     brief: str = ""
+    short: str = ""     # 摘要超上限时的更短写法(compact)
+
+
+# 此刻有会话在执行这个过程、语句又多在等待(推算值)时,下一步先查此刻的锁等待(编号 0,排在找语句之前)。
+# 只在运行时线索的括注里写「用 gaussdb-lockwait 核实」时,模型常照着编号命令去查语句历史,不看这几份此刻在等谁。
+LOCK_WHY = ("此刻有会话在执行这个过程、语句多在等待(推算值):先查此刻的锁等待,看这几份会话在等谁、"
+            "是不是互相挡住(同一过程被重复拉起时常见),再按下面查语句")
+LOCK_BRIEF = "此刻有会话在执行、语句多在等待:先查锁等待,看在等谁、是否互相挡住"
+LOCK_SHORT = "先查此刻在等谁(锁等待)"
+
+
+def lock_step(session: str = "") -> Step:
+    s = " --session %s" % session if session else ""
+    return Step(LOCK_WHY, "python3 $GSDB_SKILLS_DIR/gaussdb-lockwait/scripts/lockwait.py%s" % s, LOCK_BRIEF, LOCK_SHORT)
 
 
 def steps(session: str = "") -> Tuple[Step, ...]:
@@ -46,32 +60,37 @@ def steps(session: str = "") -> Tuple[Step, ...]:
     return (
         Step("找出过程里单次就慢的语句:过程内每条语句在语句统计里与 CALL 那一行分开记,按 QUERY 与过程源码对上 SQL_ID",
              "python3 $GSDB_SKILLS_DIR/gaussdb-slowsql/scripts/slowsql.py%s --threshold 1000 --limit 50" % s,
-             "单次就慢的语句,按 QUERY 对上过程源码取 SQL_ID"),
+             "单次就慢的语句,按 QUERY 对上过程源码取 SQL_ID", "单次就慢的语句"),
         Step("对上的语句逐条按 SQL_ID 查:## Trend 是逐日 / 按小时的平均耗时(哪天开始变慢),"
              "## Plan Changes 是执行历史里记下的真实计划前后有没有变",
              "python3 $GSDB_SKILLS_DIR/gaussdb-sqltune/scripts/sqltune.py%s <sql_id>" % s,
-             "逐条看 ## Trend(哪天变慢)与 ## Plan Changes(计划变没变)"),
+             "逐条看 ## Trend(哪天变慢)与 ## Plan Changes(计划变没变)", "逐条看 ## Trend 与 ## Plan Changes"),
         Step("第 1 步里对不上(过程里是循环中反复执行、单次很快的语句)时:看慢的那次所在时段累计耗时最多的语句,"
              "对上 SQL_ID 后同样做第 2 步。过程内的语句常排不进前 10,所以放宽条数;那次不在最近 6 小时内的,"
              "把 --window 换成 --from 'YYYY-MM-DD HH:MM' --to 'YYYY-MM-DD HH:MM' 包住那次执行",
              "python3 $GSDB_SKILLS_DIR/gaussdb-topsql/scripts/topsql.py%s --by time --limit 30 --window 6h" % s,
-             "第 1 步对不上时,看那次所在时段累计耗时最多的语句(不在近 6 小时内就改用 --from / --to)"),
+             "第 1 步对不上时,看那次所在时段累计耗时最多的语句(不在近 6 小时内就改用 --from / --to)",
+             "第 1 步对不上时看那段累计耗时最多的(不在近 6 小时改 --from / --to)"),
     )
 
 
-def brief_markdown(session: str = "") -> str:
-    """摘要用:同样的命令与处置顺序,说明压短(完整说明在落盘的全文里)。"""
-    lines = ["**%s**(%s):" % (TITLE, _BRIEF_LEAD)]
-    lines += ["%d. %s:`%s`" % (i, st.brief, st.cmd) for i, st in enumerate(steps(session), 1)]
+def brief_markdown(session: str = "", lock_first: bool = False, compact: bool = False) -> str:
+    """摘要用:同样的命令与处置顺序,说明压短(完整说明在落盘的全文里)。lock_first:先加编号 0 查锁等待;
+    compact:摘要超上限时标题与每条说明再压短,命令不变。"""
+    lines = ["**%s**:" % TITLE if compact else "**%s**(%s):" % (TITLE, _BRIEF_LEAD)]
+    numbered = ((0, lock_step(session)),) if lock_first else ()
+    lines += ["%d. %s:`%s`" % (i, (st.short or st.brief) if compact else st.brief, st.cmd)
+              for i, st in numbered + tuple(enumerate(steps(session), 1))]
     lines.append("- " + INDEX_RULE_BRIEF)
     if not session:
         lines.append(_NO_SESSION)
     return "\n".join(lines) + "\n"
 
 
-def markdown(session: str = "") -> str:
+def markdown(session: str = "", lock_first: bool = False) -> str:
     lines = ["", "**%s**(%s)" % (TITLE, _LEAD), ""]
-    for i, st in enumerate(steps(session), 1):
+    numbered = ((0, lock_step(session)),) if lock_first else ()
+    for i, st in numbered + tuple(enumerate(steps(session), 1)):
         lines += ["%d. %s:" % (i, st.why), "", "   ```bash", "   " + st.cmd, "   ```", ""]
     lines += ["- " + INDEX_RULE, ""]
     if not session:
@@ -79,5 +98,6 @@ def markdown(session: str = "") -> str:
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
-def as_json(session: str = "") -> list:
-    return [{"why": st.why, "cmd": st.cmd} for st in steps(session)]
+def as_json(session: str = "", lock_first: bool = False) -> list:
+    head = (lock_step(session),) if lock_first else ()
+    return [{"why": st.why, "cmd": st.cmd} for st in head + steps(session)]

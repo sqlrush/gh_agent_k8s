@@ -381,7 +381,8 @@ def proc_collect_report(pe: ProcEvidence, session: str = "", steps_inline: bool 
     out += "\n## Runtime Attribution\n\n> " + pe.runtime_note + "\n"
     if getattr(pe, "runtime", None) is not None:
         out += "\n" + proc_runtime_md.markdown(pe.runtime)
-    out += proc_next_steps.markdown(session) if steps_inline else ""
+    lock_first = proc_runtime_md.lock_check_due(getattr(pe, "runtime", None))
+    out += proc_next_steps.markdown(session, lock_first=lock_first) if steps_inline else ""
     out += dyncall.ask_section(getattr(pe, "dynamic", ()))
 
     out += "\n## Key Parameters (GUC)\n\n"
@@ -465,7 +466,8 @@ def _collect_json(pe: ProcEvidence, session: str = "") -> str:
         "embedded": [e.__dict__ for e in pe.embedded],
         "runtime_note": pe.runtime_note,
         "runtime": proc_runtime_md.as_json(pe.runtime) if getattr(pe, "runtime", None) is not None else None,
-        "runtime_next_steps": proc_next_steps.as_json(session),
+        "runtime_next_steps": proc_next_steps.as_json(
+            session, lock_first=proc_runtime_md.lock_check_due(getattr(pe, "runtime", None))),
         "gucs": [g.__dict__ for g in pe.gucs],
         "dynamic": [dict(s.__dict__) for s in getattr(pe, "dynamic", ())],
         "ask_user": dyncall.ask_section(getattr(pe, "dynamic", ())),
@@ -531,12 +533,14 @@ def _detail_hint() -> str:
 
 
 def fit_summary(rt, prefix: str, session: str, rest: str, detail_hint: str) -> str:
-    """摘要按优先级降级:超上限时先去掉「含语句里调用的 …」半句(全文里保留),再交给 output_split 从尾部裁;
-    运行时线索(含「花在等待上」)与下一步前 KEEP_STEPS 条命令排在前面,要保住。"""
-    steps_md = proc_next_steps.brief_markdown(session)
-    must = steps_md.splitlines()[1:1 + KEEP_STEPS]
+    """摘要按优先级降级:超上限时先把下一步的标题与说明压短(命令不变),再去掉「含语句里调用的 …」半句(全文里保留),
+    最后交给 output_split 从尾部裁;运行时线索(含「花在等待上」)与下一步前 KEEP_STEPS 条命令
+    (此刻有会话在执行、语句多在等待时另加编号 0 的查锁等待)排在前面,要保住。"""
+    lock_first = proc_runtime_md.lock_check_due(rt)
     text = ""
-    for inner_tail in (True, False):
+    for inner_tail, compact in ((True, False), (True, True), (False, True)):   # 先压短下一步说明(命令不变),再丢半句
+        steps_md = proc_next_steps.brief_markdown(session, lock_first=lock_first, compact=compact)
+        must = steps_md.splitlines()[1:1 + KEEP_STEPS + int(lock_first)]     # 编号 0(查锁等待)也要保住
         brief = proc_runtime_md.brief(rt, inner_tail=inner_tail) + "\n" if rt is not None else ""
         text = prefix + brief + steps_md + "\n" + rest
         out, _ = output_split.trim_markdown_summary(text, detail_hint)

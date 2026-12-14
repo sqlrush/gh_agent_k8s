@@ -1,0 +1,1100 @@
+--- a/agent/grmp_middleware/grmp_mock/replay/model/load.py
++++ b/agent/grmp_middleware/grmp_mock/replay/model/load.py
+@@ -25,9 +25,25 @@
+ ms 减去分项之和记为「其余」。每段同时编译出「单次等待次数」(键 w:<分项>):读数据文件按物理读块数,
+ 等同步备与写日志每次 1 回,锁 / 轻量锁 / 网络按典型单次时长折算;等待事件次数 = 它的积分,只增不减。累计计数器 = 速率 × 单次值 的积分,再过一层时间扭曲(noise.warp),
+ 于是整点窗口的增量与剧本一致、短时增速有自然起伏、只增不减。
++补丁段(叠在上面那些顺排分段之上,没写的字段沿用底下那段,按书写顺序一层层叠):
++      - {daily: ["01:00:02.4", "01:26:00"], rate: 437.69, ms: 1.40}    # 每天这段剧本钟点套用(c1 ≤ c0 跨零点)
++      - {from: "D0 01:00:07", until: "D0 01:31:22", ms: 161, sync_ms: 159.6}   # 只在 [from, until) 套用
++    daily 段的速率是绝对值、不乘昼夜系数(段上记 flat);until 段乘不乘跟底下那段走。daily 从实例启动前一天展开到
++    T+3 天,可再写 from / until 只取其中几天。普通分段写了 until 而没写 every 就是补丁段。
++单次等待次数可直接给(覆盖按典型时长的折算,沿用到后面的段,写 null 回到折算):waits: {lock_ms: 0.0000853}
++两个只影响会话视图的单次字段(不进任何计数):
++  named: 0~1   这段执行里由点名会话(批量循环、明确会话)代表的比例;连接池按 1 − named 挑会话,避免同一批执行出现两次。
++  stall: 1     这段里开始的执行要到段末才返回(如同步备停顿时的提交);批量循环(model/loops.py)据此推算提交时长。
++  这两个字段与 waits 一样会沿用到后面的顺排分段,补丁段到期自动回到底下那段的值。
++停跑的选择器与按天写法:{all: true, except_sqls: [1021684732], except_apps: [monitor-agent], daily: ["00:00", "06:00"]};
++  也认 apps: [应用](按 SQL 的 app,多应用分摊的取份额最大的那个)、sqls: [id];from / until 与 daily 同时写时只取其中几天。
++执行历史(slow)可写 skew:单次时长 = min + u^skew × (max − min),u 在 0–1 均匀;默认 1 即均匀,大于 1 偏向短的一头。
+ """
+ from __future__ import annotations
+ 
++import bisect
++import dataclasses
++import math
+ from dataclasses import dataclass, field
+ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+ 
+@@ -37,11 +53,14 @@
+ PER_CALL = ("ms", "cpu_ms", "io_ms", "wal_ms", "lock_ms", "lwlock_ms", "sync_ms", "net_ms", "parse_ms", "plan_ms",
+             "blks_read", "blks_hit", "rows", "tup_fetched", "tup_returned", "tup_inserted", "tup_updated",
+             "tup_deleted", "wal_bytes", "sort_count", "sort_spill", "hash_count", "hash_spill", "mem_mb",
+-            "hard_parse", "commits", "rollbacks", "temp_bytes")
++            "hard_parse", "commits", "rollbacks", "temp_bytes", "named", "stall")
+ COMPONENTS = ("cpu_ms", "io_ms", "wal_ms", "lock_ms", "lwlock_ms", "sync_ms", "net_ms")
+ DEFAULTS = {"ms": 1.0, "cpu_ms": None, "hard_parse": 0.0}
+ # 单次等待的典型时长(ms),用来把分项耗时折算成等待次数;读数据文件优先按块数
+ WAIT_UNIT_MS = {"io_ms": 0.4, "wal_ms": None, "lock_ms": 8.0, "lwlock_ms": 0.15, "sync_ms": None, "net_ms": 0.08}
++WAITS_PREFIX = "wx:"                    # 单次值里记「直接给定的等待次数」的键前缀(wx:lock_ms)
++PATCH_HORIZON_S = 3 * 86400.0          # 按天补丁 / 停跑展开到 T 之后几秒
++DAY_S = 86400.0
+ 
+ 
+ def wait_counts(cur: Mapping[str, float]) -> Dict[str, float]:
+@@ -60,6 +79,36 @@
+     return out
+ 
+ 
++def _wait_counts_of(cur: Mapping[str, float]) -> Dict[str, float]:
++    """按典型时长折算的等待次数,再用直接给定的(waits)覆盖。"""
++    out = wait_counts(cur)
++    out.update({"w:" + k[len(WAITS_PREFIX):]: float(v) for k, v in cur.items() if k.startswith(WAITS_PREFIX)})
++    return out
++
++
++def daily_windows(doc: WorldDoc, spec: Any, what: str) -> List[Tuple[float, float]]:
++    """daily: [起, 止] 两个剧本钟点 → 实例启动前一天到 T+3 天之间每天的 [t0, t1)(止 ≤ 起 视为跨零点)。"""
++    if not doc.question_clock:
++        raise WorldError("%s 写了 daily,世界要给 question_clock" % what)
++    if not isinstance(spec, (list, tuple)) or len(spec) != 2:
++        raise WorldError("%s 的 daily 要写成 [起, 止] 两个钟点:%r" % (what, spec))
++    try:
++        c0, c1 = (timespec.clock_seconds(str(x)) for x in spec)
++    except timespec.TimeSpecError as exc:
++        raise WorldError("%s 的 daily:%s" % (what, exc)) from None
++    if c1 <= c0:
++        c1 += DAY_S
++    q = timespec.clock_seconds(doc.question_clock)
++    d_lo = math.floor((doc.instance_start + q) / DAY_S) - 1
++    d_hi = math.ceil((PATCH_HORIZON_S + q) / DAY_S)
++    return [(d * DAY_S - q + c0, d * DAY_S - q + c1) for d in range(d_lo, d_hi + 1)]
++
++
++def _clip_windows(windows: Sequence[Tuple[float, float]], lo: float, hi: float) -> List[Tuple[float, float]]:
++    out = [(max(a, lo), min(b, hi)) for a, b in windows]
++    return [(a, b) for a, b in out if b > a]
++
++
+ @dataclass(frozen=True)
+ class Diurnal:
+     """按场景钟点的每日分段系数(24 个整点各一个值)。"""
+@@ -97,6 +146,7 @@
+     t1: float
+     rate: float
+     per_call: Mapping[str, float]
++    flat: bool = False                  # 速率是绝对值,不乘昼夜系数(按天补丁段)
+ 
+     def overlap(self, a: float, b: float) -> float:
+         return max(0.0, min(b, self.t1) - max(a, self.t0))
+@@ -109,6 +159,10 @@
+     per_hour: float
+     ms_min: float
+     ms_max: float
++    skew: float = 1.0                   # 单次时长 = min + u^skew × (max − min)
++
++    def duration_ms(self, u: float) -> float:
++        return self.ms_min + (u ** self.skew) * (self.ms_max - self.ms_min)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -127,9 +181,11 @@
+     extra: Mapping[str, Any] = field(default_factory=dict)
+     shares: Mapping[str, float] = field(default_factory=dict)
+     diurnal: Optional[Diurnal] = None
++    # 按段起点二分、按键缓存前缀和(只读缓存,不参与比较;dataclasses.replace 时重建)
++    _memo: Dict[Any, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
+ 
+-    def _factor(self, t: float) -> float:
+-        return self.diurnal.value(t) if self.diurnal else 1.0
++    def _factor(self, seg: Segment, t: float) -> float:
++        return 1.0 if seg.flat or self.diurnal is None else self.diurnal.value(t)
+ 
+     def share(self, app: str) -> float:
+         """这条 SQL 的执行有多大比例来自某个应用(COMMIT 这类各应用都发的语句按比例分摊)。"""
+@@ -137,37 +193,70 @@
+             return float(self.shares.get(app, 0.0))
+         return 1.0 if app == self.app else 0.0
+ 
++    def _starts(self) -> List[float]:
++        starts = self._memo.get("starts")
++        if starts is None:
++            starts = self._memo["starts"] = [seg.t0 for seg in self.segments]
++        return starts
++
++    def _index(self, t: float) -> int:
++        return bisect.bisect_right(self._starts(), t) - 1
++
+     def segment_at(self, t: float) -> Optional[Segment]:
+-        for seg in self.segments:
+-            if seg.t0 <= t < seg.t1:
+-                return seg
++        i = self._index(t) if self.segments else -1
++        if i >= 0 and t < self.segments[i].t1:
++            return self.segments[i]
+         return None
+ 
+     def rate(self, t: float) -> float:
+         seg = self.segment_at(t)
+-        return seg.rate * self._factor(t) if seg else 0.0
++        return seg.rate * self._factor(seg, t) if seg else 0.0
+ 
+     def per_call(self, t: float, key: str) -> float:
+         seg = self.segment_at(t) or (self.segments[-1] if self.segments else None)
+         return float(seg.per_call.get(key, 0.0)) if seg else 0.0
+ 
+     def concurrency(self, t: float) -> float:
+-        """此刻平均有几个会话在执行它 = 每秒次数 × 单次秒数。"""
++        """此刻平均有几个连接池会话在执行它 = 每秒次数 × 单次秒数 × (1 − 点名会话代表的比例)。"""
+         seg = self.segment_at(t)
+-        return seg.rate * self._factor(t) * seg.per_call.get("ms", 0.0) / 1000.0 if seg else 0.0
++        if not seg:
++            return 0.0
++        named = float(seg.per_call.get("named", 0.0))
++        return seg.rate * self._factor(seg, t) * seg.per_call.get("ms", 0.0) / 1000.0 * (1.0 - named)
++
++    def _span(self, seg: Segment, a: float, b: float) -> float:
++        """[a, b)(落在 seg 内)按昼夜系数加权的秒数。"""
++        if b <= a:
++            return 0.0
++        return b - a if seg.flat or self.diurnal is None else self.diurnal.integral(a, b)
++
++    def _prefix(self, key: str) -> List[float]:
++        """各段起点之前的累计量(第 i 项 = 前 i 段之和)。"""
++        pre = self._memo.get(("pre", key))
++        if pre is None:
++            pre, acc = [0.0], 0.0
++            for seg in self.segments[:-1]:
++                per = 1.0 if key == "calls" else float(seg.per_call.get(key, 0.0))
++                if seg.rate and per:
++                    acc += seg.rate * per * self._span(seg, seg.t0, seg.t1)
++                pre.append(acc)
++            self._memo[("pre", key)] = pre
++        return pre
++
++    def _upto(self, key: str, x: float) -> float:
++        i = self._index(x)
++        if i < 0:
++            return 0.0
++        seg = self.segments[i]
++        per = 1.0 if key == "calls" else float(seg.per_call.get(key, 0.0))
++        part = seg.rate * per * self._span(seg, seg.t0, min(x, seg.t1)) if seg.rate and per else 0.0
++        return self._prefix(key)[i] + part
+ 
+     def total(self, key: str, a: float, b: float) -> float:
+         """[a, b) 内的累计量(未扭曲)。key = "calls" 或单次字段名。"""
+-        out = 0.0
+-        for seg in self.segments:
+-            ov = seg.overlap(a, b)
+-            if ov <= 0:
+-                continue
+-            per = 1.0 if key == "calls" else float(seg.per_call.get(key, 0.0))
+-            if self.diurnal is not None:
+-                ov = self.diurnal.integral(max(a, seg.t0), min(b, seg.t1))
+-            out += seg.rate * per * ov
+-        return out
++        if b <= a or not self.segments:
++            return 0.0
++        return self._upto(key, b) - self._upto(key, a)
+ 
+     def other_ms(self, t: float) -> float:
+         return max(0.0, self.per_call(t, "ms") - sum(self.per_call(t, k) for k in COMPONENTS))
+@@ -204,9 +293,35 @@
+     return out
+ 
+ 
++def _is_patch(item: Mapping[str, Any]) -> bool:
++    return "daily" in item or ("until" in item and "every" not in item)
++
++
++def _merge(prev: Mapping[str, float], item: Mapping[str, Any], sid: Any, frm: Any) -> Dict[str, float]:
++    """上一段的单次值 + 本段写的字段 → 本段的单次值(不含等待次数)。"""
++    cur = dict(prev)
++    cur.update({k: float(v) for k, v in item.items() if k in PER_CALL})
++    waits = item.get("waits") or {}
++    if not isinstance(waits, Mapping) or any(k not in WAIT_UNIT_MS for k in waits):
++        raise WorldError("SQL %s 在 %s 起的分段:waits 只认 %s" % (sid, frm, ", ".join(WAIT_UNIT_MS)))
++    for comp, val in waits.items():
++        if val is None:
++            cur.pop(WAITS_PREFIX + comp, None)
++        else:
++            cur[WAITS_PREFIX + comp] = float(val)
++    if cur.get("cpu_ms") is None:
++        cur["cpu_ms"] = cur["ms"]
++    _check_components(cur, sid, frm)
++    return cur
++
++
+ def _segments(spec: Mapping[str, Any], doc: WorldDoc, sid: Any) -> Tuple[Segment, ...]:
+-    items = _expand_cycles(spec.get("load") or [], doc, sid)
++    raw = list(spec.get("load") or [])
++    patches = [it for it in raw if _is_patch(it)]
++    items = _expand_cycles([it for it in raw if not _is_patch(it)], doc, sid)
+     if not items:
++        if patches:
++            raise WorldError("SQL %s 的 load 只有补丁段(daily / until),要先有一段底下的分段" % sid)
+         return ()
+     starts, per, rates, prev = [], [], [], dict(DEFAULTS)
+     rate = 0.0
+@@ -219,19 +334,44 @@
+         if it.get("_cycle_end"):
+             prev, rate = dict(saved[0]), saved[1]
+         rate = _rate_of(it, rate)
+-        cur = dict(prev)
+-        cur.update({k: float(v) for k, v in it.items() if k in PER_CALL})
+-        if cur.get("cpu_ms") is None:
+-            cur["cpu_ms"] = cur["ms"]
+-        _check_components(cur, sid, frm)
++        cur = _merge(prev, it, sid, frm)
+         starts.append(t0)
+-        per.append({**cur, **wait_counts(cur)})
++        per.append({**cur, **_wait_counts_of(cur)})
+         rates.append(rate)
+         prev = cur
+     if any(b < a for a, b in zip(starts, starts[1:])):
+         raise WorldError("SQL %s 的 load 分段要按时间先后排" % sid)
+     ends = starts[1:] + [float("inf")]
+-    return tuple(Segment(a, b, r, p) for a, b, r, p in zip(starts, ends, rates, per))
++    segs = tuple(Segment(a, b, r, p) for a, b, r, p in zip(starts, ends, rates, per))
++    for it in patches:
++        segs = _apply_patch(segs, it, doc, sid)
++    return segs
++
++
++def _patch_windows(item: Mapping[str, Any], doc: WorldDoc, sid: Any) -> List[Tuple[float, float]]:
++    what = "SQL %s 的补丁段" % sid
++    lo = doc.instance_start if item.get("from", "start") == "start" else doc.at(item["from"])
++    hi = doc.at(item["until"]) if item.get("until") is not None else float("inf")
++    if "daily" in item:
++        return _clip_windows(daily_windows(doc, item["daily"], what), lo if "from" in item else -float("inf"), hi)
++    if "from" not in item or hi <= lo:
++        raise WorldError("%s 要写 from 且 until 晚于 from:%r" % (what, dict(item)))
++    return [(lo, hi)]
++
++
++def _apply_patch(segs: Tuple[Segment, ...], item: Mapping[str, Any], doc: WorldDoc, sid: Any) -> Tuple[Segment, ...]:
++    """把补丁段叠到 [t0, t1) 上:写了的字段覆盖、没写的沿用底下那段;daily 段的速率不乘昼夜系数。"""
++    flat = "daily" in item
++    frm = item.get("daily") or item.get("from")
++
++    def patched(g: Segment) -> Segment:
++        base = {k: v for k, v in g.per_call.items() if not k.startswith("w:")}
++        cur = _merge(base, item, sid, frm)
++        return Segment(g.t0, g.t1, _rate_of(item, g.rate), {**cur, **_wait_counts_of(cur)}, g.flat or flat)
++
++    for a, b in _patch_windows(item, doc, sid):
++        segs = _cut(segs, a, b, patched)
++    return segs
+ 
+ 
+ def _rate_of(item: Mapping[str, Any], previous: float) -> float:
+@@ -247,6 +387,8 @@
+     parts = sum(float(cur.get(k) or 0.0) for k in COMPONENTS)
+     if parts > cur["ms"] * 1.001 + 1e-9:
+         raise WorldError("SQL %s 在 %s 起的分段:耗时分项之和 %.3f ms 超过单次耗时 %.3f ms" % (sid, frm, parts, cur["ms"]))
++    if not 0.0 <= float(cur.get("named", 0.0)) <= 1.0 or float(cur.get("stall", 0.0)) not in (0.0, 1.0):
++        raise WorldError("SQL %s 在 %s 起的分段:named 要在 0–1 之间,stall 只能是 0 或 1" % (sid, frm))
+ 
+ 
+ def _slow(spec: Mapping[str, Any], doc: WorldDoc) -> Tuple[SlowSpec, ...]:
+@@ -256,7 +398,10 @@
+     out = []
+     for it, a, b in zip(items, starts, ends):
+         lo, hi = (it.get("ms") or [1000, 3000])[:2]
+-        out.append(SlowSpec(a, b, float(it.get("per_hour", 0)), float(lo), float(hi)))
++        skew = float(it.get("skew", 1.0))
++        if skew <= 0:
++            raise WorldError("slow 的 skew 要大于 0:%r" % (dict(it),))
++        out.append(SlowSpec(a, b, float(it.get("per_hour", 0)), float(lo), float(hi), skew))
+     return tuple(out)
+ 
+ 
+@@ -264,22 +409,44 @@
+                        "diurnal", "quiesce"})
+ 
+ 
++_QUIESCE_KEYS = frozenset({"tables", "from", "until", "all", "apps", "sqls", "except_sqls", "except_apps", "daily"})
++
++
+ @dataclass(frozen=True)
+ class Quiesce:
+     tables: frozenset
+     t0: float
+     t1: float
++    every_sql: bool = False             # all: true
++    apps: frozenset = frozenset()
++    sqls: frozenset = frozenset()
++    except_sqls: frozenset = frozenset()
++    except_apps: frozenset = frozenset()
++
++    def matches(self, sql: "Sql") -> bool:
++        if sql.id in self.except_sqls or sql.app in self.except_apps:
++            return False
++        return self.every_sql or bool(self.tables & set(sql.tables)) or sql.app in self.apps or sql.id in self.sqls
++
++
++def _quiesce_items(doc: WorldDoc, it: Mapping[str, Any]) -> List[Quiesce]:
++    bad = sorted(set(it) - _QUIESCE_KEYS)
++    tabs, apps, sqls = it.get("tables") or [], it.get("apps") or [], it.get("sqls") or []
++    if bad or not (tabs or apps or sqls or it.get("all")) or ("from" not in it and "daily" not in it):
++        raise WorldError("quiesce 的每一项要写 tables / apps / sqls / all 之一,和 from 或 daily(认不出的键:%s):%r"
++                         % (", ".join(bad) or "无", dict(it)))
++    lo = doc.at(it["from"]) if "from" in it else -float("inf")
++    hi = doc.at(it["until"]) if it.get("until") is not None else float("inf")
++    windows = _clip_windows(daily_windows(doc, it["daily"], "quiesce"), lo, hi) if "daily" in it else [(lo, hi)]
++    common = dict(tables=frozenset(str(x) for x in tabs), every_sql=bool(it.get("all")),
++                  apps=frozenset(str(x) for x in apps), sqls=frozenset(int(x) for x in sqls),
++                  except_sqls=frozenset(int(x) for x in it.get("except_sqls") or []),
++                  except_apps=frozenset(str(x) for x in it.get("except_apps") or []))
++    return [Quiesce(t0=a, t1=b, **common) for a, b in windows]
+ 
+ 
+ def build_quiesce(doc: WorldDoc) -> Tuple[Quiesce, ...]:
+-    out = []
+-    for it in doc.section("quiesce") or []:
+-        tabs = it.get("tables") or []
+-        if not tabs or "from" not in it:
+-            raise WorldError("quiesce 的每一项要写 tables 和 from:%r" % (dict(it),))
+-        t1 = doc.at(it["until"]) if it.get("until") is not None else float("inf")
+-        out.append(Quiesce(frozenset(str(x) for x in tabs), doc.at(it["from"]), t1))
+-    return tuple(out)
++    return tuple(q for it in doc.section("quiesce") or [] for q in _quiesce_items(doc, it))
+ 
+ 
+ def _cut(items: Sequence[Any], t0: float, t1: float, zero: Any) -> Tuple[Any, ...]:
+@@ -290,10 +457,10 @@
+             out.append(it)
+             continue
+         if it.t0 < t0:
+-            out.append(type(it)(**{**it.__dict__, "t1": t0}))
+-        out.append(zero(type(it)(**{**it.__dict__, "t0": max(it.t0, t0), "t1": min(it.t1, t1)})))
++            out.append(dataclasses.replace(it, t1=t0))
++        out.append(zero(dataclasses.replace(it, t0=max(it.t0, t0), t1=min(it.t1, t1))))
+         if it.t1 > t1:
+-            out.append(type(it)(**{**it.__dict__, "t0": t1}))
++            out.append(dataclasses.replace(it, t0=t1))
+     return tuple(out)
+ 
+ 
+@@ -301,12 +468,13 @@
+     if sql.extra.get("quiesce") is False or not windows:
+         return sql
+     segs, slow = sql.segments, sql.slow
+-    for w in windows:
+-        if not (w.tables & set(sql.tables)):
+-            continue
+-        segs = _cut(segs, w.t0, w.t1, lambda g: Segment(g.t0, g.t1, 0.0, g.per_call))
+-        slow = _cut(slow, w.t0, w.t1, lambda g: SlowSpec(g.t0, g.t1, 0.0, g.ms_min, g.ms_max))
+-    return Sql(**{**sql.__dict__, "segments": segs, "slow": slow})
++    hits = [w for w in windows if w.matches(sql)]
++    if not hits:
++        return sql
++    for w in hits:
++        segs = _cut(segs, w.t0, w.t1, lambda g: dataclasses.replace(g, rate=0.0))
++        slow = _cut(slow, w.t0, w.t1, lambda g: dataclasses.replace(g, per_hour=0.0))
++    return dataclasses.replace(sql, segments=segs, slow=slow)
+ 
+ 
+ def _sql(spec: Mapping[str, Any], doc: WorldDoc, apps: Mapping[str, Any], default_db: str,
+@@ -391,7 +559,7 @@
+     for spec in specs:
+         sql = apply_quiesce(_sql(spec, doc, apps, default_db, wait_map, diurnal, excluded), quiesce)
+         if not sql.instance:
+-            sql = Sql(**{**sql.__dict__, "instance": primary})
++            sql = dataclasses.replace(sql, instance=primary)
+         out.append(sql)
+     ids = [s.id for s in out]
+     dup = {i for i in ids if ids.count(i) > 1}
+--- a/agent/grmp_middleware/grmp_mock/replay/model/history.py
++++ b/agent/grmp_middleware/grmp_mock/replay/model/history.py
+@@ -125,7 +125,7 @@
+     out = []
+     for i in range(n):
+         start = b0 + noise.unit("slowst", sql.id, b0, i) * width
+-        dur = (spec.ms_min + noise.unit("slowdur", sql.id, b0, i) * (spec.ms_max - spec.ms_min)) / 1000.0
++        dur = spec.duration_ms(noise.unit("slowdur", sql.id, b0, i)) / 1000.0
+         ms = max(sql.per_call(start, "ms"), 1e-6)
+         share = lambda k: sql.per_call(start, k) / ms * dur * 1000.0  # noqa: E731
+         pid, client = pick_pid(sql, start, i)
+--- a/agent/grmp_middleware/grmp_mock/replay/state.py
++++ b/agent/grmp_middleware/grmp_mock/replay/state.py
+@@ -328,3 +328,8 @@
+     @property
+     def is_standby(self) -> bool:
+         return self.inst.is_standby
++
++
++# 核心自带的补会话来源(批量循环会话,model/loops.py)。放在末尾:loops 要 import 本模块的 SESSION_SOURCES,
++# 放在文件头会循环导入。
++from .model import loops as _loops  # noqa: E402,F401
+--- a/agent/grmp_middleware/grmp_mock/replay/README.md
++++ b/agent/grmp_middleware/grmp_mock/replay/README.md
+@@ -26,7 +26,8 @@
+ | `timespec.py` `clock.py` `noise.py` `series.py` | 时刻写法、场景时钟、确定性随机(尾数、拆分、扭曲)、曲线与积分 |
+ | `world.py` | 世界文件载入与叠加(实体列表按 name/id 合并;`key+:` 追加) |
+ | `model/catalog.py` | 库、表、索引、分区、列 |
+-| `model/load.py` | SQL 负载:分段速率 × 单次耗时拆分 → 累计计数器、并发 |
++| `model/load.py` | SQL 负载:分段速率 × 单次耗时拆分(含按天 / 按时段的补丁段)→ 累计计数器、并发;停跑 |
++| `model/loops.py` | 批量循环会话:几条固定连接每天定点开跑、从同一队列领块(执行 → 提交),推出时间线、会话与块内的锁 |
+ | `model/pools.py` `actors.py` `activity.py` | 连接池连接、明确会话 / 人群 / 定时作业 / 后台线程、某一刻的全部会话 |
+ | `model/locks.py` | 锁表、冲突、队列、谁挡谁(block_sessionid 与 pg_blocking_pids 两种口径) |
+ | `model/history.py` | gs_asp 样本时刻、语句执行历史、WDR 快照 |
+@@ -46,7 +47,8 @@
+ - 实例:`st.inst`(name / data_ip / node_name / is_standby / sync)、`st.is_standby`、`st.im`(InstanceModel)、`st.db`(本次连的库)
+ - 会话:`st.sessions`(此刻全部会话,含 GRMP 自己 `st.self_view`)、`st.sessions_at(t)`(任一时刻全部会话)、
+   `st.active_sessions_at(t)`(采样口径,只活跃)、`st.session_by_pid(pid)`;`SessionView` 字段见 `model/session_types.py`;
+-  家族模块补会话(如自动清理 worker)登记到 `state.SESSION_SOURCES`
++  家族模块补会话(如自动清理 worker)登记到 `state.SESSION_SOURCES`;核心自带的批量循环会话(`model/loops.py`)
++  在 `state.py` 末尾 import 时登记
+ - 锁:`st.locks`(LockGraph:`rows`、`waiting()`、`holders(target)`、`blocker(row)`、`blockers_all(row)`、
+   `same_lock_holders(row)`、`root_of(row)`、`blocked_count(key)`)、`st.lock_graph_at(t)`(历史采样时刻)
+ - SQL:`st.sqls`、`st.sql_by_id(id)`、`st.sql_cum(sql, key[, t])`(自实例启动;含执行完的明确会话步骤与作业运行)、`st.sql_window(sql, key, a, b)`、`st.db_cum(key[, db, t])`(自统计重置)、
+@@ -85,6 +87,17 @@
+   编号由种子决定,测试里不要写死。各题一般不用动它。
+ - 停跑(`quiesce` 一节,`model/load.py`):表被排队的强锁挡住期间,碰这张表的 SQL(点名的和长尾的)一律停跑,
+   由剧本里的排队会话代表卡住的请求。锁风暴类的题必须写,否则长尾会话会在强锁排队后还拿到弱锁。
++  也能按选择器与按天写:`{all: true, daily: ["00:00", "06:00"], except_sqls: [id], except_apps: [应用]}`
++  (夜里只留剧本点名的几类负载);选择器还有 `apps: [应用]`、`sqls: [id]`,与 `tables` 任一命中即停。
++- 补丁段(`sqls[].load` 里写了 `daily` 或「有 until 没有 every」的段,`model/load.py`):叠在顺排分段之上,
++  没写的字段沿用底下那段,到期回到底下那段。`daily: [起, 止]` 每天这段剧本钟点套用、速率是绝对值(不乘昼夜系数);
++  `{from, until}` 只在那一段套用。同一段还可写 `waits: {lock_ms: 次数}`(直接给单次等待次数)、`named: 0~1`
++  (这部分执行由点名会话代表,连接池会话按 1 − named 挑)、`stall: 1`(这段里开始的执行要到段末才返回)。
++  执行历史 `slow` 可写 `skew`(单次时长偏向短的一头)。
++- 批量循环(`loops` 一节,`model/loops.py`):日终计息这类「N 个会话从同一队列领块、每块执行一条 SQL 再提交」的批量,
++  按 SQL 与提交此刻的单次耗时推出每块的起止(提交碰上 `stall` 段要等到段末),会话、块内持有的事务号锁与表锁都从这条
++  时间线来;等它的明确会话写 `wait: {lock: {xid_of: "loop:<id>:<序号>#<块号>"}}`(块号用 `loops.blocks_at` 查)。
++  执行次数与耗时仍在 SQL 负载里,两边要对得上(SQL 写 `named: 1`)。
+ - `sqls[].tables` 里的表必须在 `tables` 一节里有(表名 schema.表 与剧本一致)。
+ - 统计重置默认晚于实例启动 3 秒;表的自动清理 / 收集只写最近几次时,更早的按每天同一钟点往前推。
+ 
+--- /dev/null
++++ b/agent/grmp_middleware/grmp_mock/replay/model/loops.py
+@@ -0,0 +1,301 @@
++"""批量循环会话:几条固定连接每天定点开跑,从同一个队列领块,每块「执行一条 SQL → 提交」,领完为止。
++
++典型是日终计息:8 个会话并行,每块更新 500 户后提交;提交慢了(同步备落盘慢)每块就变长,当晚跑完得晚,
++块内一直持着本块的行锁(事务号锁),碰上同一行的转账就要等。
++
++世界文件写法(loops 一节):
++  loops:
++    - id: interest
++      app: batch-svc                      # usename / datname / 网段取 apps 一节
++      sql: 1385507921                     # 每块执行的语句(单次耗时取它此刻的 per_call ms)
++      commit: 1021684732                  # 提交语句(单次耗时取它此刻的 per_call ms;stall 段里开始的到段末才返回)
++      sessions: 8
++      start: "01:00:02.4"                 # 每天开跑的剧本钟点(要有 question_clock)
++      blocks: 40050                       # 每天的块数
++      pids: [140377221469952, ...]        # 可选,个数 = sessions;不写按 id 与序号生成
++      backend_start: "D-15 02:31:40"      # 可选,连接建立时刻(长连接,每天复用);不写按实例启动后 2 分钟
++      client: 10.31.18.12                 # 可选,不写取应用网段第一台主机
++      table: acct.t_account               # 可选,块内持 RowExclusiveLock 的表;不写取 sql 的 tables
++      jitter: 0.08                        # 可选,单次耗时的相对抖动(均匀 ±8%)
++      gap_ms: 0.3                         # 可选,提交返回到领下一块的间隔
++      from: "D-3 00:00:00"                # 可选,只在 [from, until) 内开跑的那几天
++      until: T
++
++会话形态:
++  - 只在主库;kind = loop,key = loop:<id>:<序号>(序号从 0 起);backend_start 起一直在,不跑时 idle;
++  - 块内:先 active 执行 sql(等待按该 SQL 单次耗时的分项比例抽,同连接池会话),再 active 执行 COMMIT
++    (等待按提交语句的分项抽:同步备落盘慢时几乎都是 sync 事件);xact_start = 本块开始;
++  - 块内持有 transactionid ExclusiveLock,xid_of = loop:<id>:<序号>#<块号>(每块一个事务,事务号跟着变),
++    外加表上的 RowExclusiveLock。等它的会话用明确会话写 wait: {lock: {xid_of: "loop:interest:3#2875"}};
++    块号用 blocks_at(model, id, t) 查(校准时用)。
++只负责展示(pg_stat_activity / pg_locks / gs_asp 采样 / 锁等待分析):执行次数与耗时全在 SQL 负载里,
++负载的速率与单次值要和循环推出来的时间线一致(sql 写 named: 1,提交里循环那部分写 named 比例)。
++登记进 state.SESSION_SOURCES(state.py 末尾 import 本模块)。
++"""
++from __future__ import annotations
++
++import collections
++import heapq
++import math
++import threading
++import weakref
++from array import array
++from bisect import bisect_right
++from dataclasses import dataclass
++from typing import Any, Dict, List, Mapping, Optional, Tuple
++
++from .. import noise, timespec
++from ..state import SESSION_SOURCES
++from ..world import WorldDoc, WorldError
++from .activity import sql_wait
++from .load import Sql, Workload
++from .session_types import IDLE, LockReq, SessionView, client_port, host_ip, lw_thread_id, thread_id
++
++KIND = "loop"
++DAY_S = 86400.0
++HORIZON_S = 3 * DAY_S                   # 展开到 T 之后几秒(同 load.PATCH_HORIZON_S)
++RUN_CACHE_SIZE = 6                      # 每个世界缓存几天的循环时间线(一天约 4 万块)
++_KEYS = frozenset({"id", "app", "sql", "commit", "sessions", "start", "blocks", "pids", "backend_start", "client",
++                   "table", "jitter", "gap_ms", "from", "until", "mem_mb"})
++
++
++@dataclass(frozen=True)
++class LoopDef:
++    id: str
++    instance: str
++    app: str
++    user: str
++    db: str
++    sql_id: int
++    commit_id: int
++    sessions: int
++    start_clock: float                  # 开跑的剧本钟点(当天第几秒)
++    blocks: int
++    pids: Tuple[int, ...]
++    backend_start: float
++    client: str
++    table: str
++    jitter: float
++    gap_s: float
++    t_from: float
++    t_until: float
++    clock0: float                       # 提问时刻的剧本钟点(当天第几秒)
++    mem_mb: float
++
++    def run_start(self, day: int) -> float:
++        return day * DAY_S - self.clock0 + self.start_clock
++
++    def day_of(self, t: float) -> int:
++        return math.floor((t + self.clock0 - self.start_clock) / DAY_S)
++
++    def runs_on(self, day: int) -> bool:
++        s = self.run_start(day)
++        return s >= self.backend_start and self.t_from <= s < self.t_until and s <= HORIZON_S
++
++
++@dataclass(frozen=True)
++class Lane:
++    """一个会话一天里的各块:开始、提交开始、提交返回、块号。"""
++    starts: array
++    commits: array
++    ends: array
++    blocks: array
++
++
++@dataclass(frozen=True)
++class Run:
++    day: int
++    lanes: Tuple[Lane, ...]
++
++    @property
++    def end(self) -> float:
++        return max((ln.ends[-1] for ln in self.lanes if len(ln.ends)), default=-math.inf)
++
++
++def _need(spec: Mapping[str, Any], key: str, lid: Any) -> Any:
++    if spec.get(key) is None:
++        raise WorldError("loops 的 %s 要写 %s" % (lid, key))
++    return spec[key]
++
++
++def _def(spec: Mapping[str, Any], doc: WorldDoc, workload: Workload) -> LoopDef:
++    lid = str(_need(spec, "id", spec))
++    bad = sorted(set(spec) - _KEYS)
++    if bad:
++        raise WorldError("loops 的 %s 有认不出的键:%s" % (lid, ", ".join(bad)))
++    if not doc.question_clock:
++        raise WorldError("loops 的 %s 要有 question_clock(start 按剧本钟点)" % lid)
++    sql = workload.require(int(_need(spec, "sql", lid)))
++    workload.require(int(_need(spec, "commit", lid)))
++    n, blocks = int(_need(spec, "sessions", lid)), int(_need(spec, "blocks", lid))
++    pids = tuple(int(p) for p in spec.get("pids") or [])
++    if n < 1 or blocks < 1 or (pids and len(pids) != n):
++        raise WorldError("loops 的 %s:sessions、blocks 要大于 0,pids 个数要等于 sessions" % lid)
++    app = str(_need(spec, "app", lid))
++    app_spec = (doc.section("apps") or {}).get(app) or {}
++    tables = [str(spec["table"])] if spec.get("table") else list(sql.tables)
++    return LoopDef(
++        id=lid, instance=doc.primary().name, app=app, user=str(app_spec.get("user", sql.user)),
++        db=str(app_spec.get("db", sql.db)), sql_id=sql.id, commit_id=int(spec["commit"]), sessions=n,
++        start_clock=timespec.clock_seconds(str(_need(spec, "start", lid))), blocks=blocks,
++        pids=pids or tuple(thread_id("loop", lid, j) for j in range(n)),
++        backend_start=doc.at(spec["backend_start"]) if spec.get("backend_start") else doc.instance_start + 120.0,
++        client=str(spec.get("client") or host_ip(str(app_spec.get("subnet", "10.31.18")), 0)),
++        table=tables[0] if tables else "", jitter=float(spec.get("jitter", 0.08)),
++        gap_s=float(spec.get("gap_ms", 0.3)) / 1000.0,
++        t_from=doc.at(spec["from"]) if spec.get("from") is not None else -math.inf,
++        t_until=doc.at(spec["until"]) if spec.get("until") is not None else math.inf,
++        clock0=timespec.clock_seconds(doc.question_clock), mem_mb=float(spec.get("mem_mb", 8.6)))
++
++
++def _commit_end(commit: Sql, c: float, dur: float) -> float:
++    """提交返回的时刻:开始时或途中碰上 stall 段的,要到该段末才返回。"""
++    seg = commit.segment_at(c)
++    if seg is not None and seg.per_call.get("stall"):
++        return max(c + dur, seg.t1)
++    seg = commit.segment_at(c + dur)
++    if seg is not None and seg.per_call.get("stall"):
++        return max(c + dur, seg.t1)
++    return c + dur
++
++
++def simulate(loop: LoopDef, workload: Workload, day: int) -> Run:
++    """某天的循环时间线:各会话谁先空出来谁领下一块。确定性(按 id 与天数取随机数)。"""
++    sql, commit = workload.require(loop.sql_id), workload.require(loop.commit_id)
++    rnd = noise.rng("loop", loop.id, day)
++    t0 = loop.run_start(day)
++    lanes = [(array("d"), array("d"), array("d"), array("l")) for _ in range(loop.sessions)]
++    heap = [(t0 + j * 0.0137, j) for j in range(loop.sessions)]
++    heapq.heapify(heap)
++    lo, hi = 1.0 - loop.jitter, 2.0 * loop.jitter
++    for b in range(loop.blocks):
++        t, j = heapq.heappop(heap)
++        c = t + sql.per_call(t, "ms") * (lo + hi * rnd.random()) / 1000.0
++        e = _commit_end(commit, c, commit.per_call(c, "ms") * (lo + hi * rnd.random()) / 1000.0)
++        st, cm, en, bl = lanes[j]
++        st.append(t)
++        cm.append(c)
++        en.append(e)
++        bl.append(b)
++        heapq.heappush(heap, (e + loop.gap_s, j))
++    return Run(day, tuple(Lane(*ln) for ln in lanes))
++
++
++class _Cache:
++    def __init__(self, defs: Tuple[LoopDef, ...]):
++        self.defs = defs
++        self.runs: "collections.OrderedDict[Tuple[str, int], Run]" = collections.OrderedDict()
++        self.lock = threading.Lock()
++
++
++_CACHE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
++
++
++def _cache(model) -> _Cache:
++    c = _CACHE.get(model)
++    if c is None:
++        c = _Cache(tuple(_def(s, model.doc, model.workload) for s in model.doc.section("loops") or []))
++        _CACHE[model] = c
++    return c
++
++
++def loops_of(model) -> Tuple[LoopDef, ...]:
++    return _cache(model).defs
++
++
++def run_of(model, loop: LoopDef, day: int) -> Run:
++    c = _cache(model)
++    key = (loop.id, day)
++    with c.lock:
++        hit = c.runs.get(key)
++        if hit is not None:
++            c.runs.move_to_end(key)
++            return hit
++    run = simulate(loop, model.workload, day)
++    with c.lock:
++        c.runs[key] = run
++        while len(c.runs) > RUN_CACHE_SIZE:
++            c.runs.popitem(last=False)
++    return run
++
++
++def _last_run(model, loop: LoopDef, t: float) -> Optional[Run]:
++    """t 时刻所在或之前最近的一次运行(往前最多找 3 天)。"""
++    d = loop.day_of(t)
++    for day in range(d, d - 4, -1):
++        if loop.runs_on(day) and loop.run_start(day) <= t:
++            return run_of(model, loop, day)
++    return None
++
++
++def blocks_at(model, loop_id: str, t: float) -> List[Tuple[int, int, str, float, float, float]]:
++    """t 时刻各会话手里的块:(序号, 块号, 阶段 sql/commit, 块开始, 提交开始, 提交返回);不在块里的不列。"""
++    loop = next(lp for lp in loops_of(model) if lp.id == loop_id)
++    run = _last_run(model, loop, t)
++    out = []
++    for j, ln in enumerate(run.lanes if run else ()):
++        i = bisect_right(ln.starts, t) - 1
++        if i >= 0 and t < ln.ends[i]:
++            phase = "sql" if t < ln.commits[i] else "commit"
++            out.append((j, int(ln.blocks[i]), phase, ln.starts[i], ln.commits[i], ln.ends[i]))
++    return out
++
++
++def xid_key(loop: LoopDef, j: int, block: int) -> str:
++    return "loop:%s:%d#%d" % (loop.id, j, block)
++
++
++def _xid(key: str) -> int:
++    """与锁标签的事务号同一取法(projectors/_util.xid_of 的兜底):按块的 key 给一个确定的号。"""
++    return 9_870_000_000 + int(noise.unit("xid", key) * 9_000_000)
++
++
++def _base(loop: LoopDef, j: int) -> Dict[str, Any]:
++    return dict(key="loop:%s:%d" % (loop.id, j), kind=KIND, instance=loop.instance, pid=loop.pids[j],
++                lwtid=lw_thread_id("loop", loop.id, j), app=loop.app, user=loop.user, db=loop.db,
++                client_addr=loop.client, client_port=client_port("loop", loop.id, j),
++                backend_start=loop.backend_start + j * 0.37, mem_mb=noise.jitter(loop.mem_mb, 0.1, "loop-mem", loop.id, j),
++                tags={"loop": loop.id, "lane": j})
++
++
++def view_of(model, loop: LoopDef, j: int, t: float) -> SessionView:
++    base = _base(loop, j)
++    run = _last_run(model, loop, t)
++    ln = run.lanes[j] if run else None
++    i = bisect_right(ln.starts, t) - 1 if ln is not None else -1
++    if i < 0:
++        prev = _last_run(model, loop, loop.run_start(run.day) - 1.0) if run else None
++        pl = prev.lanes[j] if prev else None
++        if pl is None or not len(pl.ends):
++            return SessionView(state="idle", query="", sql_id=0, query_start=None, state_change=base["backend_start"],
++                               xact_start=None, wait=IDLE, **base)
++        ln, i = pl, len(pl.ends) - 1
++    s, c, e, blk = ln.starts[i], ln.commits[i], ln.ends[i], int(ln.blocks[i])
++    commit = model.workload.require(loop.commit_id)
++    if t >= e:
++        return SessionView(state="idle", query=commit.text, sql_id=commit.id, query_start=c, state_change=e,
++                           xact_start=None, wait=IDLE, **base)
++    sql = commit if t >= c else model.workload.require(loop.sql_id)
++    since = c if t >= c else s
++    key = xid_key(loop, j, blk)
++    held = (LockReq("transactionid", "ExclusiveLock", xid_of=key, since=s),)
++    if loop.table:
++        held += (LockReq("relation", "RowExclusiveLock", relation=loop.table, since=s),)
++    wait = sql_wait(sql, t, "loop", loop.id, j, math.floor(t))
++    return SessionView(state="active", query=sql.text, sql_id=sql.id, query_start=since, state_change=since,
++                       xact_start=s, wait=wait, wait_start=None if wait.on_cpu else since, held=held, xid=_xid(key),
++                       **base)
++
++
++def loop_sessions(model, instance: str, t: float) -> List[SessionView]:
++    """state.SESSION_SOURCES 的一项:(model, 实例, 时刻) → 批量循环的会话(建立之后一直在)。"""
++    out = []
++    for loop in loops_of(model):
++        if loop.instance != instance:
++            continue
++        out.extend(view_of(model, loop, j, t) for j in range(loop.sessions) if t >= loop.backend_start + j * 0.37)
++    return out
++
++
++if loop_sessions not in SESSION_SOURCES:
++    SESSION_SOURCES.append(loop_sessions)
+--- /dev/null
++++ b/agent/tests/test_grmp_replay_loadpatch_units.py
+@@ -0,0 +1,175 @@
++"""回放引擎负载层:补丁段(daily / until)、直接给定的等待次数、点名比例、停顿段、按天与按选择器停跑、
++执行历史的时长偏斜、按段二分与前缀和的累计量(model/load.py)。"""
++import pathlib
++import random
++import sys
++
++import pytest
++
++sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
++
++from grmp_middleware.grmp_mock.replay.model import load  # noqa: E402
++from grmp_middleware.grmp_mock.replay.state import WorldModel  # noqa: E402
++from grmp_middleware.grmp_mock.replay.world import WorldError  # noqa: E402
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++BASE = ROOT / "eval" / "harbor" / "scenarios" / "_base"
++H = 3600.0
++SID = 990001                       # 测试专用的 SQL(统一环境里没有)
++TEXT = "UPDATE acct.t_demo SET v = v + 1 WHERE id = $1"
++
++
++def _model(tmp_path, body, clock="10:00:00"):
++    (tmp_path / "world.yaml").write_text("question_clock: '%s'\n%s" % (clock, body), encoding="utf-8")
++    return WorldModel.load(tmp_path, BASE)
++
++
++def _sql_world(load_lines, extra="", sql_extra=""):
++    """一条测试 SQL(load 逐行给)+ 同一 SQL 的其余键(sql_extra,4 格缩进)+ 世界里的其余内容(extra)。"""
++    return ("sqls:\n  - id: %d\n    text: \"%s\"\n    app: trade-svc\n%s    load:\n%s\n%s"
++            % (SID, TEXT, sql_extra, "\n".join("      - " + ln for ln in load_lines), extra))
++
++
++def test_daily_patch_is_flat_and_repeats_each_day(tmp_path):
++    m = _model(tmp_path, _sql_world([
++        "{from: start, rate: 100, ms: 2.0, cpu_ms: 1.0}",
++        "{daily: ['01:00', '02:00'], rate: 50, ms: 4.0}"]))
++    sql = m.workload.require(SID)
++    for day in (0, -1, -5):                                   # 01:30 = T − 8.5 h(问题钟点 10:00)
++        t = day * 86400 - 8.5 * H
++        assert sql.rate(t) == pytest.approx(50.0)             # 绝对值,不乘夜里 0.14 的昼夜系数
++        assert sql.per_call(t, "ms") == pytest.approx(4.0)
++        assert sql.per_call(t, "cpu_ms") == pytest.approx(1.0)  # 没写的字段沿用底下那段
++    assert sql.rate(-7.5 * H) == pytest.approx(100 * 0.14)   # 02:30 回到底下那段(夜里乘系数)
++    assert sql.rate(-1800.0) == pytest.approx(100.0)          # 白天系数 1
++    assert sql.total("calls", -9 * H, -8 * H) == pytest.approx(50 * H)
++
++
++def test_daily_patch_across_midnight_and_limited_days(tmp_path):
++    m = _model(tmp_path, _sql_world([
++        "{from: start, rate: 10, ms: 1.0}",
++        "{daily: ['23:00', '01:00'], from: 'D-2 00:00:00', until: 'D0 00:00:00', rate: 7, ms: 1.0}"]))
++    sql = m.workload.require(SID)
++    assert sql.rate(-10.5 * H) == pytest.approx(7.0)               # D-1 23:30(问题钟点 10:00,D0 00:00 = T − 10 h)
++    assert sql.rate(-10.5 * H - 86400) == pytest.approx(7.0)       # D-2 23:30
++    assert sql.rate(-9.5 * H - 86400) == pytest.approx(7.0)        # D-1 00:30:跨零点那一半
++    assert sql.rate(-9.5 * H) == pytest.approx(10 * 0.14)          # D0 00:30:until 截掉了,回到底下那段(乘昼夜系数)
++    assert sql.rate(13.5 * H) == pytest.approx(10 * 0.2)           # D0 23:30 在 until 之后
++    assert sql.rate(-10.5 * H - 2 * 86400) == pytest.approx(10 * 0.2)  # D-3 23:30 在 from 之前
++
++
++def test_until_patch_overrides_then_restores_and_keeps_diurnal(tmp_path):
++    m = _model(tmp_path, _sql_world([
++        "{from: start, rate: 100, ms: 2.0, cpu_ms: 1.0}",
++        "{from: T-9h, until: T-8h, ms: 9.0, sync_ms: 7.0}"]))
++    sql = m.workload.require(SID)
++    t = -8.5 * H
++    assert sql.per_call(t, "ms") == pytest.approx(9.0) and sql.per_call(t, "sync_ms") == pytest.approx(7.0)
++    assert sql.rate(t) == pytest.approx(100 * 0.14)           # 没写 rate:沿用,昼夜系数照乘
++    assert sql.per_call(-7.5 * H, "ms") == pytest.approx(2.0)  # 到期回到底下那段
++    assert sql.per_call(-7.5 * H, "sync_ms") == 0.0
++
++
++def test_patch_only_load_is_rejected(tmp_path):
++    with pytest.raises(WorldError):
++        _model(tmp_path, _sql_world(["{from: T-2h, until: T-1h, rate: 5, ms: 1.0}"]))
++
++
++def test_waits_override_count_and_null_restores(tmp_path):
++    m = _model(tmp_path, _sql_world([
++        "{from: start, rate: 10, ms: 10.0, cpu_ms: 2.0, lock_ms: 8.0}",
++        "{from: T-2h, rate: 10, waits: {lock_ms: 0.002}}",
++        "{from: T-1h, rate: 10, waits: {lock_ms: null}}"]))
++    sql = m.workload.require(SID)
++    derived = sql.per_call(-3 * H, "w:lock_ms")
++    assert derived == pytest.approx(8.0 / load.WAIT_UNIT_MS["lock_ms"])
++    assert sql.per_call(-1.5 * H, "w:lock_ms") == pytest.approx(0.002)
++    assert sql.per_call(-0.5 * H, "w:lock_ms") == pytest.approx(derived)
++    with pytest.raises(WorldError):
++        _model(tmp_path, _sql_world(["{from: start, rate: 1, ms: 1.0, waits: {bogus_ms: 1}}"]))
++
++
++def test_named_share_lowers_pool_concurrency_and_is_validated(tmp_path):
++    m = _model(tmp_path, _sql_world([
++        "{from: start, rate: 100, ms: 200.0}",
++        "{from: T-1h, rate: 100, ms: 200.0, named: 0.25}"], sql_extra="    diurnal: false\n"))
++    sql = m.workload.require(SID)
++    assert sql.concurrency(-1.5 * H) == pytest.approx(20.0)   # 100/s × 0.2 s(不乘昼夜系数)
++    assert sql.concurrency(-0.5 * H) == pytest.approx(15.0)   # 四分之一由点名会话代表
++    assert sql.total("calls", -H, 0) == pytest.approx(100 * H)  # 计数不受影响
++    for bad in ("named: 1.5", "stall: 0.5"):
++        with pytest.raises(WorldError):
++            _model(tmp_path, _sql_world(["{from: start, rate: 1, ms: 1.0, %s}" % bad]))
++
++
++def test_quiesce_selectors_and_daily_window(tmp_path):
++    keep = 990002
++    body = _sql_world(["{from: start, rate: 10, ms: 1.0}"], """  - id: %d
++    text: "SELECT 1 FROM acct.t_demo2 WHERE id = $1"
++    app: trade-svc
++    load: [{from: start, rate: 10, ms: 1.0}]
++quiesce:
++  - {all: true, daily: ['00:00', '06:00'], except_sqls: [%d], except_apps: [monitor-agent]}
++""" % (keep, keep))
++    m = _model(tmp_path, body)
++    sql, kept = m.workload.require(SID), m.workload.require(keep)
++    assert sql.rate(-8.5 * H) == 0.0 and sql.rate(-8.5 * H - 86400) == 0.0     # 每天 01:30 停
++    assert sql.rate(-1800.0) > 0                                               # 白天照跑
++    assert kept.rate(-8.5 * H) > 0                                             # 点名放过
++    monitor = [s for s in m.workload.sqls if s.app == "monitor-agent"]
++    assert monitor and any(s.rate(-8.5 * H) > 0 for s in monitor)              # 按应用放过
++    with pytest.raises(WorldError):
++        _model(tmp_path, "quiesce:\n  - {all: true, daily: ['00:00', '06:00'], bogus: 1}\n")
++    with pytest.raises(WorldError):
++        _model(tmp_path, "quiesce:\n  - {all: true}\n")                         # 没写 from 也没写 daily
++
++
++def test_quiesce_by_app_and_sql_id(tmp_path):
++    body = _sql_world(["{from: start, rate: 10, ms: 1.0}"], """quiesce:
++  - {apps: [trade-svc], from: T-2h, until: T-1h}
++  - {sqls: [%d], from: T-30m}
++""" % SID)
++    m = _model(tmp_path, body)
++    sql = m.workload.require(SID)
++    assert sql.rate(-1.5 * H) == 0.0 and sql.rate(-0.9 * H) > 0 and sql.rate(-600.0) == 0.0
++
++
++def test_slow_skew_shapes_durations(tmp_path):
++    spec = load.SlowSpec(0.0, 1.0, 10.0, 1000.0, 7900.0, 2.5)
++    assert spec.duration_ms(0.0) == pytest.approx(1000.0) and spec.duration_ms(1.0) == pytest.approx(7900.0)
++    assert spec.duration_ms(0.5) == pytest.approx(1000.0 + 0.5 ** 2.5 * 6900.0)
++    assert load.SlowSpec(0.0, 1.0, 10.0, 1000.0, 7900.0).duration_ms(0.5) == pytest.approx(4450.0)  # 默认均匀
++    with pytest.raises(WorldError):
++        _model(tmp_path, _sql_world(["{from: start, rate: 1, ms: 1.0}"],
++                                    sql_extra="    slow: [{from: T-1h, until: T, per_hour: 10, ms: [1000, 2000], skew: 0}]\n"))
++
++
++def test_totals_match_per_segment_sum(tmp_path):
++    """前缀和 + 二分得出的累计量与逐段直接加总一致(昼夜系数段、flat 段、补丁段混在一起)。"""
++    m = _model(tmp_path, _sql_world([
++        "{from: start, rate: 40, ms: 3.0, cpu_ms: 1.0}",
++        "{from: T-30h, rate: 60, ms: 5.0}",
++        "{daily: ['01:00', '01:40'], rate: 25, ms: 9.0}",
++        "{from: T-8h45m, until: T-8h40m, ms: 300.0, stall: 1}"]))
++    sql = m.workload.require(SID)
++
++    def brute(key, a, b):
++        out = 0.0
++        for seg in sql.segments:
++            lo, hi = max(a, seg.t0), min(b, seg.t1)
++            if hi <= lo:
++                continue
++            per = 1.0 if key == "calls" else float(seg.per_call.get(key, 0.0))
++            span = hi - lo if seg.flat or sql.diurnal is None else sql.diurnal.integral(lo, hi)
++            out += seg.rate * per * span
++        return out
++
++    rnd = random.Random(7)
++    for _ in range(200):
++        a = rnd.uniform(-40 * H, 2 * H)
++        b = a + rnd.uniform(0, 30 * H)
++        for key in ("calls", "ms", "cpu_ms", "stall"):
++            assert sql.total(key, a, b) == pytest.approx(brute(key, a, b), rel=1e-9, abs=1e-6)
++    seg = sql.segment_at(-8.7 * H)
++    assert seg.per_call["stall"] == 1.0 and seg.flat               # until 段叠在 daily 段上,跟着 flat
++    assert sql.segment_at(-8.6 * H).per_call.get("stall", 0.0) == 0.0
+--- /dev/null
++++ b/agent/tests/test_grmp_replay_loops_units.py
+@@ -0,0 +1,146 @@
++"""回放引擎批量循环会话(model/loops.py):领块时间线、同步备停顿时的提交时长、会话视图与块内的锁、
++明确会话按 xid_of 等循环会话的块。"""
++import pathlib
++import sys
++import time
++
++import pytest
++
++sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
++
++from grmp_middleware.grmp_mock.replay import state as state_mod  # noqa: E402
++from grmp_middleware.grmp_mock.replay.clock import SceneClock  # noqa: E402
++from grmp_middleware.grmp_mock.replay.model import loops  # noqa: E402
++from grmp_middleware.grmp_mock.replay.state import State, WorldModel  # noqa: E402
++from grmp_middleware.grmp_mock.replay.world import WorldError  # noqa: E402
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++BASE = ROOT / "eval" / "harbor" / "scenarios" / "_base"
++H = 3600.0
++RUN0 = -9 * H                       # D0 01:00:00(问题钟点 10:00)
++STALL = (RUN0 + 10.0, RUN0 + 16.0)  # 01:00:10–01:00:16 同步备停顿
++PIDS = [140399000000001, 140399000000002, 140399000000003]
++WAITER = 140399000000099
++
++WORLD = """question_clock: '10:00:00'
++sqls:
++  - id: 990011
++    text: "UPDATE acct.t_demo SET v = v + 1 WHERE id BETWEEN $1 AND $2"
++    app: batch-svc
++    diurnal: false
++    load:
++      - {from: start, rate: 0, ms: 300.0, cpu_ms: 200.0, io_ms: 100.0, named: 1}
++  - id: 990012
++    text: "COMMIT"
++    app: batch-svc
++    diurnal: false
++    load:
++      - {from: start, rate: 0, ms: 2.0, cpu_ms: 0.1, sync_ms: 1.9}
++      - {from: "D0 01:00:10", until: "D0 01:00:16", ms: 3000.0, sync_ms: 2999.9, stall: 1}
++  - id: 990013
++    text: "UPDATE acct.t_demo SET v = v - 1 WHERE id = $1"
++    app: trade-svc
++    load:
++      - {from: start, rate: 0, ms: 1.0}
++loops:
++  - id: demo
++    app: batch-svc
++    sql: 990011
++    commit: 990012
++    sessions: 3
++    start: "01:00:00"
++    blocks: 300
++    pids: %s
++    backend_start: "D-2 00:00:00"
++    table: acct.t_demo
++""" % PIDS
++
++
++def _model(tmp_path, extra=""):
++    (tmp_path / "world.yaml").write_text(WORLD + extra, encoding="utf-8")
++    return WorldModel.load(tmp_path, BASE)
++
++
++def _state(model, t):
++    return State(model, "db-primary", t, "coredb", SceneClock(time.time()).local)
++
++
++def test_loop_source_registered():
++    assert loops.loop_sessions in state_mod.SESSION_SOURCES
++
++
++def test_simulate_hands_out_every_block_once_and_is_deterministic(tmp_path):
++    m = _model(tmp_path)
++    loop = loops.loops_of(m)[0]
++    run = loops.simulate(loop, m.workload, -1)                       # 前一天:没有停顿
++    blocks = sorted(b for ln in run.lanes for b in ln.blocks)
++    assert blocks == list(range(300))
++    for ln in run.lanes:
++        assert list(ln.starts) == sorted(ln.starts)
++        assert all(s < c < e for s, c, e in zip(ln.starts, ln.commits, ln.ends))
++    assert run.end - loop.run_start(-1) == pytest.approx(300 * 0.3023 / 3, rel=0.05)
++    again = loops.simulate(loop, m.workload, -1)
++    assert [list(ln.ends) for ln in again.lanes] == [list(ln.ends) for ln in run.lanes]
++
++
++def test_commit_inside_stall_returns_at_stall_end(tmp_path):
++    m = _model(tmp_path)
++    run = loops.run_of(m, loops.loops_of(m)[0], 0)
++    inside = [(c, e) for ln in run.lanes for c, e in zip(ln.commits, ln.ends) if STALL[0] <= c < STALL[1]]
++    assert len(inside) == 3                                          # 三个会话各有一块撞上
++    assert all(e == pytest.approx(STALL[1]) for _c, e in inside)
++    loop = loops.loops_of(m)[0]
++    calm = loops.run_of(m, loop, -1)
++    late = (run.end - loop.run_start(0)) - (calm.end - loop.run_start(-1))
++    assert late == pytest.approx(6.0, abs=0.7)                       # 当天晚了约一个停顿
++    held = loops.blocks_at(m, "demo", RUN0 + 13.0)
++    assert len(held) == 3 and all(phase == "commit" for _j, _b, phase, *_ in held)
++
++
++def test_session_views_hold_block_locks_then_go_idle(tmp_path):
++    m = _model(tmp_path)
++    loop = loops.loops_of(m)[0]
++    st = _state(m, 0.0)
++    views = [v for v in st.sessions_at(RUN0 + 13.0) if v.kind == loops.KIND]
++    assert sorted(v.pid for v in views) == PIDS
++    by_lane = {j: (b, s) for j, b, _ph, s, _c, _e in loops.blocks_at(m, "demo", RUN0 + 13.0)}
++    for v in views:
++        j = v.tags["lane"]
++        blk, start = by_lane[j]
++        assert v.state == "active" and v.query == "COMMIT" and v.app == "batch-svc"
++        assert v.xact_start == pytest.approx(start)
++        modes = {(h.locktype, h.mode) for h in v.held}
++        assert modes == {("transactionid", "ExclusiveLock"), ("relation", "RowExclusiveLock")}
++        assert any(h.xid_of == loops.xid_key(loop, j, blk) for h in v.held)
++    idle = [v for v in st.sessions_at(RUN0 + 3600.0) if v.kind == loops.KIND]
++    assert len(idle) == 3 and all(v.state == "idle" and v.xact_start is None and not v.held for v in idle)
++    assert not [v for v in st.sessions_at(-3 * 86400.0) if v.kind == loops.KIND]   # 连接建立之前
++
++
++def test_explicit_waiter_blocked_by_loop_block(tmp_path):
++    m = _model(tmp_path)
++    j, blk, *_ = loops.blocks_at(m, "demo", RUN0 + 12.0)[0]
++    key = loops.xid_key(loops.loops_of(m)[0], j, blk)
++    m2 = _model(tmp_path, """sessions:
++  - id: W
++    pid: %d
++    app: trade-svc
++    xact: {begin: "D0 01:00:12", end: "D0 01:00:16.5"}
++    steps:
++      - {at: "D0 01:00:12", sql: 990013, end: "D0 01:00:16.1", granted_at: "D0 01:00:16.1",
++         wait: {lock: {xid_of: "%s", mode: ShareLock}}}
++      - {at: "D0 01:00:16.1", state: idle}
++""" % (WAITER, key))
++    g = _state(m2, 0.0).lock_graph_at(RUN0 + 13.0)
++    row = next(w for w in g.waiting() if w.pid == WAITER)
++    assert row.lock.locktype == "transactionid"
++    assert g.blocker(row).pid == PIDS[j]
++
++
++def test_loop_spec_validation(tmp_path):
++    with pytest.raises(WorldError):
++        loops.loops_of(_model(tmp_path, "    bogus: 1\n"))
++    bad = WORLD.replace("pids: %s" % PIDS, "pids: [1, 2]")
++    (tmp_path / "world.yaml").write_text(bad, encoding="utf-8")
++    with pytest.raises(WorldError):
++        loops.loops_of(WorldModel.load(tmp_path, BASE))

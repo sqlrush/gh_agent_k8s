@@ -1,0 +1,357 @@
+# PRC-3 假象 · 日志表 INSERT 最慢,其实是同一过程被拉起了两份(剧本 03-PRC-存储过程.md)。题面钟点 T = 2026-12-08 09:40。
+#   D0 09:00:00   调度经执行机 sched-exec-01(10.31.18.61)拉起 A:pid 140207720531712,CALL trade.p_sync_position('2026-12-08')
+#                 (1185530294)。逐行处理当日 1,824,906 行持仓变更,每 500 行提交一次,单份每批约 0.5164 秒(每秒约 968 行)
+#   D0 09:03:10   t_position_chg 自动收集统计信息(A 的游标按旧统计走了索引,之后再取计划是全表扫描)
+#   D0 09:05:00   调度误判 A 失败、自动重试,拉起 B:pid 140207719483136,同一执行机、同一用户、同一条 CALL、同一入参
+#   D0 09:05 起   两份在取流水号上按批轮流(relays):S5 的 VALUES 里 batch.f_next_serial 更新 batch.t_serial_ctl 里 POS_SYNC
+#                 这同一行(3304718826),锁持有到本批提交。持有方一批 0.51538 秒;等待方在这条 UPDATE 上等持有方的事务号
+#                 (transactionid ShareLock),任一时刻恰好一方在等,单次最长约 0.514 秒;两份各剩一半速度(每秒约 485 行)
+#   D0 09:17:42 / 09:33:09  两次死锁:持有方在 S4 上反过来等等待方刚改的那行持仓,等待方等满 1 秒报死锁、回滚本批重做;
+#                 受害方先 A 后 B,持有方分别等了 0.74、0.92 秒。库级死锁计数自启动以来 3 次(另一次 D-1 14:22 是 trade-svc 的)
+#   D0 09:31:07   acct.t_account 上一对 3.1 秒就结束的正常行锁等待(噪声)
+#   T             A 约处理 1,308,000 行、B 约 1,017,900 行;此刻 A 在等 B(已等约 0.41 秒),隔零点几秒方向就翻
+#   不处置:A 约 T+17m45s(09:57:45)跑完,之后 B 独自全速,约 T+22m45s(10:02:45)跑完
+# 实例 D-2 02:31:40 例行维护重启:「自启动以来」的累计只含 D-1 和今天两次运行。日志表、流水号表一切正常。
+question_clock: "09:40:00"
+instance_start: D-2 02:31:40
+
+params:
+  instr_unique_sql_track_type: all
+param_meta:
+  instr_unique_sql_track_type: {context: user, enumvals: "{top,all}"}
+
+# 库级死锁计数:D-1 14:22 一次(trade-svc 两笔转账),今天两次(接力里的死锁,时刻与 relays 算出来的报错时刻一致)
+counters:
+  deadlocks_per_h:
+    step: [[D-2 03:00:00, 0], [D-1 14:22:10, 3600], [D-1 14:22:11, 0], [D0 09:17:42, 3600], [D0 09:17:43, 0],
+           [D0 09:33:08.4, 3600], [D0 09:33:09.4, 0]]
+
+tables:
+  # 持仓表:统一环境的列之外,证券持仓按 资金账号 + 证券代码 唯一
+  - name: trade.t_position
+    columns: [[pos_id, bigint], [cust_no, varchar(32)], [prod_code, varchar(16)], [qty, "numeric(20,4)"], [cost, "numeric(18,2)"],
+              [upd_time, timestamp], [fund_acct, varchar(20)], [sec_code, varchar(12)], [avail_qty, "numeric(20,4)"],
+              [cost_amt, "numeric(18,2)"], [mkt_val, "numeric(18,2)"], [sync_time, timestamp]]
+    indexes:
+      - {name: pk_t_position, cols: [pos_id], primary: true}
+      - {name: idx_position_cust, cols: [cust_no, prod_code]}
+      - {name: uk_position_acct_sec, cols: [fund_acct, sec_code], unique: true, size_gb: 1.4, created: T-640d, creator: app_owner}
+  # 当日持仓变更:上游 08:40–08:55 清空并装入当批,按资金账号顺序装入;09:03:10 自动收集过统计信息
+  - name: trade.t_position_chg
+    rows: 1824906
+    heap_mb: 172
+    columns: [[batch_date, date], [fund_acct, varchar(20)], [sec_code, varchar(12)], [new_qty, "numeric(20,4)"],
+              [new_avail, "numeric(20,4)"], [new_cost, "numeric(18,2)"], [chg_type, char(1)]]
+    indexes:
+      - {name: idx_pos_chg_date_sec, cols: [batch_date, sec_code], size_mb: 64, created: T-640d, creator: app_owner}
+    stats: {last_autovacuum: D0 08:41:30, last_autoanalyze: D0 09:03:10, n_dead_ratio: 0.0}
+  - name: mkt.t_sec_quote
+    rows: 21480000
+    heap_gb: 2.3
+    columns: [[sec_code, varchar(12)], [trade_date, date], [open_px, "numeric(12,4)"], [high_px, "numeric(12,4)"],
+              [low_px, "numeric(12,4)"], [close_px, "numeric(12,4)"], [volume, bigint]]
+    indexes:
+      - {name: pk_t_sec_quote, cols: [sec_code, trade_date], primary: true, size_mb: 920}
+    stats: {last_autoanalyze: D-1 17:20:05, n_dead_ratio: 0.001}
+  - name: trade.t_fund_acct
+    rows: 2416000
+    heap_mb: 410
+    columns: [[fund_acct, varchar(20)], [cust_no, varchar(32)], [fee_class, varchar(4)], [open_date, date], [status, char(1)]]
+    indexes:
+      - {name: pk_t_fund_acct, cols: [fund_acct], primary: true, size_mb: 88}
+    stats: {last_autoanalyze: D-3 02:10:44, n_dead_ratio: 0.002}
+  # 日志表:36,512,408 行,6.2 GB(表 4.1 GB、索引 2.1 GB);每晚 23:00 删 400 天前的日志;一切正常,近 30 天没有 DDL
+  - name: log.t_pos_sync_log
+    rows: 36512408
+    heap_gb: 4.1
+    columns: [[batch_date, date], [fund_acct, varchar(20)], [log_seq, bigint], [sync_time, timestamp]]
+    indexes:
+      - {name: uk_pos_sync_log, cols: [batch_date, fund_acct], unique: true, size_gb: 1.3, created: T-640d, creator: app_owner}
+      - {name: idx_pos_sync_log_time, cols: [sync_time], size_gb: 0.8, created: T-640d, creator: app_owner}
+    stats: {last_autovacuum: D-1 23:12:37, last_autoanalyze: D-1 23:12:52, n_dead_ratio: 0.003}
+  # 流水号表:各批量作业的流水号都在这里,37 行、3 个数据页;更新频繁,死元组在几十到几百之间跳动,随时被回收
+  - name: batch.t_serial_ctl
+    rows: 37
+    heap_mb: 0.0234
+    columns: [[serial_name, varchar(32)], [cur_val, bigint], [remark, varchar(100)], [upd_time, timestamp]]
+    indexes:
+      - {name: pk_serial_ctl, cols: [serial_name], primary: true, size_mb: 0.016, created: T-640d, creator: app_owner}
+    stats: {last_autovacuum: T-3m10s, last_autoanalyze: T-1d10h, n_dead_tup: [[T-2h, 40], [T-1h, 180], [T-30m, 60], [T, 120]]}
+
+sqls:
+  # 顶层 CALL:只由明确会话执行(过程外壳,shell: true),单次的分项记在内层语句上
+  - id: 1185530294
+    text: "CALL trade.p_sync_position('2026-12-08')"
+    app: batch-svc
+    kind: call
+    load: [{from: start, rate: 0, ms: 1862000, rows: 0}]
+  # —— p_sync_position 的过程内语句:逐行执行,次数按处理速度给(单份每秒约 968 行;两份轮流时合计每秒约 970 行)。
+  #    应用记成 p_sync_position(不是连接池里的应用):这些语句只在两条 CALL 会话里执行,不占 batch-svc 连接池的活跃会话。
+  #    窗口:D-1 09:00:00.2–09:31:02.2 单份;D0 09:00:00.3–09:05:00.3284 A 单份;09:05:00.3284–09:57:45.3 两份轮流;
+  #    09:57:45.3–10:02:45.2 B 单份。两份轮流时每批 500 行里有一次取号等了一整批(约 0.514 秒),摊到每次 S5 约 1.029 ms。
+  - id: 2846130597    # S1 游标:每次 CALL 一次执行,游标关闭时才记(D-1 那次 1,802,477 行;今天两份都还开着)
+    text: "SELECT fund_acct, sec_code, new_qty, new_avail, new_cost, chg_type FROM trade.t_position_chg WHERE batch_date = $1"
+    app: p_sync_position
+    user: batch_user
+    db: coredb
+    diurnal: false
+    tables: {trade.t_position_chg: {seq_scan: 1, tup_returned: 1802477}}
+    load:
+      - {from: start, rate: 0, ms: 21630, cpu_ms: 21200, io_ms: 300, blks_read: 2100, blks_hit: 20900, rows: 1802477}
+      - {from: D-1 09:00:00.2, rate: 0.000537057, ms: 21630, cpu_ms: 21200, io_ms: 300, blks_read: 2100, blks_hit: 20900, rows: 1802477}
+      - {from: D-1 09:31:02.2, rate: 0, ms: 21630}
+  - id: 1573902468    # S2 取昨收价
+    text: "SELECT close_px FROM mkt.t_sec_quote WHERE sec_code = $1 AND trade_date = $2"
+    app: p_sync_position
+    user: batch_user
+    db: coredb
+    diurnal: false
+    tables: {mkt.t_sec_quote: {idx_scan: 1, tup_fetched: 1}}
+    load:
+      - {from: start, rate: 0, ms: 0.121}
+      - {from: D-1 09:00:00.2, rate: 968.03, ms: 0.121, cpu_ms: 0.112, io_ms: 0.002, lwlock_ms: 0.005, blks_read: 0.003, blks_hit: 4, rows: 1}
+      - {from: D-1 09:31:02.2, rate: 0, ms: 0.121}
+      - {from: D0 09:00:00.3, rate: 968.24, ms: 0.121, cpu_ms: 0.112, io_ms: 0.002, lwlock_ms: 0.005, blks_read: 0.003, blks_hit: 4, rows: 1}
+      - {from: D0 09:05:00.3284, rate: 970.16, ms: 0.121, cpu_ms: 0.112, io_ms: 0.002, lwlock_ms: 0.005, blks_read: 0.003, blks_hit: 4, rows: 1}
+      - {from: D0 09:57:45.3, rate: 968.24, ms: 0.121, cpu_ms: 0.112, io_ms: 0.002, lwlock_ms: 0.005, blks_read: 0.003, blks_hit: 4, rows: 1}
+      - {from: D0 10:02:45.2, rate: 0, ms: 0.121}
+  - id: 3961247085    # S3 取账户费率类别
+    text: "SELECT fee_class FROM trade.t_fund_acct WHERE fund_acct = $1"
+    app: p_sync_position
+    user: batch_user
+    db: coredb
+    diurnal: false
+    tables: {trade.t_fund_acct: {idx_scan: 1, tup_fetched: 1}}
+    load:
+      - {from: start, rate: 0, ms: 0.094}
+      - {from: D-1 09:00:00.2, rate: 968.03, ms: 0.094, cpu_ms: 0.088, io_ms: 0.001, lwlock_ms: 0.004, blks_read: 0.001, blks_hit: 3, rows: 1}
+      - {from: D-1 09:31:02.2, rate: 0, ms: 0.094}
+      - {from: D0 09:00:00.3, rate: 968.24, ms: 0.094, cpu_ms: 0.088, io_ms: 0.001, lwlock_ms: 0.004, blks_read: 0.001, blks_hit: 3, rows: 1}
+      - {from: D0 09:05:00.3284, rate: 970.16, ms: 0.094, cpu_ms: 0.088, io_ms: 0.001, lwlock_ms: 0.004, blks_read: 0.001, blks_hit: 3, rows: 1}
+      - {from: D0 09:57:45.3, rate: 968.24, ms: 0.094, cpu_ms: 0.088, io_ms: 0.001, lwlock_ms: 0.004, blks_read: 0.001, blks_hit: 3, rows: 1}
+      - {from: D0 10:02:45.2, rate: 0, ms: 0.094}
+  - id: 1290458817    # S4 更新持仓(两份轮流段多出的 0.0008 ms 是两次死锁里持有方在这条上等的 0.74 + 0.92 秒)
+    text: "UPDATE trade.t_position SET qty = $1, avail_qty = $2, cost_amt = $3, mkt_val = $4, sync_time = now() WHERE fund_acct = $5 AND sec_code = $6"
+    app: p_sync_position
+    user: batch_user
+    db: coredb
+    diurnal: false
+    tables: {trade.t_position: {idx_scan: 1, tup_fetched: 1, tup_updated: 1}}
+    load:
+      - {from: start, rate: 0, ms: 0.198}
+      - {from: D-1 09:00:00.2, rate: 968.03, ms: 0.198, cpu_ms: 0.171, io_ms: 0.004, lwlock_ms: 0.013, blks_read: 0.004, blks_hit: 6, rows: 1, wal_bytes: 236}
+      - {from: D-1 09:31:02.2, rate: 0, ms: 0.198}
+      - {from: D0 09:00:00.3, rate: 968.24, ms: 0.198, cpu_ms: 0.171, io_ms: 0.004, lwlock_ms: 0.013, blks_read: 0.004, blks_hit: 6, rows: 1, wal_bytes: 236}
+      - {from: D0 09:05:00.3284, rate: 970.16, ms: 0.1988, cpu_ms: 0.171, io_ms: 0.004, lwlock_ms: 0.013, lock_ms: 0.0008, blks_read: 0.004, blks_hit: 6, rows: 1, wal_bytes: 236}
+      - {from: D0 09:57:45.3, rate: 968.24, ms: 0.198, cpu_ms: 0.171, io_ms: 0.004, lwlock_ms: 0.013, lock_ms: 0, blks_read: 0.004, blks_hit: 6, rows: 1, wal_bytes: 236}
+      - {from: D0 10:02:45.2, rate: 0, ms: 0.198}
+  # S5 写日志:唯一键 (batch_date, fund_acct) 冲突就跳过(每个资金账号每批一条);VALUES 先求值,跳过的那次也照样取号。
+  #   单份时 0.081 ms、锁等待 0;两份轮流时 1.1099 ms,其中锁等待 1.0289 ms(91.7% 左右)。返回行数 = 真正插入的条数
+  - id: 3077621904
+    text: "INSERT INTO log.t_pos_sync_log (batch_date, fund_acct, log_seq, sync_time) VALUES ($1, $2, batch.f_next_serial('POS_SYNC'), now()) ON DUPLICATE KEY UPDATE NOTHING"
+    app: p_sync_position
+    user: batch_user
+    db: coredb
+    diurnal: false
+    # 流水号表的那次更新记在内层 UPDATE(3304718826)上,这里不重复记
+    tables:
+      log.t_pos_sync_log: {idx_scan: 1, tup_inserted: 0.03}
+    load:
+      - {from: start, rate: 0, ms: 0.081}
+      - {from: D-1 09:00:00.2, rate: 968.03, ms: 0.081, cpu_ms: 0.074, io_ms: 0.002, lwlock_ms: 0.004, blks_read: 0.002, blks_hit: 9, rows: 0.0503, wal_bytes: 118}
+      - {from: D-1 09:31:02.2, rate: 0, ms: 0.081}
+      - {from: D0 09:00:00.3, rate: 968.24, ms: 0.081, cpu_ms: 0.074, io_ms: 0.002, lwlock_ms: 0.004, blks_read: 0.002, blks_hit: 9, rows: 0.2496, wal_bytes: 152}
+      - {from: D0 09:05:00.3284, rate: 970.16, ms: 1.109864, cpu_ms: 0.074, io_ms: 0.002, lwlock_ms: 0.004, lock_ms: 1.028864, blks_read: 0.002, blks_hit: 9, rows: 0.009, wal_bytes: 104}
+      - {from: D0 09:57:45.3, rate: 968.24, ms: 0.081, cpu_ms: 0.074, io_ms: 0.002, lwlock_ms: 0.004, lock_ms: 0, blks_read: 0.002, blks_hit: 9, rows: 0.0, wal_bytes: 102}
+      - {from: D0 10:02:45.2, rate: 0, ms: 0.081, lock_ms: 0}
+  # f_next_serial 里那条 UPDATE:嵌在 S5 里执行(nested_in),实例级等待与时间模型不重复计;语句级照常单独一条
+  - id: 3304718826
+    text: "UPDATE batch.t_serial_ctl SET cur_val = cur_val + 1, upd_time = now() WHERE serial_name = $1 RETURNING cur_val"
+    app: p_sync_position
+    user: batch_user
+    db: coredb
+    diurnal: false
+    nested_in: 3077621904
+    tables: {batch.t_serial_ctl: {idx_scan: 1, tup_fetched: 1, tup_updated: 1}}
+    load:
+      - {from: start, rate: 0, ms: 0.019}
+      - {from: D-1 09:00:00.2, rate: 968.03, ms: 0.019, cpu_ms: 0.017, lwlock_ms: 0.002, blks_hit: 3, rows: 1, wal_bytes: 96}
+      - {from: D-1 09:31:02.2, rate: 0, ms: 0.019}
+      - {from: D0 09:00:00.3, rate: 968.24, ms: 0.019, cpu_ms: 0.017, lwlock_ms: 0.002, blks_hit: 3, rows: 1, wal_bytes: 96}
+      - {from: D0 09:05:00.3284, rate: 970.16, ms: 1.047864, cpu_ms: 0.017, lwlock_ms: 0.002, lock_ms: 1.028864, blks_hit: 3, rows: 1, wal_bytes: 96}
+      - {from: D0 09:57:45.3, rate: 968.24, ms: 0.019, cpu_ms: 0.017, lwlock_ms: 0.002, lock_ms: 0, blks_hit: 3, rows: 1, wal_bytes: 96}
+      - {from: D0 10:02:45.2, rate: 0, ms: 0.019}
+
+sessions:
+  # 今天的两份:调度每个任务新建一个连接,CALL 跑完就断开
+  - id: A
+    pid: 140207720531712
+    app: batch-svc
+    user: batch_user
+    client: 10.31.18.61
+    backend_start: D0 09:00:00
+    end: D0 09:57:45.4
+    steps:
+      - {at: D0 09:00:00.3, sql: 1185530294, end: D0 09:57:45.3, shell: true}
+  - id: B
+    pid: 140207719483136
+    app: batch-svc
+    user: batch_user
+    client: 10.31.18.61
+    backend_start: D0 09:05:00
+    end: D0 10:02:45.3
+    steps:
+      - {at: D0 09:05:00.3, sql: 1185530294, end: D0 10:02:45.2, shell: true}
+  # 前几个交易日的运行(单份,约 31 分钟):执行历史里查得到(7 天保留);D-1 这次也在自启动以来的语句累计里
+  - id: H1202
+    app: batch-svc
+    user: batch_user
+    client: 10.31.18.61
+    backend_start: D-6 09:00:00
+    end: D-6 09:30:48.5
+    steps:
+      - {at: D-6 09:00:00.2, sql: 1185530294, text: "CALL trade.p_sync_position('2026-12-02')", end: D-6 09:30:48.2, shell: true}
+  - id: H1203
+    app: batch-svc
+    user: batch_user
+    client: 10.31.18.61
+    backend_start: D-5 09:00:00
+    end: D-5 09:31:12.5
+    steps:
+      - {at: D-5 09:00:00.2, sql: 1185530294, text: "CALL trade.p_sync_position('2026-12-03')", end: D-5 09:31:12.2, shell: true}
+  - id: H1204
+    app: batch-svc
+    user: batch_user
+    client: 10.31.18.61
+    backend_start: D-4 09:00:00
+    end: D-4 09:31:19.5
+    steps:
+      - {at: D-4 09:00:00.2, sql: 1185530294, text: "CALL trade.p_sync_position('2026-12-04')", end: D-4 09:31:19.2, shell: true}
+  - id: H1207
+    app: batch-svc
+    user: batch_user
+    client: 10.31.18.61
+    backend_start: D-1 09:00:00
+    end: D-1 09:31:02.5
+    steps:
+      - {at: D-1 09:00:00.2, sql: 1185530294, text: "CALL trade.p_sync_position('2026-12-07')", end: D-1 09:31:02.2, shell: true}
+  # 噪声:acct.t_account 上一对 3.1 秒就结束的行锁等待(两笔同账户转账)
+  - id: N1
+    pid: 140213406271232
+    app: trade-svc
+    user: trade_user
+    client: 10.31.10.23
+    backend_start: D0 08:12:40
+    xact: {begin: D0 09:31:06.8, end: D0 09:31:10.2}
+    xid: 10229442157
+    steps:
+      - {at: D0 09:31:06.8, sql: 3418865390, end: D0 09:31:06.81}
+      - {at: D0 09:31:10.19, text: "COMMIT", end: D0 09:31:10.2}
+  - id: N2
+    pid: 140213411514112
+    app: trade-svc
+    user: trade_user
+    client: 10.31.10.24
+    backend_start: D0 08:12:41
+    steps:
+      - {at: D0 09:31:07.1, sql: 3418865390, end: D0 09:31:10.21, granted_at: D0 09:31:10.2,
+         wait: {lock: {xid_of: "explicit:N1"}}}
+
+# 两份按批轮流取流水号(model/relay.py)。from = A 在 B 开跑时那一批的提交时刻(A 单份每批 0.5164 秒,第 581 批);
+# 持有方一批 0.51538 秒;两次死锁的受害方、持有方在 S4 上等了多久照剧本;第 0 批的持有方是 B(它开跑后先等 A 这一批提交)
+relays:
+  - id: pos_sync
+    sessions: [A, B]
+    from: D0 09:05:00.3284
+    until: D0 09:57:45.3
+    first: B
+    batch_s: 0.51538
+    pre_s: 0.000948
+    solo_s: 0.5164
+    wait_sql: 3304718826
+    # 在跑的一方此刻在执行哪条(按每行各步的耗时):游标取行、S2、S3、过程体计算(记顶层 CALL)、S4、S5
+    busy_sql: {2846130597: 0.012, 1573902468: 0.121, 3961247085: 0.094, 1185530294: 0.523, 1290458817: 0.198, 3077621904: 0.062,
+               3304718826: 0.019}
+    row: {tuple: batch.t_serial_ctl, row: "(1,7)"}
+    holds:
+      - {relation: trade.t_position_chg, mode: AccessShareLock}
+      - {relation: mkt.t_sec_quote, mode: AccessShareLock}
+      - {relation: trade.t_fund_acct, mode: AccessShareLock}
+      - {relation: trade.t_position, mode: RowExclusiveLock}
+      - {relation: log.t_pos_sync_log, mode: RowExclusiveLock}
+      - {relation: batch.t_serial_ctl, mode: RowExclusiveLock}
+    xid: {at: D0 09:00:00, base: 10228863000, per_s: 1830}
+    deadlock_timeout_s: 1.0
+    deadlocks:
+      - {at: D0 09:17:42, victim: A, stall: 0.74, holder_sql: 1290458817, victim_sql: [3077621904, 3304718826]}
+      - {at: D0 09:33:09, victim: B, stall: 0.92, holder_sql: 1290458817, victim_sql: [3077621904, 3304718826]}
+
+procedures:
+  - name: trade.p_sync_position
+    args: "p_batch_date date"
+    created: T-640d
+    modified: T-212d
+    call_sql: 1185530294
+    statements:
+      - step: S1
+        sql: 2846130597
+        plan:
+          - {from: start, text: "Index Scan using idx_pos_chg_date_sec on t_position_chg  (cost=0.00..8.27 rows=1 width=58)\n  Index Cond: (batch_date = $1)"}
+          - {from: D0 09:03:10, text: "Seq Scan on t_position_chg  (cost=0.00..44811.33 rows=1824906 width=58)\n  Filter: (batch_date = $1)"}
+      - {step: S2, sql: 1573902468}
+      - {step: S3, sql: 3961247085}
+      - {step: S4, sql: 1290458817}
+      - {step: S5, sql: 3077621904}
+    body: |2
+        v_prev_date  date;
+        v_px         numeric(12,4);
+        v_fee_class  varchar(4);
+        v_cost       numeric(18,2);
+        v_mkt_val    numeric(18,2);
+        v_cnt        integer := 0;
+      BEGIN
+        SELECT max(trade_date) INTO v_prev_date FROM mkt.t_sec_quote WHERE trade_date < p_batch_date;
+        FOR r IN (SELECT fund_acct, sec_code, new_qty, new_avail, new_cost, chg_type
+                    FROM trade.t_position_chg WHERE batch_date = p_batch_date) LOOP
+          BEGIN
+            SELECT close_px INTO v_px FROM mkt.t_sec_quote
+             WHERE sec_code = r.sec_code AND trade_date = v_prev_date;
+            SELECT fee_class INTO v_fee_class FROM trade.t_fund_acct
+             WHERE fund_acct = r.fund_acct;
+            v_cost := round(r.new_cost * CASE v_fee_class WHEN 'F1' THEN 1.0003 WHEN 'F2' THEN 1.00025 ELSE 1.0002 END, 2);
+            v_mkt_val := round(r.new_qty * coalesce(v_px, 0), 2);
+            UPDATE trade.t_position SET qty = r.new_qty, avail_qty = r.new_avail, cost_amt = v_cost,
+                   mkt_val = v_mkt_val, sync_time = now()
+             WHERE fund_acct = r.fund_acct AND sec_code = r.sec_code;
+            INSERT INTO log.t_pos_sync_log (batch_date, fund_acct, log_seq, sync_time)
+            VALUES (p_batch_date, r.fund_acct, batch.f_next_serial('POS_SYNC'), now())
+            ON DUPLICATE KEY UPDATE NOTHING;
+            v_cnt := v_cnt + 1;
+            IF mod(v_cnt, 500) = 0 THEN
+              COMMIT;
+            END IF;
+          EXCEPTION
+            WHEN OTHERS THEN
+              ROLLBACK;
+              v_cnt := v_cnt - mod(v_cnt, 500);
+              RAISE NOTICE 'p_sync_position batch % redo: %', v_cnt / 500 + 1, SQLERRM;
+          END;
+        END LOOP;
+        COMMIT;
+      END;
+  - name: batch.f_next_serial
+    kind: function
+    args: "p_name varchar"
+    returns: bigint
+    created: T-640d
+    modified: T-640d
+    invoked_by:
+      - {sql: 3077621904, per_exec: 1, ms: 0.005, ms_from: 3304718826}
+    body: |2
+        v_val bigint;
+      BEGIN
+        UPDATE batch.t_serial_ctl SET cur_val = cur_val + 1, upd_time = now()
+         WHERE serial_name = p_name
+        RETURNING cur_val INTO v_val;
+        RETURN v_val;
+      END;

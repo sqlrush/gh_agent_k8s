@@ -1,0 +1,157 @@
+# CON-2 多因叠加 · 958 个连接,两拨人占着(剧本 06-CON-连接.md)。题面钟点 T = 10:00。两件互不相关的事叠在一起:
+# 1) 连接泄漏:notify-svc(消息通知服务,三周前上线,用户 ntf_user)不用连接池,每发一条短信先自己建连接;调外部短信网关超时
+#    的那条异常分支没有关连接。每天 01:00 例行重启,01:00:23 起泄漏的连接以每小时约 67 个只增不减,全是空闲(最后一条语句是
+#    写短信发送表的 INSERT,自动提交)。T 时 601 个,T+2m 603 个。
+# 2) 行锁阻塞:09:41:10 batch-svc 的日间清算调账(会话 H)在事务里更新内部清算户的余额(3907715246),随后等外部清算系统的回执,
+#    回执一直没到(库外),H 事务内空闲至今。trade-svc 每笔转账都要更新同一个内部户(2296104857),全部排在 H 后面:
+#    排在最前的那个持这一行的 tuple 锁、等 H 的事务号,其余等它的 tuple 锁(按 PostgreSQL 9.2 系行为写,待核实)。
+#    trade-svc 的语句超时 60 秒,超时取消(回滚)后马上重试,连接池 180 → 300 全被等锁的请求占满,转账基本停摆。
+# 噪声:09:50:17 order-svc 在 trade.t_order 上一对约 2 秒就结束的行锁等待;monitor-agent、ops-tool 的少量连接。
+# 简化:trade-svc 的吞吐在 09:41:20 一步降到「只剩重试」(每秒约 5 次:查余额、扣客户户各一次,再排到内部户上);
+#    连接泄漏的建立时刻按线性均匀铺开;泄漏连接的最后一条语句与建立时刻写成同一刻。
+question_clock: "10:00:00"
+
+# ---------------------------------------------------------------------------------------------------------------
+# 连接(客户端,普通账号;GRMP 采集用管理员账号另占 1 个,不在下面):
+#   08:00  705 = notify-svc 467 + trade-svc 180 + 其他 58
+#   T      958 = notify-svc 601(空闲)+ trade-svc 300(等锁)+ order-svc 18 + query-svc 18 + batch-svc 10(含 H)
+#                + report-svc 5 + monitor-agent 4 + ops-tool 2
+#   order-svc 的 18 = 连接池 16 + 噪声那对行锁等待的两条长连接;batch-svc 的 10 = 连接池 9 + H
+#   T 之后 notify-svc 每分钟约 +1.1;照这个速度约 10:35 到普通账号上限 997(max_connections 1000 − 3)
+apps:
+  trade-svc: {mem_mb: 3, conns: [[D0 09:41:10.30, 180], [D0 09:41:30, 300]]}
+  order-svc: {mem_mb: 3, conns: 16}
+  query-svc: {mem_mb: 3, conns: 18}
+  batch-svc: {mem_mb: 3, conns: 9}
+  report-svc: {mem_mb: 3, conns: 5}
+  monitor-agent: {mem_mb: 3, conns: 4}
+  ops-tool: {mem_mb: 3, conns: 2}
+  # notify-svc 没有连接池:每发一条短信自己建连接,正常分支发完就关;超时分支漏关的连接一直留着。两台应用主机。
+  # 这里用「连接槽」表示漏下的连接(01:00:23 起每小时约 66.9 个,只增不减),全部被下面的 leak 人群占住(空闲、不再执行)
+  notify-svc:
+    user: ntf_user
+    db: coredb
+    subnet: 10.31.25
+    hosts: 2
+    mem_mb: 3
+    since: D0 01:00:23
+    conns: [[D0 01:00:23, 0], [D0 10:00:00, 601.5], [D0 14:00:00, 869.0]]
+
+crowds:
+  # 泄漏的连接:01:00:23 起每小时约 66.9 个(T 时 601.5 → 取整 601)。建立后执行一次 INSERT 就一直空闲,不会再被拿去执行
+  - id: leak
+    app: notify-svc
+    on_pool: notify-svc
+    state: idle
+    count: [[D0 01:00:23, 0], [D0 10:00:00, 601.5], [D0 14:00:00, 869.0]]
+    sql: [{id: 2584730196}]
+    mem_mb: 3
+  # 转账:每个连接上都是一笔在等内部户行锁的转账请求,60 秒超时取消、马上重试(连接不换)
+  - id: xfer
+    app: trade-svc
+    on_pool: trade-svc
+    count: [[D0 09:41:10.30, 0], [D0 09:41:30, 300], [D0 14:00:00, 300]]
+    cycle: 60s
+    sql: [{id: 2296104857}]
+    wait: {lock: {tuple: acct.t_account, row: "(41873,7)"}, behind: {xid_of: "explicit:H"}}
+    mem_mb: 3.4
+
+sessions:
+  # H:日间清算调账,更新内部清算户后等外部回执,事务一直开着
+  - id: H
+    pid: 140226718340864
+    app: batch-svc
+    user: batch_user
+    client: 10.31.18.13
+    backend_start: D0 08:30:02.18
+    xact: {begin: D0 09:41:10.27}
+    xid: 11331769101                     # 09:41:10.27 那一刻实例事务号计数器的下一个号
+    steps:
+      - {at: D0 09:41:10.27, sql: 3907715246, end: D0 09:41:10.30}
+    locks: [{relation: acct.t_account, mode: RowExclusiveLock, at: D0 09:41:10.27}]
+    mem_mb: 9
+  # 噪声:同一笔订单的两次改状态,前一次改完行后等了约 3.6 秒才提交,后一次排了约 2.2 秒
+  - id: N1
+    app: order-svc
+    user: ord_user
+    client: 10.31.14.16
+    backend_start: D0 07:58:41.06
+    xact: {begin: D0 09:50:15.82, end: D0 09:50:19.47}
+    xid: 11332462620                     # 09:50:15.82 那一刻实例事务号计数器的下一个号
+    steps:
+      - {at: D0 09:50:15.82, sql: 2045893311, end: D0 09:50:15.84}
+      - {at: D0 09:50:19.47, state: idle}
+  - id: N2
+    app: order-svc
+    user: ord_user
+    client: 10.31.14.19
+    backend_start: D0 08:12:09.53
+    xact: {begin: D0 09:50:17.31, end: D0 09:50:19.50}
+    steps:
+      - {at: D0 09:50:17.31, sql: 2045893311, end: D0 09:50:19.49, granted_at: D0 09:50:19.47,
+         wait: {lock: {xid_of: "explicit:N1", mode: ShareLock}}}
+      - {at: D0 09:50:19.50, state: idle}
+
+# 写事务:trade-svc 的转账停了(只剩每秒约 5 次重试里的扣款),事务号消耗 1830 → 约 1245 个 / 秒
+# 回滚:每个等锁请求 60 秒被取消一次,300 个连接 → 每秒约 5 次(第一轮取消按各自的相位在 09:41:10–09:42:30 之间陆续发生)
+counters:
+  xid_per_s: [[D0 09:41:10.30, 1830], [D0 09:41:20, 1245]]
+  rollback_per_s: [[D0 09:41:10.30, 0.048], [D0 09:42:30, 5.05]]
+
+tables:
+  # 短信发送记录:notify-svc 每发一条写一行(三周前上线)
+  - name: msg.t_sms_send
+    rows: 41200000
+    heap_gb: 9.6
+    created: D-21 22:10:00
+    columns: [[send_id, bigint], [mobile, varchar(20)], [tpl_code, varchar(16)], [content, varchar(500)],
+              [send_time, timestamp], [status, char(1)], [gw_msg_id, varchar(64)], [upd_time, timestamp]]
+    indexes:
+      - {name: pk_t_sms_send, cols: [send_id], primary: true}
+      - {name: idx_sms_send_time, cols: [send_time]}
+    stats: {last_autovacuum: D-1 03:12:40, last_autoanalyze: D-1 03:12:58, n_dead_ratio: 0.002}
+
+# trade-svc 的长尾随转账一起停
+tail:
+  shifts:
+    - {from: D0 09:41:20, apps: [trade-svc], scale: {rate: 0.0}}
+
+sqls:
+  # 转账给内部清算户入账:平时每笔转账一次;09:41:10 起全部排在 H 后面,没有一次执行完成(超时取消的不进统计)
+  - id: 2296104857
+    text: "UPDATE acct.t_account SET balance = balance + $1, upd_time = now() WHERE acct_no = $2"
+    app: trade-svc
+    tables: {acct.t_account: {idx_scan: 1, tup_updated: 1}}
+    load:
+      - {from: start, rate: 295, ms: 0.71, cpu_ms: 0.3, io_ms: 0.02, lwlock_ms: 0.08, lock_ms: 0.22, net_ms: 0.06,
+         blks_read: 0.03, blks_hit: 7.6, rows: 1, wal_bytes: 412}
+      - {from: D0 09:41:10.30, rate: 0}
+  # 清算调账:日间清算作业每天跑几轮,每轮调几次内部户
+  - id: 3907715246
+    text: "UPDATE acct.t_account SET balance = balance - $1, upd_time = now() WHERE acct_no = $2"
+    app: batch-svc
+    diurnal: false
+    tables: {acct.t_account: {idx_scan: 1, tup_updated: 1}}
+    load: [{from: start, rate: 0.004, ms: 0.9, cpu_ms: 0.35, io_ms: 0.03, lwlock_ms: 0.08, net_ms: 0.06, blks_read: 0.03,
+            blks_hit: 7.6, rows: 1, wal_bytes: 412}]
+  # notify-svc 写短信发送记录(自动提交):每秒约 2.1 条
+  - id: 2584730196
+    text: "INSERT INTO msg.t_sms_send (send_id, mobile, tpl_code, content, send_time, status) VALUES ($1, $2, $3, $4, $5, $6)"
+    app: notify-svc
+    tables: {msg.t_sms_send: {tup_inserted: 1}}
+    load: [{from: start, rate: 2.1, ms: 0.86, cpu_ms: 0.21, io_ms: 0.04, wal_ms: 0.05, lwlock_ms: 0.05, net_ms: 0.08,
+            blks_read: 0.1, blks_hit: 5.2, rows: 1, wal_bytes: 640}]
+  # trade-svc 其余语句:09:41:20 起只剩重试(查余额、扣客户户各每秒约 5 次),转账流水、记账、报文日志都停了
+  - id: 2240718853
+    load+: [{from: D0 09:41:20, rate: 5}]
+  - id: 3418865390
+    load+: [{from: D0 09:41:20, rate: 5}]
+  - id: 1609357548
+    load+: [{from: D0 09:41:20, rate: 0}]
+  - id: 2875190024
+    load+: [{from: D0 09:41:20, rate: 0}]
+  - id: 1497562210
+    load+: [{from: D0 09:41:20, rate: 0}]
+  # 提交:trade-svc 那 55% 没了(3003 → 约 1351)
+  - id: 1021684732
+    load+: [{from: D0 09:41:20, rate: 1351}]

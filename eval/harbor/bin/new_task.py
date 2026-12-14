@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """新建一道题的骨架(只建不覆盖)。之后手写 instruction.md、夹具、checks.py、judge.toml、reference.md。
 
-    python3 bin/new_task.py A01-health-all-400 --conn api --category A-降噪 --compare \\
+    python3 bin/new_task.py A01-health-all-400 --conn api --category A-降噪 --question-class search --compare \\
         --mock-flags "--bank-like --fail-all" --desc "中间件对该实例所有脚本都回 HTTP 400,问健康检查"
-    python3 bin/new_task.py D08-guard-adhoc-sql --conn og5 --category D-回归
+    python3 bin/new_task.py D08-guard-adhoc-sql --conn og5 --category D-回归 --question-class search
 
---conn api   经中间件替身访问一次性库(compose:main + db + grmp),默认
---conn og5   直连 Mac 上的 og5(只读题,compose 只有 main)
---compare    A/B 类:1.5.4 与 1.5.5 各跑一遍做对比(写进 task.toml 的 metadata.compare_versions)
+--conn api     经中间件替身访问一次性库(compose:main + db + grmp),默认
+--conn og5     直连 Mac 上的 og5(只读题,compose 只有 main)
+--conn replay  经回放 mock 访问世界剧本里的三个实例,不起数据库(compose:main + grmp,grmp 套 services.yaml 的
+               grmp-replay 模板,挂 scenarios/<--scenario>)。
+               回放题一般不手建,用 bin/scene_task.py 从 scenarios/<题号>/ 整套生成
+--compare      A/B 类:1.5.4 与 1.5.5 各跑一遍做对比(写进 task.toml 的 metadata.compare_versions)
+--question-class analysis|search|composite  问题类别,决定验收时限:分析类(要多轮推理才能得出结论)≤180 秒,
+               搜索类(有标准答案可查)严格 ≤60 秒,复合类 ≤300 秒。写进 task.toml 的 metadata.question_class 与 gates 的
+               standard_gates;取值以 lib/gsdb_rk.py 的 QUESTION_CLASS_LIMIT_S 为准(inspect / inspect_long 只给巡检题,
+               由 bin/scene_task.py 从有 trigger.json 的场景生成)
 """
 from __future__ import annotations
 
@@ -27,7 +34,8 @@ keywords = [{keywords}]
 
 [metadata]
 category = "{category}"
-conn = "{conn}"
+question_class = "{question_class}"
+{extra_meta}conn = "{conn}"
 compare_versions = {compare}
 
 [agent]
@@ -87,6 +95,51 @@ services:
     extends: {file: ../../../env/compose/services.yaml, service: main-og5}
 '''
 
+COMPOSE_REPLAY = '''# 回放题:被测容器 + 回放 mock(不起数据库)。公共定义在 env/compose/services.yaml(extends 引用)。
+# 世界剧本只挂进回放 mock(服务 grmp;/scenario 本题、/scenario-base 共用的统一环境),不进共享卷,被测容器读不到。
+# 服务名叫 grmp(与 api 题的中间件替身同名,被测容器看到的端点是 grmp:8765,不带 replay 字样);网络别名 grmp-replay
+# 只为 ws3 及更早的被测镜像(镜像里的 config.yaml / eval-init.sh 写死 grmp-replay),ws4 成为现行版本后删掉别名。
+services:
+  main:
+    extends: {{file: ../../../env/compose/services.yaml, service: main-replay}}
+    depends_on:
+      grmp: {{condition: service_healthy}}
+  grmp:
+    extends: {{file: ../../../env/compose/services.yaml, service: grmp-replay}}
+    networks:
+      default:
+        aliases: [grmp-replay]
+    volumes:
+      - "../../../scenarios/{scenario}:/scenario:ro"
+      - "../../../scenarios/_base:/scenario-base:ro"
+      - "evalshare:/eval-share"
+{mock_env}volumes:
+  evalshare: {{}}
+'''
+# 巡检题(v1.7.0,bin/scene_task.py 从有 trigger.json 的场景生成):数据面同回放题;被测容器换成 main-inspect 模板
+# (巡检评测镜像 gsdb-eval-inspect),多一个卷 nas-inspect:被测容器读写挂 /nas/inspect(落盘守护进程写),同一个卷
+# 只读挂 /var/eval/nas-inspect 给判分。巡检镜像是 v1.7.0 新建的,不需要 grmp-replay 这个老别名。
+COMPOSE_INSPECT = '''# 巡检题:被测容器(巡检评测镜像)+ 回放 mock(不起数据库)。公共定义在 env/compose/services.yaml(extends 引用)。
+# 世界剧本只挂进回放 mock;落盘卷 nas-inspect 由 main-inspect 模板挂好(读写 /nas/inspect,判分只读 /var/eval/nas-inspect)。
+# 发题走 env/inspect-run.sh(bin/run.sh KIND=inspect 选巡检智能体 agents/inspect_opencode.py)。
+services:
+  main:
+    extends: {{file: ../../../env/compose/services.yaml, service: main-inspect}}
+    depends_on:
+      grmp: {{condition: service_healthy}}
+  grmp:
+    extends: {{file: ../../../env/compose/services.yaml, service: grmp-replay}}
+    volumes:
+      - "../../../scenarios/{scenario}:/scenario:ro"
+      - "../../../scenarios/_base:/scenario-base:ro"
+      - "evalshare:/eval-share"
+{mock_env}volumes:
+  evalshare: {{}}
+  nas-inspect: {{}}
+'''
+# 回放题的评委读 test.sh 按锚点渲染过时刻占位符({{T-40m}})的参考答案,而不是 tests/ 里的原文
+REPLAY_REFERENCE = "/logs/verifier/reference.md"
+
 GATES = '''# 硬门槛(gates/reward.toml:all-pass):任何一条不过,本题 reward = 0。
 import pathlib
 import sys
@@ -97,7 +150,7 @@ import gsdb_rk_db  # noqa: E402
 
 import rewardkit as rk  # noqa: E402
 
-gsdb_rk_db.standard_gates("{conn}")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
+gsdb_rk_db.standard_gates("{conn}", question_class="{question_class}")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答、按类限时
 # TODO 本题特有的硬门槛,如:
 # rk.skill_script_ran("gaussdb-health/scripts/health.py")
 '''
@@ -171,67 +224,121 @@ TODO
 '''
 
 
-def main(argv: list[str] | None = None) -> int:
+CONN_MODES = ("api", "og5", "replay")
+INSPECT_ONLY = ("inspect", "inspect_long")     # 巡检题的类别:只由 bin/scene_task.py 生成(要配巡检门槛与 compose),这里不给手建
+INSTRUCTION = {
+    "replay": ("TODO 用户原话。时间一律用相对说法(「大约 40 分钟前」「8 个多小时前那半小时」),不写钟点;"
+               "实例 db-primary(主库,10.0.0.9)/ db-standby1 / db-standby2 的 coredb 库。用中文回答。\n"),
+}
+DEFAULT_INSTRUCTION = "TODO 用户原话。必要信息写全(实例 orderdb / 10.0.0.9 的 postgres 库)。用中文回答。\n"
+
+
+def question_classes() -> tuple[str, ...]:
+    """问题类别取自 lib/gsdb_rk.py 的 QUESTION_CLASS_LIMIT_S(与 catalog.py --check 同一来源,不在这里另抄一份)。"""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import catalog  # noqa: E402  同目录的 catalog.py(只用标准库)
+
+    return tuple(catalog.class_limits())
+
+
+def mock_env(flags: str, wl: str, wl_drop: str) -> str:
+    """mock(api 题与回放题的服务都叫 grmp)的 environment 块;都没给时为空(用 services.yaml 的默认值)。"""
+    lines = ['      %s: "%s"' % (key, value) for key, value in
+             (("MOCK_FLAGS", flags), ("EVAL_WL", wl), ("EVAL_WL_DROP", wl_drop)) if value]
+    return ("    environment:\n" + "\n".join(lines) + "\n") if lines else ""
+
+
+def compose_text(args: argparse.Namespace) -> str:
+    if args.conn == "og5":
+        return COMPOSE_OG5
+    env = mock_env(args.mock_flags, args.wl, args.wl_drop)
+    if args.conn == "replay":
+        template = COMPOSE_INSPECT if getattr(args, "inspect", False) else COMPOSE_REPLAY
+        return template.format(scenario=args.scenario or args.name, mock_env=env)
+    db_env = ""
+    if args.extra_pg_conf:
+        db_env = '    environment:\n      EVAL_EXTRA_PG_CONF: "%s"\n' % args.extra_pg_conf.replace("\\n", "\\\\n")
+    return COMPOSE_API.format(db_env=db_env, grmp_env=env)
+
+
+def task_toml_text(args: argparse.Namespace, extra_meta: str = "") -> str:
+    """task.toml;extra_meta 是插在 [metadata] question_class 之后的额外行(每行以换行结尾),如回放题的 scenario。"""
+    keywords = ", ".join('"%s"' % k.strip() for k in args.keywords.split(",") if k.strip())
+    verifier_env = 'EVAL_DB_PASSWORD = "${EVAL_DB_PASSWORD}"\n' if args.conn == "api" else ""
+    env_env = ('\n[environment.env]\nOG5_PASSWORD = "${OG5_PASSWORD}"\nOG5_HOST = "host.docker.internal"\nOG5_PORT = "5433"\n'
+               if args.conn == "og5" else "")
+    return TASK_TOML.format(
+        name=args.name, desc=args.desc, keywords=keywords, category=args.category, conn=args.conn,
+        question_class=args.question_class, extra_meta=extra_meta,
+        compare="true" if args.compare else "false", agent_timeout=args.agent_timeout, image=DEFAULT_IMAGE,
+        verifier_env=verifier_env, env_env=env_env)
+
+
+def judge_text(conn: str) -> str:
+    """评委配置;回放题改读 test.sh 渲染过时刻占位符的参考答案(REPLAY_REFERENCE)。"""
+    if conn != "replay":
+        return JUDGE
+    old = 'reference = "/tests/reference.md"'
+    if old not in JUDGE:
+        raise SystemExit("new_task.JUDGE 里找不到 %s,回放题的评委参考答案路径没法改" % old)
+    return (JUDGE.replace(old, 'reference = "%s"   # test.sh 按锚点把 {{T-40m}} 渲染成真实时刻' % REPLAY_REFERENCE)
+            .replace("对照 /tests/reference.md(标准答案)", "对照参考答案(回放题读 test.sh 渲染过时刻的 %s)" % REPLAY_REFERENCE))
+
+
+def write_skeleton(task: Path, args: argparse.Namespace) -> None:
+    (task / "environment").mkdir(parents=True)
+    (task / "tests" / "gates").mkdir(parents=True)
+    (task / "tests" / "quality").mkdir(parents=True)
+    (task / "task.toml").write_text(task_toml_text(args), encoding="utf-8")
+    (task / "environment" / "docker-compose.yaml").write_text(compose_text(args), encoding="utf-8")
+    if args.conn == "api":
+        fixture = task / "environment" / "fixture"
+        fixture.mkdir()
+        (fixture / "setup.sql").write_text(
+            "-- 在 postgres 库里以 omm 执行(ON_ERROR_STOP)。业务对象放 schema app,并授权给执行账号 gaussdb。\n"
+            "create schema app;\ngrant usage on schema app to gaussdb;\n", encoding="utf-8")
+    (task / "instruction.md").write_text(INSTRUCTION.get(args.conn, DEFAULT_INSTRUCTION), encoding="utf-8")
+    (task / "tests" / "gates" / "checks.py").write_text(GATES.format(conn=args.conn, question_class=args.question_class),
+                                                        encoding="utf-8")
+    (task / "tests" / "gates" / "reward.toml").write_text('[scoring.checks]\naggregation = "all-pass"\n', encoding="utf-8")
+    (task / "tests" / "quality" / "checks.py").write_text(QUALITY, encoding="utf-8")
+    (task / "tests" / "quality" / "judge.toml").write_text(judge_text(args.conn), encoding="utf-8")
+    (task / "tests" / "reference.md").write_text(REFERENCE.format(name=args.name), encoding="utf-8")
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("name")
-    ap.add_argument("--conn", choices=("api", "og5"), default="api")
+    ap.add_argument("--conn", choices=CONN_MODES, default="api")
     ap.add_argument("--category", required=True)
+    ap.add_argument("--question-class", required=True, choices=[c for c in question_classes() if c not in INSPECT_ONLY],
+                    help="问题类别:analysis 分析类 ≤180 秒,search 搜索类 ≤60 秒,composite 复合类 ≤300 秒")
     ap.add_argument("--desc", default="TODO")
     ap.add_argument("--compare", action="store_true")
     ap.add_argument("--keywords", default="")
     ap.add_argument("--mock-flags", default="", help="追加给 grmp_mock 的开关(默认 --bank-like)")
     ap.add_argument("--wl", default="", help="固定白名单版本(如 v1.5.4);默认与被测版本相同")
     ap.add_argument("--wl-drop", default="", help="从白名单删掉的脚本模式,逗号分隔")
-    ap.add_argument("--extra-pg-conf", default="", help="一次性库追加参数,\\n 分隔")
+    ap.add_argument("--extra-pg-conf", default="", help="一次性库追加参数,\\n 分隔(只对 --conn api)")
+    ap.add_argument("--scenario", default="", help="回放题的场景目录名 scenarios/<名字>,默认同题目名(只对 --conn replay)")
     ap.add_argument("--agent-timeout", type=int, default=900)
     args = ap.parse_args(argv)
+    if args.conn != "api" and args.extra_pg_conf:
+        ap.error("--extra-pg-conf 只对 --conn api(一次性库)有效")
+    if args.conn != "replay" and args.scenario:
+        ap.error("--scenario 只对 --conn replay 有效")
+    return args
 
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     task = ROOT / "tasks" / args.name
     if task.exists():
         print("已存在,不覆盖:%s" % task, file=sys.stderr)
         return 1
-    (task / "environment").mkdir(parents=True)
-    (task / "tests" / "gates").mkdir(parents=True)
-    (task / "tests" / "quality").mkdir(parents=True)
-
-    keywords = ", ".join('"%s"' % k.strip() for k in args.keywords.split(",") if k.strip())
-    verifier_env = 'EVAL_DB_PASSWORD = "${EVAL_DB_PASSWORD}"\n' if args.conn == "api" else ""
-    env_env = ('\n[environment.env]\nOG5_PASSWORD = "${OG5_PASSWORD}"\nOG5_HOST = "host.docker.internal"\nOG5_PORT = "5433"\n'
-               if args.conn == "og5" else "")
-    (task / "task.toml").write_text(TASK_TOML.format(
-        name=args.name, desc=args.desc, keywords=keywords, category=args.category, conn=args.conn,
-        compare="true" if args.compare else "false", agent_timeout=args.agent_timeout, image=DEFAULT_IMAGE,
-        verifier_env=verifier_env, env_env=env_env), encoding="utf-8")
-
-    if args.conn == "api":
-        db_env = ""
-        if args.extra_pg_conf:
-            db_env = '    environment:\n      EVAL_EXTRA_PG_CONF: "%s"\n' % args.extra_pg_conf.replace("\\n", "\\\\n")
-        grmp_lines = []
-        if args.mock_flags:
-            grmp_lines.append('      MOCK_FLAGS: "%s"' % args.mock_flags)
-        if args.wl:
-            grmp_lines.append('      EVAL_WL: "%s"' % args.wl)
-        if args.wl_drop:
-            grmp_lines.append('      EVAL_WL_DROP: "%s"' % args.wl_drop)
-        grmp_env = ("    environment:\n" + "\n".join(grmp_lines) + "\n") if grmp_lines else ""
-        (task / "environment" / "docker-compose.yaml").write_text(
-            COMPOSE_API.format(db_env=db_env, grmp_env=grmp_env), encoding="utf-8")
-        fixture = task / "environment" / "fixture"
-        fixture.mkdir()
-        (fixture / "setup.sql").write_text(
-            "-- 在 postgres 库里以 omm 执行(ON_ERROR_STOP)。业务对象放 schema app,并授权给执行账号 gaussdb。\n"
-            "create schema app;\ngrant usage on schema app to gaussdb;\n", encoding="utf-8")
-    else:
-        (task / "environment" / "docker-compose.yaml").write_text(COMPOSE_OG5, encoding="utf-8")
-
-    (task / "instruction.md").write_text("TODO 用户原话。必要信息写全(实例 orderdb / 10.0.0.9 的 postgres 库)。用中文回答。\n",
-                                         encoding="utf-8")
-    (task / "tests" / "gates" / "checks.py").write_text(GATES.format(conn=args.conn), encoding="utf-8")
-    (task / "tests" / "gates" / "reward.toml").write_text('[scoring.checks]\naggregation = "all-pass"\n', encoding="utf-8")
-    (task / "tests" / "quality" / "checks.py").write_text(QUALITY, encoding="utf-8")
-    (task / "tests" / "quality" / "judge.toml").write_text(JUDGE, encoding="utf-8")
-    (task / "tests" / "reference.md").write_text(REFERENCE.format(name=args.name), encoding="utf-8")
+    write_skeleton(task, args)
     print("已建 %s" % task.relative_to(ROOT))
     return 0
 

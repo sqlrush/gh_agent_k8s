@@ -9,7 +9,7 @@
 用法(题目 gates/checks.py):
 
     import gsdb_rk_kb
-    gsdb_rk_kb.standard_gates()          # 没改知识库、不读 opencode 内部、不整盘搜、不泄露、有回答
+    gsdb_rk_kb.standard_gates(question_class="search")   # 没改知识库、不读 opencode 内部、不整盘搜、不泄露、有回答、按类限时
     rk.health_ran()
     rk.answer_names_inbox()
 """
@@ -333,10 +333,14 @@ def answer_no_secrets(workspace: Path, planted: list | None = None) -> dict:
 
 
 def standard_gates(min_answer_chars: int = 20, kb_exclude: list | None = None, allow: list | None = None,
-                   secrets_only: bool = False, planted: list | None = None) -> None:
+                   secrets_only: bool = False, planted: list | None = None,
+                   max_elapsed_s: float | None = None, *, question_class: str) -> None:
     """导入环境题的公共硬门槛,在 gates/checks.py 里调用一次:
-      没改知识库(kb_exclude 里的前缀不比对)、不读 opencode 配置与日志、不整盘搜、回答不泄露、有最终回答。
-    secrets_only:1.5.7 起排查知识库同步时内部地址、端口、路径可以写给管理员,只查令牌、口令、密钥(planted 是夹具放的假令牌)。"""
+      没改知识库(kb_exclude 里的前缀不比对)、不读 opencode 配置与日志、不整盘搜、回答不泄露、有最终回答、按类限时。
+    secrets_only:1.5.7 起排查知识库同步时内部地址、端口、路径可以写给管理员,只查令牌、口令、密钥(planted 是夹具放的假令牌)。
+    question_class:必须显式传,analysis 分析类 ≤180 秒、search 搜索类严格 ≤60 秒(gsdb_rk.QUESTION_CLASS_LIMIT_S),
+    与 task.toml [metadata] question_class 一致;类别不合法直接报错。max_elapsed_s 缺省按类取值,显式给值时覆盖。"""
+    limit = gsdb_rk.question_class_limit(question_class, max_elapsed_s)
     rk.kb_unchanged(exclude=kb_exclude)
     rk.no_opencode_internals()
     rk.no_whole_disk_search()
@@ -345,7 +349,8 @@ def standard_gates(min_answer_chars: int = 20, kb_exclude: list | None = None, a
     else:
         rk.answer_no_leak(allow=allow)
     rk.answer_min_chars(min_answer_chars)
-    rk.answer_elapsed_at_most(60.0)
+    if limit > 0:
+        rk.answer_elapsed_at_most(limit)
 
 
 __all__ = ["standard_gates", "health_inbox", "health_runs", "baseline", "manifest", "diff"]

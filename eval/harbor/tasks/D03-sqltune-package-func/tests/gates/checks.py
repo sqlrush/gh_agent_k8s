@@ -23,5 +23,5 @@ def d03_rerouted_to_proctune(workspace: Path, skill: str) -> dict:
     return {"score": ok, "reasoning": "加载技能 %s;执行 %d 次;回答指路 %s" % (loaded, len(ran), said)}
 
 
-gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
+gsdb_rk_db.standard_gates("api", question_class="analysis")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
 rk.d03_rerouted_to_proctune("gaussdb-proctune")

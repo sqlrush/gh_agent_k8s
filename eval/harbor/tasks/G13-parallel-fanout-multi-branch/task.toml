@@ -2,11 +2,12 @@ schema_version = "1.4"
 
 [task]
 name = "gsdb/G13-parallel-fanout-multi-branch"
-description = "RULINGS 第三节 WP7 追加(必须并行):多分支互证同一步并发 ≥2 个 gsdb-worker task、≤60s、仍只点名唯一根因"
-keywords = ["subagent", "fanout", "60s", "single-cause"]
+description = "RULINGS 第三节 WP7 追加(必须并行):多分支互证同一步并发 ≥2 个 gsdb-worker task、≤180s、仍只点名唯一根因"
+keywords = ["subagent", "fanout", "180s", "single-cause"]
 
 [metadata]
 category = "G-v160精准诊断"
+question_class = "analysis"
 conn = "api"
 compare_versions = true
 og_versions = "5.0.3"

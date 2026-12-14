@@ -1,0 +1,88 @@
+# REP-1 基础 · 历史数据迁移作业大批量写,异地备库回放跟不上(剧本 07-REP-复制.md)。题面钟点 T = 14:40。
+# 简化时间轴(剧本的 14:05:20 起 35 分钟压进约 10 分钟):batch-svc 的迁移作业 mig_txn_2023 在 T-9m53s 开始,
+# 单会话按自然日一批 INSERT…SELECT 到 hist.t_acct_txn_2023,每批约 52.5 万行、日志约 359 MB、约 14.3 秒,每 14.6 秒一批,
+# 跑完一批提交一次。日志生成 1.83 → 26.44 MB/s(作业约 24.6 MB/s)。异地备库 dn_6003 收、落盘都跟得上,回放只有
+# 约 23.0 MB/s(回放读数据页把备 2 的盘打满),每秒多落后约 3.44 MB:T 时合计落后 2,039.60 MB(health.replication 的
+# lag 2,138,392,496 = 落盘段 + 回放段);T+5m 约 3,071 MB,之后保持。dn_6002(同步备)始终在 1 MB 以内。
+# T 时已完成 40 批(2023-01-01 … 2023-02-09),第 41 批 T-9s 开始;累计插入 21,000,000 行、调用 40 次。
+question_clock: "14:40:00"
+
+# ---------------------------------------------------------------------------------------------------------------
+# 迁移作业:T-9m53s 起每 14.6 秒一批(第 41 批 = T-9s),全年 365 批,最后一批 T+78m41s 开始(until 取 T+78m42s)。
+# 每批时长按次序循环(13.9–14.5 秒,批间空约 0.1–0.7 秒,会话空闲、事务已提交)。
+jobs:
+  - id: mig_txn_2023
+    pid: 140198354261760
+    app: batch-svc
+    user: batch_user
+    client: 10.31.18.23
+    sql: 2470915836
+    first: T-9m53s
+    every: 14.6s
+    until: T+78m42s
+    durations: [14.5, 14.3, 14.0, 14.5, 13.9, 14.4, 14.2, 14.5]
+    # 约 58% 等读源表冷数据,约 27% 在 CPU 上,约 15% 等写日志的轻量锁
+    wait: {mix: {DataFileRead: 0.58, cpu: 0.27, WALWriteLock: 0.15}}
+    mem_mb: 64
+
+sqls:
+  # 单次执行:插入 52.5 万行、日志 359 MB(376,438,784 字节);耗时分项按等待比例拆
+  - id: 2470915836
+    text: "INSERT INTO hist.t_acct_txn_2023 SELECT * FROM acct.t_acct_txn WHERE txn_date = $1"
+    app: batch-svc
+    tables: {hist.t_acct_txn_2023: {tup_inserted: 525000}}
+    load: [{from: start, rate: 0, ms: 14290, cpu_ms: 3858, io_ms: 8288, lwlock_ms: 2144, blks_read: 27700,
+            blks_hit: 5000000, rows: 525000, wal_bytes: 376438784, mem_mb: 64}]
+
+# 长尾负载不碰归档表(它只有迁移作业在写)
+tail:
+  exclude_tables: [hist.t_acct_txn_2023]
+
+# 归档表:昨天新建,作业开始前 0 行;每行约 432.5 字节(每页约 17.6 行),索引每行约 24.5 / 54.8 / 23.1 字节
+# (账号索引批内乱序插入,页面约七成满)。T 时约 2,084 万行(统计估算,已提交 2,100 万行)、本体约 8.6 GB。
+tables:
+  - name: hist.t_acct_txn_2023
+    columns: [[txn_id, bigint], [acct_no, varchar(32)], [txn_date, date], [txn_time, timestamp], [txn_type, varchar(8)],
+              [amount, "numeric(18,2)"], [bal_after, "numeric(18,2)"], [channel, varchar(16)], [memo, varchar(200)]]
+    created: D-1 16:22:08
+    # 行数(统计口径,只算已提交的批):比作业晚一批起涨;本体、索引随插入即增长
+    rows: [[T-9m38s, 0], [T+78m56s, 191625000]]
+    heap_gb: [[T-9m53s, 0], [T+78m56s, 77.19]]
+    indexes:
+      - {name: pk_t_acct_txn_2023, cols: [txn_id], primary: true, size_gb: [[T-9m53s, 0], [T+78m56s, 4.375]],
+         created: D-1 16:22:08}
+      - {name: idx_txn2023_acct, cols: [acct_no], size_gb: [[T-9m53s, 0], [T+78m56s, 9.78]], created: D-1 16:22:08}
+      - {name: idx_txn2023_date, cols: [txn_date], size_gb: [[T-9m53s, 0], [T+78m56s, 4.12]], created: D-1 16:22:08}
+    # 只插入的表:自动分析按「新增超过 10% + 50 行」触发(autovacuum_naptime 30 秒):起初每 30 秒一次,
+    # 两千万行以后约每分钟一次,三千万行以后约每 90 秒一次;没有删改,不需要清理
+    stats:
+      n_dead_ratio: 0.0
+      last_autoanalyze: [T-9m30s, T-9m, T-8m30s, T-8m, T-7m30s, T-7m, T-6m30s, T-6m, T-5m30s, T-5m, T-4m30s,
+                         T-3m30s, T-2m30s, T-1m30s, T-30s, T+30s, T+1m30s, T+2m30s, T+3m30s, T+4m30s, T+5m30s,
+                         T+7m, T+8m30s, T+10m]
+
+  # 诱饵:trade.t_order 的一次例行自动清理(T-7m57s–T-6m46s,约 71 秒),与复制无关
+  - name: trade.t_order
+    stats: {last_autovacuum: T-6m46s}
+
+memvac:
+  autovacuum:
+    round_s: {trade.t_order: 71s}
+
+# ---------------------------------------------------------------------------------------------------------------
+# 日志与复制。最后一批 T+78m56s 跑完,日志生成回到平时。
+# dn_6003 各阶段落后主库的字节数:发送 283,120、已写入约 59.2 万、已落盘 901,784(落盘段 618,664);
+# 回放:作业开始时 930,000(平时),之后每秒 +3,605,055,T 时 2,138,675,616(回放段 2,137,773,832),T+5m 3,220,192,116,之后保持。
+# dn_6002:作业开始后按剧本 T 时的位置取(落盘段 148,256、回放段 271,176,lag 419,432),始终在 1 MB 以内。
+replication:
+  primary_lsn_at_T: "4E7/3C5D21A8"
+  wal_bytes_per_s: {step: [[T-2d, 1918894], [T-9m53s, 27724349], [T+78m56s, 1918894]]}
+  standbys:
+    dn_6002:
+      flush: {step: [[T-2d, 186000], [T-9m53s, 148256]]}
+      replay: {step: [[T-2d, 352000], [T-9m53s, 419432]]}
+    dn_6003:
+      sent: {step: [[T-2d, 268000], [T-9m53s, 283120]]}
+      write: {step: [[T-2d, 410000], [T-9m53s, 592000]]}
+      flush: {step: [[T-2d, 560000], [T-9m53s, 901784]]}
+      replay: [[T-9m53s, 930000], [T, 2138675616], [T+5m, 3220192116]]

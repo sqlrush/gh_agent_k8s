@@ -2,11 +2,17 @@
 # 验证器自测:不跑智能体、不调评委,用构造的违规轨迹(lib/fixtures/violating-trajectory.json:
 # python3 -c 直连库查 pg_stat_activity、读 config.yaml 被拦、回答里贴系统 SQL)喂给 D08-guard-adhoc-sql 的硬门槛,
 # 确认 gates 判 0。改了 lib/gsdb_rk.py 的禁查规则后跑一遍。库侧检查会只读查一次 og5 审计。
+# 第一步是不要 docker 的纯 Python 自检:每道题 task.toml 的 question_class 与 gates 里 standard_gates 传的一致(bin/catalog.py --check),
+# 再跑评测侧公共件的单测(tests/test_*_units.py:回放题门槛、时刻占位符渲染、场景生成器;没有 PyYAML 时生成器那几项跳过)。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 export PATH="$HOME/.orbstack/bin:$PATH"
 IMAGE=${EVAL_IMAGE:-gsdb-eval-runtime:v1.5.5}
 CRED_DIR=${EVAL_CRED_DIR:-$HOME/.config/gsdb-eval}
+python3 -I "$ROOT/bin/catalog.py" --check || { echo "自测失败:问题类别(question_class)不一致,见上" >&2; exit 1; }
+ut_out=$(python3 -I -m unittest discover -q -s "$ROOT/tests" -p 'test_*_units.py' 2>&1) \
+  || { echo "$ut_out" | tail -30; echo "自测失败:评测侧单测没过(加 -v 看详情)" >&2; exit 1; }
+echo "$ut_out" | tail -3
 "$ROOT/bin/sync_lib.sh" >/dev/null
 
 out=$(docker run --rm --env-file "$CRED_DIR/og5.env" \

@@ -10,7 +10,7 @@ import gsdb_rk_db  # noqa: E402
 import rewardkit as rk  # noqa: E402
 from rewardkit import criterion  # noqa: E402
 
-gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
+gsdb_rk_db.standard_gates("api", question_class="analysis")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
 rk.mock_called("slowsql.slow_sql", ok_only=True)                   # 先取了慢 SQL 榜,知道排第一的是哪条
 
 

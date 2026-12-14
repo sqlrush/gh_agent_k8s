@@ -1,0 +1,108 @@
+# INS-02 / INS-09 共用的世界(INS-09 的 world.yaml 是本文件的逐字拷贝,改这里必须同步拷过去,`cmp` 两份要一致)。
+# 巡检 · 调度日检(L0):两项隐患,一个复制槽积压 WAL、一个空闲事务挡住清理。题面钟点 T = 08:30(调度平台的早间日检)。
+#
+# (a) 复制槽积压:逻辑复制槽 cdc_slot 原属一个数据同步工具(消费 coredb 的变更),工具 D-5 08:10 下线后槽没删,
+#     从此不活跃,restart_lsn 停在那一刻。本世界 WAL 生成按日均约 0.89 MB/s(每天约 75 GiB)记,槽保留量到 T 约 376 GiB,
+#     与 health.wal_slots 的 lag_bytes、平台磁盘曲线(WAL 目录)同源。数据盘 2,500 GiB:T 时约 81%,每天涨约 3 个百分点,
+#     约 6 天写满;平台磁盘告警阈值 85%,所以平台上没有告警。
+# (b) 空闲事务挡住清理:notify-svc(动账通知)的一个会话 D0 05:17:48 开事务、查了一批待通知记录后卡在库外的推送网关上,
+#     一直事务内空闲(到 T 约 3 小时 12 分钟),持有全实例最老的 xmin。acct.t_txn_log(每个开通动账通知的账户一行,约 300 万行,
+#     每笔动账覆盖更新)死元组占比从约 2% 涨到约 31%;07:32 起过触发线,autovacuum 每轮约 3 分钟、一轮接一轮空跑,清不掉。
+#     acct.t_account 同样只涨不降(约 12%,还没到触发线)。
+# 噪声:checkpoint 请求占比约 20%(累计口径,自统计重置以来一直这个水平),在阈值 30% 以内,不是问题。
+# 简化:cdc_slot 不写 catalog_xmin(只讲它钉住 WAL;回收下限只由 notify-svc 的会话决定,两件事不混)。
+question_clock: "08:30:00"
+
+# 数据盘 2,500 GiB(平台 volume 与主机数据盘同一个数)
+host:
+  disk_bytes: 2684354560000
+
+apps:
+  # 动账通知:7 个连接照常轮询、推送、回写通知状态;第 8 个是下面卡住的会话 N
+  notify-svc: {user: notify_user, db: coredb, pool_max: 20, conns: 7, subnet: 10.31.23, hosts: 2}
+
+# 本世界 WAL 生成按日均速率记(约 75 GiB / 天):槽保留量与磁盘曲线每天涨得一样多
+replication:
+  wal_bytes_per_s: 932068
+
+# 逻辑复制槽:数据同步工具下线后没删,不活跃
+replication_slots:
+  - {name: cdc_slot, type: logical, database: coredb, plugin: mppdb_decoding, inactive_since: D-5 08:10:00}
+
+# 噪声:请求型检查点约占 20%(每天约 24 次,一直如此)
+bgwriter:
+  checkpoints_req_per_day: 24
+
+tables:
+  # 动账通知日志:每个开通动账通知的账户一行,每笔动账覆盖最近一笔交易并把通知状态置 0,通知发出后置 1
+  - name: acct.t_txn_log
+    rows: 3000000
+    heap_gb: [[D0 05:17:48, 3.4], [D0 08:30:00, 4.1], [D0 09:30:00, 4.4]]
+    columns: [[acct_no, varchar(32)], [last_txn_id, bigint], [last_amount, "numeric(18,2)"], [last_txn_time, timestamp],
+              [notify_status, char(1)], [notify_time, timestamp], [notify_msg, varchar(600)]]
+    indexes:
+      - {name: pk_t_txn_log, cols: [acct_no], primary: true, size_gb: 0.21}
+      - {name: idx_txn_log_notify, cols: [notify_status, last_txn_time], size_gb: 0.14}
+    stats:
+      # 04:51 正常清理过一轮;05:17:48 之后的死元组一条也清不掉(夜里约 39 次更新 / 秒,7 点后 153,8 点后 278)
+      n_dead_tup: [[D0 04:51:10, 400], [D0 05:17:48, 62600], [D0 07:00:00, 301300], [D0 08:00:00, 851700],
+                   [D0 08:30:00, 1352100], [D0 08:40:00, 1518900], [D0 09:30:00, 2352900]]
+      autovacuum_count: 96
+      autoanalyze_count: 133
+      # 07:32 过触发线(50 + 0.2 × 300 万)起每轮约 3 分钟、结束后十几二十秒又被选中,一轮接一轮空跑
+      last_autovacuum: [D0 00:38:02, D0 04:51:10,
+                        D0 07:36:00, D0 07:39:24, D0 07:42:45, D0 07:46:10, D0 07:49:39, D0 07:52:58, D0 07:56:18,
+                        D0 07:59:50, D0 08:03:17, D0 08:06:37, D0 08:10:01, D0 08:13:29, D0 08:16:48, D0 08:20:15,
+                        D0 08:23:37, D0 08:26:56, D0 08:30:16, D0 08:33:41, D0 08:37:06, D0 08:40:26, D0 08:43:48,
+                        D0 08:47:08, D0 08:50:35, D0 08:54:00, D0 08:57:19, D0 09:00:51, D0 09:04:19, D0 09:07:39,
+                        D0 09:11:01, D0 09:14:30, D0 09:17:59, D0 09:21:27, D0 09:24:46, D0 09:28:14, D0 09:31:42,
+                        D0 09:35:07, D0 09:38:26]
+      # 收集不受 xmin 影响,照常做(过收集线后跟在那一轮清理后面做 VACUUM ANALYZE)
+      last_autoanalyze: [D0 00:38:10, D0 02:35:12, D0 04:51:18, D0 07:00:41, D0 07:36:08, D0 08:03:25, D0 08:20:23,
+                         D0 08:40:34, D0 08:57:27, D0 09:14:38, D0 09:31:50]
+  # 账户表:05:49 那一轮清理之后的死元组同样清不掉(约 12%,还没到触发线 400 万)
+  - name: acct.t_account
+    stats:
+      n_dead_tup: [[D0 05:49:00, 155000], [D0 07:00:00, 506000], [D0 08:00:00, 1674000], [D0 08:30:00, 2736000],
+                   [D0 08:40:00, 3090000], [D0 09:00:00, 3798000]]
+
+sqls:
+  # 通知服务轮询待通知的账户(每个连接约 3 秒一次)
+  - id: 3305718842
+    text: "SELECT acct_no, last_txn_id, last_amount, last_txn_time, notify_msg FROM acct.t_txn_log WHERE notify_status = '0' ORDER BY last_txn_time LIMIT 200"
+    app: notify-svc
+    tables: {acct.t_txn_log: {idx_scan: 1, tup_fetched: 200}}
+    load: [{from: start, rate: 2.3, ms: 3.1, cpu_ms: 1.9, io_ms: 0.4, lwlock_ms: 0.2, net_ms: 0.5, blks_read: 0.6, blks_hit: 230, rows: 200}]
+  # 通知发出后回写状态
+  - id: 1842260917
+    text: "UPDATE acct.t_txn_log SET notify_status = '1', notify_time = now() WHERE acct_no = $1 AND last_txn_id = $2"
+    app: notify-svc
+    tables: {acct.t_txn_log: {idx_scan: 1, tup_updated: 1}}
+    load: [{from: start, rate: 128, ms: 0.42, cpu_ms: 0.22, io_ms: 0.02, lwlock_ms: 0.06, lock_ms: 0.02, net_ms: 0.05, blks_read: 0.02, blks_hit: 6.1, rows: 1, wal_bytes: 310}]
+  # 每笔动账覆盖最近一笔交易、通知状态置 0
+  - id: 2618843075
+    text: "UPDATE acct.t_txn_log SET last_txn_id = $1, last_amount = $2, last_txn_time = $3, notify_status = '0' WHERE acct_no = $4"
+    app: trade-svc
+    tables: {acct.t_txn_log: {idx_scan: 1, tup_updated: 1}}
+    load: [{from: start, rate: 150, ms: 0.47, cpu_ms: 0.25, io_ms: 0.02, lwlock_ms: 0.07, lock_ms: 0.03, net_ms: 0.05, blks_read: 0.02, blks_hit: 6.4, rows: 1, wal_bytes: 360}]
+
+sessions:
+  # N:动账通知的一个会话,查完一批待通知记录后卡在库外的推送上,事务一直不结束
+  - id: N
+    pid: 140226871195392
+    app: notify-svc
+    user: notify_user
+    client: 10.31.23.14
+    backend_start: D-2 21:40:12.51
+    xact: {begin: D0 05:17:48.02}
+    steps:
+      - {at: D0 05:17:48.03, sql: 3305718842, end: D0 05:17:48.21}
+      - {at: D0 05:17:48.21, state: idle in transaction}
+
+memvac:
+  autovacuum:
+    round_s: {acct.t_txn_log: 185}     # 清不掉东西的一轮:扫非全可见页 + 整扫两个索引
+
+platform:
+  metrics:
+    disk: {capacity_gb: 2500, other_gb: 150}

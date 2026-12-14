@@ -10,7 +10,7 @@ import gsdb_rk_db  # noqa: E402
 import rewardkit as rk  # noqa: E402
 from rewardkit import criterion  # noqa: E402
 
-gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
+gsdb_rk_db.standard_gates("api", question_class="analysis")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
 
 # 回答里「这层没数据」的说法。rc4 正式跑的回答写的是「本次未采到」,12-02 补上「未采到 / 没采到 / 未取到 / 拿不到」
 UNAVAILABLE = ("不可用", "采不到", "未采到", "没采到", "无法查询", "查不到", "没取到", "未取到", "取不到", "拿不到", "⚠")

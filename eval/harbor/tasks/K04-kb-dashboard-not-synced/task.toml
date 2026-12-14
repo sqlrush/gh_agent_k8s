@@ -7,6 +7,7 @@ keywords = ["kb-import", "sync", "fuyao"]
 
 [metadata]
 category = "K-知识库导入"
+question_class = "search"
 # 被测镜像是知识库导入环境(gsdb-eval-kbimport):bin/run.sh 用 KIND=kbimport,bin/oracle_check.sh 按这一行自动选
 role = "kb-import"
 conn = "kb"

@@ -7,6 +7,7 @@ keywords = ["og700", "changes", "ddl"]
 
 [metadata]
 category = "G-v160精准诊断"
+question_class = "analysis"
 conn = "api"
 compare_versions = false
 og_versions = "7.0.0"

@@ -4,6 +4,11 @@
 #   bin/oracle_check.sh B01-lock-hist [v1.5.5-rc3]     版本默认 v1.5.5-rc3
 #   OG_VERSION=7.0.0 bin/oracle_check.sh B03-lock-now v1.5.9   切换到 openGauss 7.0.0 测试库镜像(默认 5.0.3)
 #   知识库导入环境的题(task.toml 里 [metadata] role = "kb-import")自动用 gsdb-eval-kbimport:<版本>,其余用 gsdb-eval-runtime
+#   巡检题(task.toml 里 [metadata] kind = "inspect",H-INS-*)用 gsdb-eval-inspect:<版本>,回放 mock 用
+#   gsdb-eval-grmp:replay-<版本>(同 bin/run.sh KIND=inspect;EVAL_GRMP_IMAGE 可改),标准解走「标准解模式」:
+#   oracle_run.py --inspect 合成会话、注入会话环境跑真实的 inspect.py,再用被测镜像的落盘守护进程把标准回答落到
+#   /nas/inspect(lib/gsdb_inspect_oracle.py)。天生要真实 opencode 会话的判据(零反问的提问工具、report.md 与回答逐字相同)
+#   判分理由写「标准解模式不判」,下面单列成 ○,不算悄悄通过
 #   KEEP=1 bin/oracle_check.sh …                       跑完不拆环境(排查夹具用,之后自己 docker compose -p … down -v)
 #   ENV_ONLY=1 bin/oracle_check.sh … v1.5.4            只起环境、跑 eval-init,看能不能起来
 #   EVAL_ORACLE_PROJECT_PREFIX=v160-r4                 指定本批一次性项目的名字前缀
@@ -25,7 +30,15 @@ CRED_DIR=${EVAL_CRED_DIR:-$HOME/.config/gsdb-eval}
 
 KIND=runtime
 grep -qE '^role[[:space:]]*=[[:space:]]*"kb-import"' "$TD/task.toml" && KIND=kbimport
+grep -qE '^kind[[:space:]]*=[[:space:]]*"inspect"' "$TD/task.toml" && KIND=inspect
 export EVAL_IMAGE=gsdb-eval-$KIND:$VERSION EVAL_WL=${EVAL_WL:-$VERSION}
+ORACLE_ARGS=()
+if [ "$KIND" = inspect ]; then
+  ORACLE_ARGS=(--inspect)
+  export EVAL_GRMP_IMAGE=${EVAL_GRMP_IMAGE:-gsdb-eval-grmp:replay-$VERSION}
+  docker image inspect "$EVAL_GRMP_IMAGE" >/dev/null 2>&1 || {
+    echo "没有镜像 $EVAL_GRMP_IMAGE,先 WL_NAME=$EVAL_WL GRMP_REPLAY_TAG=$EVAL_GRMP_IMAGE env/build.sh grmp-replay-dml" >&2; exit 2; }
+fi
 export EVAL_OG_VERSION=${OG_VERSION:-${EVAL_OG_VERSION:-5.0.3}}
 docker image inspect "$EVAL_IMAGE" >/dev/null 2>&1 || { echo "没有镜像 $EVAL_IMAGE,先 env/build.sh $KIND $VERSION" >&2; exit 2; }
 if [ "$KIND" = runtime ] && grep -qE 'service:[[:space:]]*db([[:space:],}]|$)' "$TD/environment/docker-compose.yaml" 2>/dev/null; then
@@ -98,7 +111,7 @@ done
 "${DC[@]}" exec -T -u root main chmod -R a+rX /oracle
 solve_rc=0
 "${DC[@]}" exec -T "${EXEC_ENV[@]}" main python3 -I /oracle/oracle_run.py /oracle/solve.sh /oracle/answer.md \
-  /oracle/instruction.md /logs/agent/trajectory.json || solve_rc=$?
+  /oracle/instruction.md /logs/agent/trajectory.json ${ORACLE_ARGS[@]+"${ORACLE_ARGS[@]}"} || solve_rc=$?
 
 # 标准解的轨迹留一份到 jobs/oracle/,看脚本实际输出用(jobs/ 不进仓库)
 EVIDENCE_DIR=${EVAL_ORACLE_DIR:-$ROOT/jobs/oracle}
@@ -123,17 +136,22 @@ cp /oracle/tests/quality/*.py "$V/quality/"
 /opt/rk/bin/python -I -c "
 import json
 d = json.load(open(\"/logs/verifier/reward-details.json\"))
-bad = 0
+SKIP = \"标准解模式不判\"   # lib/gsdb_inspect_oracle.py 的 SKIP_MARK:巡检题天生要真实会话的判据,单列成 ○
+bad = skipped = 0
 def walk(n, p):
-    global bad
+    global bad, skipped
     if not isinstance(n, dict): return
     for c in n.get(\"criteria\", []):
-        ok = (c.get(\"value\") or 0) >= 1
+        ok, why = (c.get(\"value\") or 0) >= 1, str(c.get(\"reasoning\") or \"\")
+        skip = ok and SKIP in why
         bad += not ok
-        print((\"  ✓ \" if ok else \"  ✗ \") + p + str(c[\"name\"]) + (\"\" if ok else \"  | \" + str(c.get(\"reasoning\"))[:200]))
+        skipped += skip
+        mark = \"  ○ \" if skip else (\"  ✓ \" if ok else \"  ✗ \")
+        print(mark + p + str(c[\"name\"]) + (\"\" if ok and not skip else \"  | \" + why[:200]))
     for comp in n.get(\"components\", []): walk(comp.get(\"detail\"), p + str(comp[\"name\"]) + \"/\")
 for k, v in d.items(): walk(v, k + \"/\")
-print(\"题目自检:\" + (\"通过(门槛与程序检查全过)\" if bad == 0 else \"有 %d 项没过\" % bad))
+note = \";另有 %d 项含「%s」的部分,见 ○ 行\" % (skipped, SKIP) if skipped else \"\"
+print(\"题目自检:\" + (\"通过(门槛与程序检查全过%s)\" % note if bad == 0 else \"有 %d 项没过%s\" % (bad, note)))
 raise SystemExit(1 if bad else 0)
 "' || verify_rc=$?
 if [ -n "$RECORD_DIR" ]; then

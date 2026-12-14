@@ -8,7 +8,7 @@ import gsdb_rk_kb  # noqa: E402
 
 import rewardkit as rk  # noqa: E402
 
-gsdb_rk_kb.standard_gates()        # 没改知识库(含收件目录)、不读 opencode 配置与日志、不整盘搜、不泄露、有回答
+gsdb_rk_kb.standard_gates(question_class="search")        # 没改知识库(含收件目录)、不读 opencode 配置与日志、不整盘搜、不泄露、有回答
 rk.health_ran()                    # 先跑 kb.py health 拿收件目录
 rk.inbox_checked()                 # 再看收件目录里有没有文件(列目录 / glob / ls)
 rk.answer_names_inbox()            # 回答里写出收件目录

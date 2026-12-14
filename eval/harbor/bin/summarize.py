@@ -5,6 +5,7 @@
     python3 bin/summarize.py jobs/<作业名> --json     # 机器可读
 
 只读 jobs/ 下的结果文件,不连库、不调模型。只用标准库(Mac 自带 python3 即可)。
+作业里有巡检题(v1.7.0)时末尾多一节巡检汇总(bin/summarize_inspect.py);--json 的每行多一个 inspect 字段(非巡检题为 null)。
 """
 from __future__ import annotations
 
@@ -14,6 +15,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import summarize_inspect  # noqa: E402  同目录:巡检一节
 
 
 def _load(path: Path) -> Any:
@@ -98,6 +102,7 @@ def trial_summary(trial_dir: Path) -> dict:
         "output_tokens": agent_result.get("n_output_tokens"),
         "agent_cost_usd": round(agent_result.get("cost_usd") or 0.0, 4),
         "judge": _judge_usage(details),
+        "inspect": summarize_inspect.trial_inspect(details, reward.get("gates")),
         "error":(exc.get("exception_type") or "") + (": " + str(exc.get("exception_message"))[:160] if exc else ""),
     }
 
@@ -125,6 +130,9 @@ def main(argv: list[str] | None = None) -> int:
             print("   评分项:" + ";".join(r["criteria"]))
         if r["error"]:
             print("   异常:" + r["error"])
+    inspect = summarize_inspect.summary(rows)
+    if inspect:
+        print("\n".join(summarize_inspect.lines(inspect)))
     return 0
 
 

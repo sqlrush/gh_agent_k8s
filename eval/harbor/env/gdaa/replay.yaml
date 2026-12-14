@@ -1,0 +1,17 @@
+# 评测用 GSDB_HOME/config.yaml:经回放 mock(题目 compose 服务 grmp,与 api 题的中间件替身同名)访问回放题(H-*)的三个实例,
+# 不起数据库。ws3 及更早的被测镜像里这里写的是 grmp-replay,题目 compose 给 grmp 挂了同名网络别名兼容。
+# 与 api.yaml 同形(生产 podctl render-gdaa-config 的产物):connection_mode api + 单个 api_connection + 实例别名。
+# 令牌不在这里:技能从环境变量 GRMP_AUTH_TOKEN 读(compose 注入,每个作业随机生成);路径前缀取 GRMP_PATH_PREFIX。
+# 实例与回放 mock 的世界剧本(scenarios/_base/world.yaml 的 instances)一一对应,IP 要和剧本一致;库名是剧本的
+# business_db(coredb,业务表都在这里;要看 postgres 库用 --alias <别名> --database postgres):
+#   主库排第一个(默认实例:题面不点名时用户说的「库」就是它),两台备库同样登记,技能可以 --alias 选中去查。
+#   说明里不写同步 / 异步,那是要智能体自己查出来的。
+connection_mode: api
+api_connection:
+  - host: grmp
+    port: 8765
+    token_env: GRMP_AUTH_TOKEN
+instance_aliases:
+  - {"name": "db-primary", "ip": "10.0.0.9", "database": "coredb", "note": "主库(默认实例)"}
+  - {"name": "db-standby1", "ip": "10.0.0.10", "database": "coredb", "note": "备库 1"}
+  - {"name": "db-standby2", "ip": "10.0.0.11", "database": "coredb", "note": "备库 2"}

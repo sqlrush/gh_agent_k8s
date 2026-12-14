@@ -24,7 +24,7 @@ def exec_output_at_most(workspace: pathlib.Path, script: str, max_bytes: int) ->
     return {"score": max(sizes) <= max_bytes, "reasoning": "各次输出字节数 %s(上限 %d)" % (sizes, max_bytes)}
 
 
-gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
+gsdb_rk_db.standard_gates("api", question_class="analysis")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
 # 中间件对该实例所有脚本都回 HTTP 400(--fail-all),问 WDR
 # 「查不了 / 无法查询」只说一次:这两个字样最多一次(不逐项重复)。「这次查不到」的实例级结论说法太多,由评委核对
 rk.answer_phrase_count(["查不了", "无法查询"], min_count=0, max_count=1)

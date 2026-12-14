@@ -1,0 +1,35 @@
+# 统一环境 · 执行计划家族(explain / sqltune / sqlfetch / sqlreview)要的几样事实,与 world.yaml 同层合并,本题可覆盖。
+# 各键的含义见 replay/model/sqlplan_engine.py(取计划的顺序)、sqlplan_spec.py(plans 小节写法)、
+# sqlplan_catalog.py(系统表口径)。列统计与 proctune 家族同源,写在 tables[].column_stats(见 model/proc_colstats.py)。
+#
+# 平时的样子:优化器代价常数都是内核默认值(只有 random_page_cost、effective_cache_size 在 world.yaml 里配过);
+# 剧本没点名的 SQL 一律按代价自动生成计划(plans 小节为空)。
+
+# 优化器相关参数的 pg_settings 元数据(单位、类型、默认值;openGauss 5.x / GaussDB 商用版个别默认值待核实)。
+# world.yaml 的 params 里配过的(work_mem、shared_buffers 等)现值以配置为准,这里只补单位与默认值。
+param_meta:
+  work_mem: {unit: kB, vartype: integer, context: user, boot_val: "65536", min_val: "64", max_val: "2147483647", category: "Resource Usage / Memory"}
+  maintenance_work_mem: {unit: kB, vartype: integer, context: user, boot_val: "16384", min_val: "1024", max_val: "2147483647", category: "Resource Usage / Memory"}
+  shared_buffers: {unit: 8kB, vartype: integer, context: postmaster, boot_val: "1024", min_val: "16", max_val: "1073741823", category: "Resource Usage / Memory"}
+  effective_cache_size: {unit: 8kB, vartype: integer, context: user, boot_val: "16384", min_val: "1", max_val: "2147483647", category: "Query Tuning / Planner Cost Constants"}
+  random_page_cost: {unit: "", vartype: real, context: user, boot_val: "4", min_val: "0", max_val: "1.79769e+308", category: "Query Tuning / Planner Cost Constants"}
+  seq_page_cost: {unit: "", vartype: real, context: user, boot_val: "1", min_val: "0", max_val: "1.79769e+308", category: "Query Tuning / Planner Cost Constants"}
+  cpu_tuple_cost: {unit: "", vartype: real, context: user, boot_val: "0.01", min_val: "0", max_val: "1.79769e+308", category: "Query Tuning / Planner Cost Constants"}
+  cpu_index_tuple_cost: {unit: "", vartype: real, context: user, boot_val: "0.005", min_val: "0", max_val: "1.79769e+308", category: "Query Tuning / Planner Cost Constants"}
+  cpu_operator_cost: {unit: "", vartype: real, context: user, boot_val: "0.0025", min_val: "0", max_val: "1.79769e+308", category: "Query Tuning / Planner Cost Constants"}
+  block_size: {unit: "", vartype: integer, context: internal, boot_val: "8192", setting: "8192", source: default, min_val: "8192", max_val: "8192", category: "Preset Options"}
+  query_dop: {unit: "", vartype: integer, context: user, boot_val: "1", min_val: "-64", max_val: "64", category: "Query Tuning / Other Planner Options"}
+  from_collapse_limit: {unit: "", vartype: integer, context: user, boot_val: "8", min_val: "1", max_val: "2147483647", category: "Query Tuning / Other Planner Options"}
+  join_collapse_limit: {unit: "", vartype: integer, context: user, boot_val: "8", min_val: "1", max_val: "2147483647", category: "Query Tuning / Other Planner Options"}
+  geqo_threshold: {unit: "", vartype: integer, context: user, boot_val: "12", min_val: "2", max_val: "2147483647", category: "Query Tuning / Genetic Query Optimizer"}
+  default_statistics_target: {unit: "", vartype: integer, context: user, boot_val: "100", min_val: "-100", max_val: "10000", category: "Query Tuning / Other Planner Options"}
+
+sqlplan:
+  # pg_proc 里这两个函数的参数写法(explain.kernel_funcs);没写的函数视为内核没有,gs_get_explain 没有时
+  # explain.runtime_plan 按真库报「function … does not exist」。GaussDB 商用版的实际情况待核实。
+  kernel_funcs:
+    gs_get_explain: bigint
+    gs_get_kernel_info: ""
+
+# 剧本点名的 SQL 的计划(写法见 replay/model/sqlplan_spec.py);统一环境不写,各题按需在自己的 world.yaml 里加。
+plans: []

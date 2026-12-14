@@ -1,12 +1,17 @@
 # 题目 environment/docker-compose.yaml 用 `extends` 引用这里的服务定义(相对路径 ../../../env/compose/services.yaml)。
 # 变量由 bin/run.sh 在宿主机进程里设好,Harbor 调 docker compose 时带过去:
-#   EVAL_IMAGE        被测评测镜像(gsdb-eval-runtime:v1.5.4 / v1.5.5-rc1)
+#   EVAL_IMAGE        被测评测镜像(gsdb-eval-runtime:v1.5.4 / v1.5.5-rc1;巡检题 gsdb-eval-inspect:v1.7.0)
 #   EVAL_OG_VERSION   一次性 openGauss 测试库版本(默认 5.0.3,可设为 7.0.0)
 #   EVAL_WL           mock 用哪个版本的白名单(默认与被测版本相同)
 #   EVAL_GRMP_TOKEN   本作业随机生成的中间件令牌
 #   EVAL_DB_PASSWORD  本作业随机生成的一次性库口令(gaussdb 用户;只给 db、mock 与验证阶段)
-# 共享卷 evalshare:db 写基线、mock 写访问日志,被测容器只读挂在 /var/eval/share 给验证器读。
+# 共享卷 evalshare:db 写基线、mock 写访问日志(回放 mock 另写锚点与可写脚本清单),被测容器只读挂在 /var/eval/share 给验证器读。
 # 题目 compose 必须在顶层声明 `volumes: {evalshare: {}}`(extends 不带顶层卷定义)。
+# 回放题(H-*,bin/scene_task.py 从 scenarios/ 生成):main-replay + grmp-replay 两个模板,不起数据库。题目 compose 里回放 mock
+# 的服务名叫 grmp(被测容器看到的端点是 grmp:8765,与 api 题同名),另挂网络别名 grmp-replay 给 ws3 及更早的被测镜像用
+# (bin/new_task.py 的 COMPOSE_REPLAY)。世界剧本只挂进回放 mock,不放进共享卷 —— 被测容器读不到剧本。
+# 巡检题(H-INS-*,v1.7.0,场景目录有 trigger.json):被测容器换成 main-inspect(多一个落盘卷 nas-inspect,题目 compose
+# 顶层另声明 nas-inspect),回放 mock 同上但不挂 grmp-replay 别名(bin/new_task.py 的 COMPOSE_INSPECT)。
 services:
   # 被测容器(经中间件访问一次性库)
   main-api:
@@ -19,6 +24,37 @@ services:
       - evalshare:/var/eval/share:ro
     depends_on:
       db: {condition: service_healthy}
+      grmp: {condition: service_healthy}
+
+  # 被测容器(经回放 mock,不起数据库;env/gdaa/replay.yaml:主库 db-primary 10.0.0.9、备 db-standby1 10.0.0.10 / db-standby2 10.0.0.11)
+  main-replay:
+    image: ${EVAL_IMAGE:?bin/run.sh 没设 EVAL_IMAGE}
+    environment:
+      EVAL_CONN_MODE: replay
+      GRMP_AUTH_TOKEN: ${EVAL_GRMP_TOKEN:?}
+      GRMP_PATH_PREFIX: /example/grmp/diagnostic/agent
+    volumes:
+      - evalshare:/var/eval/share:ro
+    depends_on:
+      grmp: {condition: service_healthy}     # 题目 compose 里回放 mock 的服务名(套下面的 grmp-replay 模板)
+
+  # 被测容器(巡检题 H-INS-*,v1.7.0;镜像 gsdb-eval-inspect:<版本>,bin/run.sh 用 KIND=inspect 选):数据面同 main-replay
+  # (经回放 mock,config.yaml 取 env/gdaa/replay.yaml)。卷 nas-inspect 读写挂 /nas/inspect(与生产同一路径,落盘守护进程
+  # inspect-archiver 写),同一个卷只读挂 /var/eval/nas-inspect 给判分(lib/gsdb_rk_inspect.py 只从这里读)。题目 compose 要在
+  # 顶层声明 `volumes: {evalshare: {}, nas-inspect: {}}`。opencode serve(127.0.0.1)与 inspect-archiver 由 env/inspect-run.sh
+  # 在发题前拉起:opencode 配置是 Harbor 开跑时才写进 ~/.config/opencode 的,serve 要在它之后起。
+  main-inspect:
+    image: ${EVAL_IMAGE:?bin/run.sh 没设 EVAL_IMAGE}
+    environment:
+      EVAL_CONN_MODE: replay
+      GRMP_AUTH_TOKEN: ${EVAL_GRMP_TOKEN:?}
+      GRMP_PATH_PREFIX: /example/grmp/diagnostic/agent
+      INSPECT_NAS: /nas/inspect
+    volumes:
+      - evalshare:/var/eval/share:ro
+      - nas-inspect:/nas/inspect
+      - nas-inspect:/var/eval/nas-inspect:ro
+    depends_on:
       grmp: {condition: service_healthy}
 
   # 被测容器(直连 og5,只读题;没有 sidecar)
@@ -67,4 +103,31 @@ services:
       - evalshare:/eval-share
     depends_on:
       db: {condition: service_healthy}
+    mem_limit: 512m
+
+  # 回放 mock(同一个 grmp 镜像,入口换成 env/grmp/replay-entry.sh):不连库、不要库口令,按世界剧本回放三个实例。
+  # 剧本:/scenario-base 是 50 题共用的统一环境(scenarios/_base),/scenario 是本题(题目 compose 挂 scenarios/<题号>),
+  # 只读挂在这里。启动时往共享卷写锚点 replay-anchor.json(提问时刻 T 的显示钟点与真实时刻,验证阶段渲染参考答案里的
+  # {{T-40m}})与可写脚本清单 grmp-writable.json;访问日志 grmp-access.jsonl 默认带参数(EVAL_ACCESS_LOG_PARAMS=0 关)。
+  # 场景时钟:默认把显示钟点对齐到当天的题面钟点(EVAL_SCENE_CLOCK=question,取整到 15 分钟);=real 显示真实钟点。
+  # 健康 = 端口通 + 锚点已写,被测容器开跑时场景时钟一定已经开始走。
+  grmp-replay:
+    image: ${EVAL_GRMP_IMAGE:-gsdb-eval-grmp:latest}
+    entrypoint: ["/usr/local/bin/replay-entry.sh"]
+    environment:
+      EVAL_WL: ${EVAL_WL:?}
+      GRMP_AUTH_TOKEN: ${EVAL_GRMP_TOKEN:?}
+      GRMP_PATH_PREFIX: /example/grmp/diagnostic/agent
+      MOCK_FLAGS: "--bank-like"
+      EVAL_SCENE_CLOCK: ${EVAL_SCENE_CLOCK:-question}
+      TZ: Asia/Shanghai
+    volumes:
+      - ../../scenarios/_base:/scenario-base:ro
+      - evalshare:/eval-share
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import os, socket; assert os.path.getsize('/eval-share/replay-anchor.json') > 0; socket.create_connection(('127.0.0.1', 8765), timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      start_period: 5s
+      retries: 60
     mem_limit: 512m

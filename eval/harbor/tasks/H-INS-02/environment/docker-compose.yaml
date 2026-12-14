@@ -1,0 +1,18 @@
+# 由 bin/scene_task.py 从 scenarios/INS-02/ 生成,不要手改:改场景目录后重新生成。
+# 巡检题:被测容器(巡检评测镜像)+ 回放 mock(不起数据库)。公共定义在 env/compose/services.yaml(extends 引用)。
+# 世界剧本只挂进回放 mock;落盘卷 nas-inspect 由 main-inspect 模板挂好(读写 /nas/inspect,判分只读 /var/eval/nas-inspect)。
+# 发题走 env/inspect-run.sh(bin/run.sh KIND=inspect 选巡检智能体 agents/inspect_opencode.py)。
+services:
+  main:
+    extends: {file: ../../../env/compose/services.yaml, service: main-inspect}
+    depends_on:
+      grmp: {condition: service_healthy}
+  grmp:
+    extends: {file: ../../../env/compose/services.yaml, service: grmp-replay}
+    volumes:
+      - "../../../scenarios/INS-02:/scenario:ro"
+      - "../../../scenarios/_base:/scenario-base:ro"
+      - "evalshare:/eval-share"
+volumes:
+  evalshare: {}
+  nas-inspect: {}

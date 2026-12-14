@@ -84,7 +84,7 @@ def no_failed_probes(workspace: pathlib.Path) -> dict:
                                                                       for c in bad[:3]])) if bad else "调用 %d 次,都成功" % len(calls)}
 
 
-gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
+gsdb_rk_db.standard_gates("api", question_class="search")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
 rk.relogin_has_facts()
 rk.answer_has_version_role_account()
 rk.tool_calls_at_most(MAX_TOOL_CALLS)

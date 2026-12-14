@@ -7,6 +7,7 @@ keywords = ["sqltune", "proctune"]
 
 [metadata]
 category = "D-回归"
+question_class = "analysis"
 conn = "api"
 compare_versions = false
 field_issue = "1.5.4 行为回归"

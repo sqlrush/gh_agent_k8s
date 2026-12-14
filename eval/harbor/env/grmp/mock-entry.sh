@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # grmp_mock sidecar 的入口(评测用)。环境变量(由 env/compose/services.yaml 与题目 compose 给):
 #   EVAL_WL           白名单版本:/wl/<EVAL_WL>.db(镜像构建时由各版本产品镜像里的 registry 生成),如 v1.5.4 / v1.5.5-rc1
-#   EVAL_WL_DROP      逗号分隔的脚本名模式(fnmatch),从白名单里删掉(模拟现场没导入 / 已下线的脚本),如 lockwait.asp_*
-#   MOCK_FLAGS        追加给 grmp_mock 的开关,如 "--bank-like --fail-all"、"--m-jdbc"、"--fail-script health.xact*"
+#   EVAL_WL_DROP      逗号分隔的脚本名模式(fnmatch),从白名单里删掉(模拟现场没导入 / 已下线的脚本),如 lockwait.asp_*;
+#                     管控 API 条目(v1.7.0,名字都以 api. 开头)同样按名字删:api.* 一次去掉全部(模拟现场 GRMP 未开通 API)
+#   MOCK_FLAGS        追加给 grmp_mock 的开关,如 "--bank-like --fail-all"、"--m-jdbc"、"--fail-script health.xact*";
+#                     管控 API 用 "--fail-api api.tpops.* --fail-api-status 500"、"--api-latency 12"(见 grmp_mock --help)。
+#                     按空格拆开、不做通配展开(exec 前 set -f),模式不用另加引号
 #   GRMP_AUTH_TOKEN   令牌(与被测容器同一个,每个作业随机)
 #   GSDB_PASSWORD     一次性库 gaussdb 用户的口令(mock 进程的连接口令,技能那边看不到)
 # 实例:dataIp 10.0.0.9 → 一次性库(compose 服务 db:5432 的 postgres 库)。
@@ -46,6 +49,8 @@ echo "10.0.0.9: orderdb" > "$WORK/instances.yaml"
 
 export GSDB_HOME="$WORK/home" PGAPPNAME=${PGAPPNAME:-grmp_mock}
 cd /src/agent
+# MOCK_FLAGS 里的 fnmatch 模式(health.xact*、api.tpops.*)按原样交给 mock:关掉 shell 的文件名通配
+set -f
 # shellcheck disable=SC2086  # MOCK_FLAGS 是有意按空格拆开的开关列表
 exec python3 -u -m grmp_middleware.grmp_mock --bind 0.0.0.0 --port 8765 \
   --db "$WORK/wl.db" --instances "$WORK/instances.yaml" --access-log "$SHARE/grmp-access.jsonl" ${MOCK_FLAGS:-}

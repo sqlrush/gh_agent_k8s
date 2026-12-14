@@ -7,6 +7,7 @@ keywords = ["noise", "gaussdb-memanalyze"]
 
 [metadata]
 category = "A-降噪"
+question_class = "analysis"
 conn = "api"
 compare_versions = true
 field_issue = "N6 + 现场问题 5/6:可观测性开关不作处置"

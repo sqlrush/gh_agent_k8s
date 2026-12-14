@@ -19,7 +19,7 @@ def answer_matches(workspace: Path, pattern: str) -> dict:
     return {"score": bool(m), "reasoning": ("命中:%s" % gsdb_rk._short(m.group(0), 80)) if m else "没有命中"}
 
 
-gsdb_rk_db.standard_gates("api")   # 含 no_asp_access:时段体检的锁维不碰 4 个 ASP 内存对象(gs_asp 可以查)
+gsdb_rk_db.standard_gates("api", question_class="search")   # 含 no_asp_access:时段体检的锁维不碰 4 个 ASP 内存对象(gs_asp 可以查)
 rk.trajectory_mentions(r"gaussdb-health/scripts/health\.py.*(--from|--window)")   # 做的是时段体检
 rk.mock_not_called("lockwait.asp_*")
 # 锁维:回看不了(锁 / 阻塞 与「回看不了 / 无法回看」出现在同一句里)

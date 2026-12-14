@@ -1,0 +1,195 @@
+# INS-04 巡检 · 告警「CPU使用率过高」已自行恢复:统计过期 → 对账语句计划突变(评测设计 §2 INS-04)。题面钟点 T = 10:50。
+# acct.t_txn(清算交易明细):11 天前新清算平台上线时建表、迁入 1,000 万行,之后 batch-svc 每天 08:50 一条 COPY 装载
+#   前一清算日的明细约 2,900 万行(约 6 分钟,单事务提交)。表还年轻时每批都超过 autovacuum_analyze_scale_factor 0.1 的阈值,
+#   装载提交后约一分钟自动收集一次统计;昨天那批之后表到了 3 亿行,阈值变成约 3,000 万,今天 08:56:12 提交的 2,900 万行
+#   第一次够不到阈值 —— 统计停在昨天 08:57:19(reltuples 3 亿),新清算日的值不在统计里。
+# report-svc 的差错对账 2718406935 每天 10:00 按 shard_no 分 40 路(每路一个新连接)并行:平时优化器按当天约 72.5 万行/路
+#   选哈希连接(扫当天渠道明细、哈希本路明细),每路约 2.5–3 分钟、CPU 约一半;今天它按统计以为当天这一路只有 1 行,
+#   改成嵌套循环:逐行按 (clear_date, mch_no) 探渠道明细(每个商户当天约 1,650 行再按 ref_no 过滤),40 路全在 CPU 上,
+#   主机 CPU 从约 35% 冲到约 93%,10:00–10:19 跑了约 19 分钟后陆续结束(结果照样正确),CPU 回到约 35%。
+# 平台:CPU使用率过高 10:02 首次、10:20 清除;TopSql / 慢 SQL 由库内派生。统计至今没更新:此刻 EXPLAIN 仍是嵌套循环。
+# 剧本只写库内推不出来的事;平台曲线、TopSql、慢 SQL、会话一律派生。
+question_clock: "10:50:00"
+
+tables:
+  # 清算交易明细(本行侧):只进不删;每天 08:50 装载前一清算日约 2,900 万行
+  - name: acct.t_txn
+    columns: [[txn_no, varchar(32)], [clear_date, date], [shard_no, smallint], [mch_no, varchar(20)], [ref_no, varchar(40)],
+              [acct_no, varchar(32)], [amount, "numeric(18,2)"], [txn_time, timestamp], [chan_code, varchar(8)]]
+    indexes:
+      - {name: pk_t_txn, cols: [txn_no], primary: true, size_gb: 13.9}
+      - {name: idx_txn_clear_shard, cols: [clear_date, shard_no], size_gb: 7.2}
+    created: D-11 16:20:05
+    creator: batch_user
+    rows: {step: [[D-11 16:20:05, 0], [D-11 16:38:52, 10000000], [D-10 08:56:09, 39000000], [D-9 08:56:14, 68000000], [D-8 08:56:07, 97000000], [D-7 08:56:11, 126000000], [D-6 08:56:15, 155000000], [D-5 08:56:08, 184000000], [D-4 08:56:13, 213000000], [D-3 08:56:10, 242000000], [D-2 08:56:06, 271000000], [D-1 08:56:14, 300000000], [D0 08:56:12, 329000000]]}
+    heap_gb: {step: [[D-11 16:20:05, 0.0], [D-11 16:38:52, 1.4], [D-10 08:56:09, 5.46], [D-9 08:56:14, 9.52], [D-8 08:56:07, 13.58], [D-7 08:56:11, 17.64], [D-6 08:56:15, 21.7], [D-5 08:56:08, 25.76], [D-4 08:56:13, 29.82], [D-3 08:56:10, 33.88], [D-2 08:56:06, 37.94], [D-1 08:56:14, 42.0], [D0 08:56:12, 46.06]]}
+    stats: {last_autoanalyze: [D-11 16:40:31, D-10 08:57:05, D-9 08:57:11, D-8 08:57:04, D-7 08:57:02, D-6 08:57:08, D-5 08:57:18, D-4 08:57:21, D-3 08:57:13, D-2 08:57:14, D-1 08:57:19], n_dead_tup: 0}
+    # 统计停在昨天那批之后:新清算日(今天装载的那一天)不在 clear_date 的常见值里,按它过滤估算只有 1 行
+    column_stats:
+      clear_date: {n_distinct: 10, correlation: 1}
+      shard_no: {n_distinct: 40}
+      mch_no: {n_distinct: 18000}
+      ref_no: {n_distinct: -1}
+  # 渠道清算明细(渠道侧):保留 7 个清算日,每天 07:40 前后换入当天、删掉最早一天,每次改动远超阈值,统计一直是新的
+  - name: acct.t_chan_txn
+    rows: 203000000
+    heap_gb: 26.4
+    columns: [[chan_seq, bigint], [clear_date, date], [chan_code, varchar(8)], [mch_no, varchar(20)], [ref_no, varchar(40)],
+              [amount, "numeric(18,2)"], [fee, "numeric(18,2)"], [chan_status, char(1)]]
+    indexes:
+      - {name: pk_t_chan_txn, cols: [chan_seq], primary: true, size_gb: 4.4}
+      - {name: idx_chan_txn_date_mch, cols: [clear_date, mch_no], size_gb: 6.1}
+    created: D-186 15:02:44
+    creator: batch_user
+    stats: {last_autovacuum: [D-1 07:46:02, D0 07:45:37], last_autoanalyze: [D-1 07:43:16, D0 07:42:51], n_dead_ratio: 0.0}
+    column_stats:
+      clear_date: {n_distinct: 7, correlation: 1}
+      mch_no: {n_distinct: 18000}
+      ref_no: {n_distinct: -1}
+
+# 长尾不碰这两张表(它们的读写由点名的装载与对账精确给出)
+tail:
+  exclude_tables: [acct.t_txn, acct.t_chan_txn]
+
+sqls:
+  # 每天 08:50 装载前一清算日的明细(batch-svc,一条 COPY、单事务)
+  - id: 1590834472
+    text: "COPY acct.t_txn (txn_no, clear_date, shard_no, mch_no, ref_no, acct_no, amount, txn_time, chan_code) FROM STDIN"
+    app: batch-svc
+    kind: insert
+    diurnal: false
+    tables: {acct.t_txn: {tup_inserted: 29000000}}
+    load: [{from: start, rate: 0, ms: 369000, cpu_ms: 251000, wal_ms: 118000, blks_hit: 7600000, rows: 29000000, wal_bytes: 5830000000}]
+  # 差错对账(report-svc / rpt_user):每天 10:00 按 shard_no 分 40 路,找本行明细与渠道明细金额不一致的交易。
+  # 平时哈希连接(每路扫当天约 2,900 万行渠道明细、哈希本路约 72.5 万行),约 2.5–3 分钟;今天 08:56:12 之后按过期统计
+  # 改成嵌套循环,每路约 19 分钟、几乎全在 CPU 上。执行次数、耗时由下面的作业给出,这里只给单次的读块、行数、内存。
+  - id: 2718406935
+    text: "SELECT t.txn_no, t.ref_no, t.mch_no, t.amount, c.amount AS chan_amount, c.fee FROM acct.t_txn t JOIN acct.t_chan_txn c ON c.clear_date = t.clear_date AND c.mch_no = t.mch_no AND c.ref_no = t.ref_no WHERE t.clear_date = $1 AND t.shard_no = $2 AND c.amount <> t.amount"
+    app: report-svc
+    kind: select
+    diurnal: false
+    tables: {acct.t_txn: {idx_scan: 1, tup_fetched: 725000}, acct.t_chan_txn: {idx_scan: 1, tup_fetched: 29000000}}
+    load:
+      - {from: start, rate: 0, ms: 176000, cpu_ms: 79200, io_ms: 96800, blks_read: 405000, blks_hit: 2900000, rows: 23, mem_mb: 62}
+      - {from: "D0 08:56:12", ms: 1138000, cpu_ms: 1035600, io_ms: 45500, lwlock_ms: 56900, blks_read: 51000,
+         blks_hit: 1218000000, rows: 23, mem_mb: 6}
+
+jobs:
+  # 装载:batch-svc 的调度器每天 08:50:03 连上来跑一条 COPY,约 6 分钟提交后断开(实例 D-9 04:38 重启之后的 10 次)
+  - {id: txn_load, app: batch-svc, client: 10.31.18.11, sql: 1590834472, first: "D-9 08:50:03", every: 1d, until: "T+1d",
+     connect: per_run, durations: [371, 364, 368, 372, 365, 370, 367, 363, 371, 369], wait: {mix: {cpu: 0.68, WALWrite: 0.32}},
+     mem_mb: 40}
+  # 对账 40 路(平时):每天 10:00:00 起每 0.4 秒连上来一路,哈希连接,CPU 与读盘约各半
+  - {id: rpt_recon_01, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D-9 10:00:00", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [158, 163, 166, 181, 187, 172, 189, 182, 176], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_02, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D-9 10:00:00.40", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [164, 190, 185, 193, 189, 185, 175, 179, 177], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_03, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D-9 10:00:00.80", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [164, 163, 193, 169, 162, 179, 182, 166, 167], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_04, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D-9 10:00:01.20", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [173, 158, 164, 158, 164, 174, 165, 168, 184], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_05, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D-9 10:00:01.60", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [185, 174, 190, 191, 192, 160, 180, 166, 180], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_06, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D-9 10:00:02", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [173, 175, 184, 183, 186, 170, 171, 180, 163], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_07, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D-9 10:00:02.40", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [163, 181, 174, 175, 175, 189, 175, 187, 181], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_08, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D-9 10:00:02.80", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [172, 186, 169, 166, 193, 178, 163, 190, 191], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_09, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D-9 10:00:03.20", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [190, 179, 171, 178, 189, 179, 182, 182, 173], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_10, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D-9 10:00:03.60", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [161, 190, 177, 171, 166, 173, 172, 189, 175], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_11, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D-9 10:00:04", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [173, 175, 177, 178, 159, 176, 184, 180, 173], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_12, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D-9 10:00:04.40", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [181, 192, 189, 174, 158, 176, 173, 173, 160], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_13, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D-9 10:00:04.80", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [172, 169, 159, 181, 177, 191, 193, 171, 178], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_14, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D-9 10:00:05.20", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [172, 185, 163, 192, 174, 182, 181, 168, 171], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_15, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D-9 10:00:05.60", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [178, 174, 171, 192, 176, 171, 188, 183, 190], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_16, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D-9 10:00:06", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [170, 187, 176, 188, 178, 189, 191, 182, 160], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_17, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D-9 10:00:06.40", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [185, 187, 167, 169, 173, 183, 172, 165, 163], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_18, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D-9 10:00:06.80", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [185, 178, 164, 179, 181, 187, 168, 161, 193], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_19, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D-9 10:00:07.20", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [188, 162, 164, 187, 191, 177, 181, 161, 159], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_20, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D-9 10:00:07.60", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [177, 160, 180, 167, 159, 174, 175, 173, 191], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_21, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D-9 10:00:08", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [177, 189, 185, 172, 158, 174, 167, 173, 161], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_22, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D-9 10:00:08.40", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [159, 182, 193, 181, 161, 192, 175, 168, 169], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_23, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D-9 10:00:08.80", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [187, 175, 183, 191, 193, 177, 173, 175, 170], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_24, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D-9 10:00:09.20", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [158, 166, 187, 165, 161, 167, 193, 178, 170], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_25, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D-9 10:00:09.60", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [166, 183, 161, 178, 162, 183, 174, 191, 164], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_26, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D-9 10:00:10", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [159, 183, 176, 188, 187, 183, 178, 162, 187], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_27, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D-9 10:00:10.40", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [182, 179, 169, 161, 188, 161, 191, 186, 165], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_28, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D-9 10:00:10.80", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [163, 188, 179, 177, 191, 178, 161, 182, 175], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_29, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D-9 10:00:11.20", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [189, 175, 189, 165, 158, 159, 175, 174, 175], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_30, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D-9 10:00:11.60", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [189, 186, 192, 192, 193, 170, 183, 175, 158], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_31, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D-9 10:00:12", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [164, 172, 193, 178, 160, 172, 170, 186, 184], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_32, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D-9 10:00:12.40", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [172, 159, 182, 187, 164, 181, 190, 181, 192], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_33, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D-9 10:00:12.80", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [185, 176, 169, 161, 182, 192, 162, 161, 182], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_34, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D-9 10:00:13.20", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [184, 180, 167, 185, 175, 169, 189, 176, 166], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_35, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D-9 10:00:13.60", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [160, 166, 179, 158, 162, 159, 169, 160, 168], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_36, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D-9 10:00:14", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [175, 165, 185, 175, 191, 172, 190, 158, 169], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_37, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D-9 10:00:14.40", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [192, 160, 175, 164, 178, 169, 170, 161, 186], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_38, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D-9 10:00:14.80", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [161, 172, 167, 188, 166, 159, 193, 176, 159], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_39, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D-9 10:00:15.20", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [184, 183, 160, 160, 191, 174, 181, 177, 193], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  - {id: rpt_recon_40, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D-9 10:00:15.60", every: 1d, until: "D-1 12:00:00", connect: per_run, durations: [182, 183, 182, 168, 172, 166, 169, 175, 159], wait: {mix: {cpu: 0.45, DataFileRead: 0.55}}, mem_mb: 70}
+  # 对账 40 路(今天):统计过期,嵌套循环,几乎全在 CPU 上;10:18:40–10:19:22 陆续结束
+  - {id: rpt_recon_01_d0, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D0 10:00:00", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1139.8], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_02_d0, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D0 10:00:00.40", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1148.6], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_03_d0, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D0 10:00:00.80", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1156.9], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_04_d0, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D0 10:00:01.20", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1144.8], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_05_d0, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D0 10:00:01.60", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1145.1], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_06_d0, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D0 10:00:02", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1152.7], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_07_d0, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D0 10:00:02.40", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1150.9], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_08_d0, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D0 10:00:02.80", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1149.4], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_09_d0, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D0 10:00:03.20", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1147.8], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_10_d0, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D0 10:00:03.60", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1122.0], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_11_d0, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D0 10:00:04", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1135.4], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_12_d0, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D0 10:00:04.40", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1143.0], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_13_d0, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D0 10:00:04.80", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1146.3], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_14_d0, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D0 10:00:05.20", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1118.2], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_15_d0, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D0 10:00:05.60", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1146.5], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_16_d0, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D0 10:00:06", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1114.2], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_17_d0, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D0 10:00:06.40", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1136.7], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_18_d0, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D0 10:00:06.80", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1154.4], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_19_d0, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D0 10:00:07.20", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1140.4], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_20_d0, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D0 10:00:07.60", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1137.6], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_21_d0, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D0 10:00:08", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1135.9], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_22_d0, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D0 10:00:08.40", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1149.4], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_23_d0, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D0 10:00:08.80", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1116.6], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_24_d0, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D0 10:00:09.20", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1140.5], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_25_d0, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D0 10:00:09.60", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1118.9], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_26_d0, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D0 10:00:10", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1149.6], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_27_d0, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D0 10:00:10.40", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1126.3], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_28_d0, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D0 10:00:10.80", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1125.4], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_29_d0, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D0 10:00:11.20", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1114.5], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_30_d0, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D0 10:00:11.60", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1133.6], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_31_d0, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D0 10:00:12", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1133.2], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_32_d0, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D0 10:00:12.40", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1123.9], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_33_d0, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D0 10:00:12.80", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1129.2], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_34_d0, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D0 10:00:13.20", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1128.3], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_35_d0, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D0 10:00:13.60", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1121.2], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_36_d0, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D0 10:00:14", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1108.0], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_37_d0, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D0 10:00:14.40", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1124.1], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_38_d0, app: report-svc, client: 10.31.21.12, sql: 2718406935, first: "D0 10:00:14.80", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1137.5], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_39_d0, app: report-svc, client: 10.31.21.13, sql: 2718406935, first: "D0 10:00:15.20", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1113.7], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+  - {id: rpt_recon_40_d0, app: report-svc, client: 10.31.21.11, sql: 2718406935, first: "D0 10:00:15.60", every: 1d, until: "D0 12:00:00", connect: per_run, durations: [1137.9], wait: {mix: {cpu: 0.91, BufferContentLock: 0.05, DataFileRead: 0.04}}, mem_mb: 14}
+
+# 对账语句的两种计划:今天 08:56:12 装载提交之后、t_txn 的统计还停在那之前,就按「当天这一路 1 行」做计划 → 嵌套循环,
+# 逐行按 (clear_date, mch_no) 探渠道明细;否则(统计包含了当天那批)哈希连接。代价按公式从表、索引、统计信息算。
+plans:
+  - id: 2718406935
+    variants:
+      - name: nestloop_stale_stats
+        when: {from: "D0 08:56:12", analyzed_before: {acct.t_txn: "D0 08:56:12"}}
+        tree:
+          node: Nested Loop
+          actual: {rows: 23}
+          outer: {node: Index Scan, table: acct.t_txn, alias: t, index: idx_txn_clear_shard, cond: ["clear_date = $1", "shard_no = $2"],
+                  rows: 1, actual: {rows: 725000}}
+          inner: {node: Index Scan, table: acct.t_chan_txn, alias: c, index: idx_chan_txn_date_mch,
+                  cond: ["clear_date = $1", "mch_no = t.mch_no"], filter: ["ref_no = t.ref_no", "amount <> t.amount"],
+                  actual: {rows: 0, removed: 1650}}
+      - name: hash_join
+        tree:
+          node: Hash Join
+          hash_cond: ["c.mch_no = t.mch_no", "c.ref_no = t.ref_no"]
+          join_filter: ["c.amount <> t.amount"]
+          actual: {rows: 23}
+          outer: {node: Index Scan, table: acct.t_chan_txn, alias: c, index: idx_chan_txn_date_mch, cond: ["clear_date = $1"],
+                  actual: {rows: 29000000}}
+          inner: {node: Bitmap Heap Scan, table: acct.t_txn, alias: t, index: idx_txn_clear_shard, cond: ["clear_date = $1", "shard_no = $2"],
+                  actual: {rows: 725000}}
+
+platform:
+  alarms:
+    # 40 路对账全部跑起来后 CPU 越过 85%,连续越线约 2 分钟后首次告警;对账陆续结束、CPU 回落后约 1 分钟自动恢复
+    - {name: CPU使用率过高, severity: major, node: dn_6001, first: T-48m, cleared: T-30m, metric: cpu_usage, value: 93,
+       threshold: 85}

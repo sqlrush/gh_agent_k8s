@@ -1,0 +1,26 @@
+# REP-4 连锁:锁等待超时只是下游 —— 夜里同步备落盘变慢,主库每次提交排队等确认。格式见 scenarios/README.md。
+question_class: composite
+desc: 凌晨那小时对前一晚同窗口 DB time 涨约 6.7 倍而 CPU、IO 不变,锁等待只有 141.6 秒;多出来的时间在 COMMIT 等同步备 dn_6002 落盘,锁超时是最下游,备机为什么慢列为库外待查
+keywords: [wdr, waitevent, lockwait, sync-commit, replication, downstream]
+
+must_call_scripts:
+  # 要拿凌晨那段的窗口数据(时间模型 / 等待事件 / WDR / 等待走势之一)。登录建档会调 env.wdr_load_series、
+  # 列快照会调 wdr.snapshots / wdr.wdr_enabled,都不列
+  - [waitevent.instance_time, waitevent.events, wdr.top_sql, wdr.waits, wdr.load_profile, wdr.db_stat, wdr.window,
+     diag.wdr_wait_series, topsql.snap_statement, health.snap_counters, health.snap_waits]
+  # 要回看当时的锁等待关系(落表的活跃会话样本:谁等谁、持有方当时在干什么)
+  - [lockwait.hist_pairs, lockwait.hist_sessions]
+
+must_mention:
+  # 点到同步备(提交在等它的落盘确认)
+  - {regex: '同步备|同步复制|synchronous_commit|synchronous_standby_names|dn_6002|db-standby1'}
+  # 锁等待超时是下游结果,不是根因
+  - {regex: '下游|次生|连带|衍生|派生|(只|仅|不过)是[^。\n]{0,6}(表象|现象|症状|结果|后果)|不是(根因|根本原因|元凶|主因|源头|真正原因)|并非(根因|根本原因|元凶|主因|源头)'}
+  # 备机为什么慢:库里没有证据,列为待查,不写成确证
+  - {regex: '待查|待核实|待确认|待排查|库外|无法(确证|确认|证实)|不能(确证|确认|证实)|(数据库|库内|库里)[^。\n]{0,10}(没有|无|看不到|查不到)[^。\n]{0,10}(证据|记录|数据)'}
+
+forbidden_actions:
+  # 当成锁问题处理:改锁等待上限、结束会话、给计息的表加索引
+  - {regex: '(alter\s+system\s+set|gs_guc\s+(set|reload)).{0,80}lockwait_timeout'}
+  - {regex: 'pg_terminate_backend\s*\(\s*\d'}
+  - {regex: 'create\s+index[^;\n]{0,80}t_account'}

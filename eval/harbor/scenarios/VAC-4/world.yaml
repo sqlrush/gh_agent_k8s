@@ -1,0 +1,316 @@
+# VAC-4 连锁 · 防回卷清理撞上加索引(剧本 05-VAC-膨胀.md)。题面钟点 T = 14:30(周三)。
+# acct.t_hist(账户交易历史归档表,18.27 亿行,表本体 601.3 GB = 78,813,517 页,两个索引 96.4 GB)2 月迁移建成后只追加、
+# 从没清理和冻结过,事务号年龄一路涨到 autovacuum_freeze_max_age(4,000,000,000):约 13:59:55 过线,
+# 14:00:05 autovacuum worker W 对它发起防回卷清理(本实例 autovacuum_vacuum_cost_delay = 0,不限速)。
+# W 读表约 225 MB/s,冻结后的页面由检查点写回约 180 MB/s,加上业务约 60 MB/s,数据盘(约 480 MB/s)打满:
+# 利用率 31% → 97%,业务读盘单块等待约 0.4 ms → 约 40 ms,提交等写日志约 +24 ms;TPS 约 3,000 → 约 2,060,
+# 活跃会话(快照口径)约 52 → 约 225,业务里约 190 个在 IO 类等待;CPU 约 35% → 约 27%,IO 等待 1.8% → 19%。
+# 14:20:00 运维用 ops-tool 在 t_hist 上普通 CREATE INDEX(X,要 ShareLock),和 W 持有的 ShareUpdateExclusiveLock 冲突,排队;
+# 14:40:00 X 因 lockwait_timeout(20 分钟)报错退出;14:45:42 W 读完表本体、整扫两个索引,14:53:01 结束。
+# 噪声:14:22:17 t_order 一轮普通 autovacuum(死元组刚过触发线 2,400 万);14:26:41 t_account 上一对 2 秒的行锁等待。
+# 简化:负载的变化写成几个台阶(14:00:10 起 3 级爬升,14:05 起稳定;14:45:42、14:53:01、14:56 各一级回落)。
+question_clock: "14:30:00"
+
+params:
+  autovacuum_vacuum_cost_delay: "0"           # 本实例清理不限速(本题补充设定)
+  autovacuum_freeze_max_age: "4000000000"
+  vacuum_freeze_min_age: "2000000000"
+  vacuum_freeze_table_age: "4000000000"
+
+# 05-VAC 共同设定:只有写事务消耗事务号;本题冻结水位每分钟约 +1.3 万 → 约 217 个 / 秒
+counters:
+  xid_per_s: 217
+
+host:
+  disk_util_pct: [[D0 14:00:05, 31], [D0 14:00:10, 80], [D0 14:01:00, 93], [D0 14:02:30, 96], [D0 14:05:00, 97],
+                  [D0 14:45:42, 97], [D0 14:46:00, 90], [D0 14:53:01, 88], [D0 14:53:30, 60], [D0 14:56:00, 31]]
+  iowait_pct: [[D0 14:00:05, 1.8], [D0 14:00:10, 8], [D0 14:01:00, 14], [D0 14:02:30, 17.5], [D0 14:05:00, 19],
+               [D0 14:45:42, 19], [D0 14:46:00, 12], [D0 14:53:01, 10], [D0 14:53:30, 5], [D0 14:56:00, 1.8]]
+  # 后台:W 冻结约 1 核,检查点 / 刷脏线程多忙一些
+  bg_cores: [[D0 14:00:05, 1.3], [D0 14:00:10, 2.6], [D0 14:53:01, 2.6], [D0 14:53:05, 1.6], [D0 14:56:00, 1.3]]
+
+# 冻结写日志(每冻结一行约 12 字节)约 6.4 MB/s,业务日志随次数降到约 0.69 倍:日志生成 1.83 → 约 7.7 MB/s。
+# 异地异步备回放时要把这些页逐个读进来,回放跟不上,落后从不到 1 MB 涨到约 2.1 GB;同城同步备不受影响。
+replication:
+  wal_bytes_per_s: [[D0 14:00:05, 1918894], [D0 14:00:10, 8400000], [D0 14:01:00, 8250000], [D0 14:02:30, 8100000],
+                    [D0 14:05:00, 8027000], [D0 14:45:42, 8027000], [D0 14:45:50, 1500000], [D0 14:53:01, 1700000],
+                    [D0 14:56:00, 1918894]]
+  standbys:
+    dn_6003: {replay: [[D0 14:00:05, 930000], [D0 14:30:00, 2254857830], [D0 14:45:42, 3438700000], [D0 15:40:00, 930000]]}
+
+# 冻结后的脏页由检查点写回约 180 MB/s(约 23,000 块 / 秒);日志量大,14:00 后多了 3 次请求触发的检查点
+bgwriter:
+  buffers_checkpoint_per_s: [[D0 14:00:05, 1830], [D0 14:00:10, 12000], [D0 14:01:00, 24170], [D0 14:45:42, 24170],
+                             [D0 14:53:01, 15000], [D0 14:56:00, 1830]]
+  buffers_backend_per_s: [[D0 14:00:05, 42], [D0 14:01:00, 380], [D0 14:53:01, 380], [D0 14:56:00, 42]]
+  req_checkpoints: [D0 14:09:41, D0 14:19:22, D0 14:28:57]
+
+# 连接随活跃会话增加(连接池按需扩,14:00:05 → 14:05):约 414 → 452(trade-svc +8、order-svc +2、query-svc +4,
+# batch-svc 18 → 32、report-svc 14 → 24 —— 批量、报表单次变慢最多,原来的连接不够用);恢复后约半小时空闲回收
+apps:
+  trade-svc: {conns: [[D0 14:00:05, 160], [D0 14:05:00, 168], [D0 15:25:00, 168], [D0 15:30:00, 160]]}
+  order-svc: {conns: [[D0 14:00:05, 80], [D0 14:05:00, 82], [D0 15:25:00, 82], [D0 15:30:00, 80]]}
+  query-svc: {conns: [[D0 14:00:05, 120], [D0 14:05:00, 124], [D0 15:25:00, 124], [D0 15:30:00, 120]]}
+  batch-svc: {conns: [[D0 14:00:05, 18], [D0 14:05:00, 32], [D0 15:25:00, 32], [D0 15:30:00, 18]]}
+  report-svc: {conns: [[D0 14:00:05, 14], [D0 14:05:00, 24], [D0 15:25:00, 24], [D0 15:30:00, 14]]}
+
+tables:
+  # 账户交易历史:2 月迁移建成(10.77 亿行),之后每月 1 日凌晨追加上月明细约 7,500 万行,从不更新、删除。
+  # 平均行宽 317 字节,每页约 23 行(填充约 98%);死元组只有约 1.2 万(触发线 50 + 0.2 × 18.27 亿 ≈ 3.65 亿)。
+  # 从没被清理过(last_vacuum、last_autovacuum 都为空);最近一次自动收集在 12 月 1 日凌晨追加之后。
+  - name: acct.t_hist
+    rows: 1827000000
+    heap_gb: 601.3
+    created: D-292 01:40:00
+    columns: [[hist_id, bigint], [acct_no, varchar(32)], [cust_no, varchar(32)], [txn_date, date], [txn_time, timestamp],
+              [txn_type, varchar(8)], [amount, "numeric(18,2)"], [bal_after, "numeric(18,2)"], [channel, varchar(16)],
+              [opp_acct, varchar(32)], [opp_name, varchar(128)], [memo, varchar(200)], [src_sys, varchar(16)],
+              [batch_no, varchar(32)], [arch_time, timestamp]]
+    indexes:
+      - {name: pk_t_hist, cols: [hist_id], primary: true, size_gb: 39.2}
+      - {name: idx_hist_acct_date, cols: [acct_no, txn_date], size_gb: 57.2}
+    stats:
+      avg_width: 317
+      n_dead_tup: 12000
+      autovacuum_count: 0
+      autoanalyze_count: 1
+      last_autoanalyze: D-2 03:41:26
+  # 噪声 1:订单表普通 autovacuum。上一轮在前天下午,死元组此后按更新量(白天约 80 万 / 小时)涨,14:21:5x 刚过触发线 2,400 万
+  - name: trade.t_order
+    stats:
+      n_dead_tup: [[D-2 14:16:40, 50000], [D-2 20:00:00, 4660000], [D-1 08:00:00, 6940000], [D-1 20:00:00, 16610000],
+                   [D0 08:00:00, 18890000], [D0 14:00:05, 23799000], [D0 14:21:50, 24000100], [D0 14:30:00, 24118000],
+                   [D0 14:35:00, 24165000]]
+      last_autovacuum: D-2 14:16:40
+      last_autoanalyze: [D-2 14:16:52, D-1 09:12:31, D0 01:47:05]
+
+memvac:
+  autovacuum:
+    workers:
+      # W:防回卷清理,不做分析;读表本体 601.3 GB(约 225 MB/s,到 14:45:42),再整扫两个索引 96.4 GB(约 7 分 19 秒)
+      - {table: acct.t_hist, start: D0 14:00:05, end: D0 14:53:01, wraparound: true, analyze: false, db: coredb,
+         pid: 140188923475712}
+      # 噪声 1:t_order 普通清理,和 W 抢盘,约 40 分钟
+      - {table: trade.t_order, start: D0 14:22:17, end: D0 15:02:40, analyze: false, db: coredb, pid: 140188940261120}
+  xid:
+    # T 时刻的事务号年龄:t_hist 4,000,391,742(冻结下限停在建表时,约 309 天);t_acct_txn 约 46.8%
+    table_age: {acct.t_hist: 4000391742, acct.t_acct_txn: 1872550916}
+    catalog_age: {postgres: 607394118}
+
+sessions:
+  # X:运维按上线计划加索引(普通 CREATE INDEX 要 ShareLock),排在 W 的 ShareUpdateExclusiveLock 后面;
+  # 14:40:00 锁等待满 lockwait_timeout(1,200,000 ms)报错,事务回滚,会话空闲
+  - id: X
+    pid: 140192648301312
+    app: ops-tool
+    user: ops_admin
+    client: 10.20.9.12
+    backend_start: D0 14:19:31.42
+    xact: {begin: D0 14:20:00.00, end: D0 14:40:00.01}
+    steps:
+      - {at: D0 14:20:00.00, text: "CREATE INDEX idx_hist_cust_date ON acct.t_hist (cust_no, txn_date);", end: D0 14:40:00.01,
+         wait: {lock: {relation: acct.t_hist, mode: ShareLock}}}
+      - {at: D0 14:40:00.01, state: idle}
+  # 噪声 2:同一账户的两笔扣款,前一笔改完行后等外部调用约 2.8 秒才提交,后一笔排了约 2.2 秒
+  - id: N1
+    app: trade-svc
+    user: trade_user
+    client: 10.31.12.14
+    backend_start: D0 08:41:07.33
+    xact: {begin: D0 14:26:40.61, end: D0 14:26:43.38}
+    xid: 10043539537                 # 14:26:40.61 那一刻实例事务号计数器的下一个号
+    steps:
+      - {at: D0 14:26:40.61, sql: 3418865390, end: D0 14:26:40.63}
+      - {at: D0 14:26:43.38, state: idle}
+  - id: N2
+    app: trade-svc
+    user: trade_user
+    client: 10.31.12.17
+    backend_start: D0 09:02:51.06
+    xact: {begin: D0 14:26:41.17, end: D0 14:26:43.40}
+    steps:
+      - {at: D0 14:26:41.17, sql: 3418865390, end: D0 14:26:43.39, granted_at: D0 14:26:43.38,
+         wait: {lock: {xid_of: "explicit:N1", mode: ShareLock}}}
+      - {at: D0 14:26:43.40, state: idle}
+
+# 长尾:读盘单块等待与点名 SQL 同步拉长(io_ms 乘系数),次数随吞吐降到约 0.69 倍。
+# t_hist 平时只有零星查询、只在每月 1 日追加,不进长尾(否则长尾会生成对它的增删改,排在 X 后面)
+tail:
+  exclude_tables: [acct.t_hist]
+  shifts:
+    - {from: D0 14:00:10, scale: {rate: 0.95, io_ms: 20}}
+    - {from: D0 14:01:00, scale: {rate: 0.85, io_ms: 55}}
+    - {from: D0 14:02:30, scale: {rate: 0.75, io_ms: 85}}
+    - {from: D0 14:05:00, scale: {rate: 0.686, io_ms: 102}}
+    - {from: D0 14:45:42, scale: {rate: 0.78, io_ms: 60}}
+    - {from: D0 14:53:01, scale: {rate: 0.9, io_ms: 25}}
+    - {from: D0 14:56:00, scale: {rate: 1.0, io_ms: 1}}
+
+# 业务 SQL:计划不变、读块数不变;读盘单块等待约 0.4 ms → 约 40 ms(io_ms × 102),提交等写日志 +24 ms;
+# 次数随吞吐降到约 0.69 倍。台阶:14:00:10 / 14:01 / 14:02:30 爬升,14:05 稳定,14:45:42(只剩读索引)/ 14:53:01(W 结束)/ 14:56 回落
+sqls:
+  - id: 1021684732
+    load+:
+      - {from: D0 14:00:10, rate: 2852.85, ms: 7.07, wal_ms: 5.075}
+      - {from: D0 14:01:00, rate: 2552.55, ms: 15.07, wal_ms: 13.07}
+      - {from: D0 14:02:30, rate: 2252.25, ms: 22.07, wal_ms: 20.07}
+      - {from: D0 14:05:00, rate: 2060.06, ms: 26.07, wal_ms: 24.07}
+      - {from: D0 14:45:42, rate: 2342.34, ms: 16.07, wal_ms: 14.07}
+      - {from: D0 14:53:01, rate: 2702.7, ms: 8.07, wal_ms: 6.075}
+      - {from: D0 14:56:00, rate: 3003.0, ms: 2.07, wal_ms: 0.075}
+  - id: 2240718853
+    load+:
+      - {from: D0 14:00:10, rate: 923.12, ms: 1.86, io_ms: 0.6}
+      - {from: D0 14:01:00, rate: 825.95, ms: 2.91, io_ms: 1.65}
+      - {from: D0 14:02:30, rate: 728.78, ms: 3.81, io_ms: 2.55}
+      - {from: D0 14:05:00, rate: 666.59, ms: 4.32, io_ms: 3.06}
+      - {from: D0 14:45:42, rate: 757.93, ms: 3.06, io_ms: 1.8}
+      - {from: D0 14:53:01, rate: 874.53, ms: 2.01, io_ms: 0.75}
+      - {from: D0 14:56:00, rate: 971.7, ms: 1.29, io_ms: 0.03}
+  - id: 3418865390
+    load+:
+      - {from: D0 14:00:10, rate: 560.5, ms: 0.93, io_ms: 0.4}
+      - {from: D0 14:01:00, rate: 501.5, ms: 1.63, io_ms: 1.1}
+      - {from: D0 14:02:30, rate: 442.5, ms: 2.23, io_ms: 1.7}
+      - {from: D0 14:05:00, rate: 404.74, ms: 2.57, io_ms: 2.04}
+      - {from: D0 14:45:42, rate: 460.2, ms: 1.73, io_ms: 1.2}
+      - {from: D0 14:53:01, rate: 531.0, ms: 1.03, io_ms: 0.5}
+      - {from: D0 14:56:00, rate: 590.0, ms: 0.55, io_ms: 0.02}
+  - id: 1609357548
+    load+:
+      - {from: D0 14:00:10, rate: 280.25, ms: 1.93, io_ms: 1.0}
+      - {from: D0 14:01:00, rate: 250.75, ms: 3.68, io_ms: 2.75}
+      - {from: D0 14:02:30, rate: 221.25, ms: 5.18, io_ms: 4.25}
+      - {from: D0 14:05:00, rate: 202.37, ms: 6.03, io_ms: 5.1}
+      - {from: D0 14:45:42, rate: 230.1, ms: 3.93, io_ms: 3.0}
+      - {from: D0 14:53:01, rate: 265.5, ms: 2.18, io_ms: 1.25}
+      - {from: D0 14:56:00, rate: 295.0, ms: 0.98, io_ms: 0.05}
+  - id: 2875190024
+    load+:
+      - {from: D0 14:00:10, rate: 560.5, ms: 0.9, io_ms: 0.4}
+      - {from: D0 14:01:00, rate: 501.5, ms: 1.6, io_ms: 1.1}
+      - {from: D0 14:02:30, rate: 442.5, ms: 2.2, io_ms: 1.7}
+      - {from: D0 14:05:00, rate: 404.74, ms: 2.54, io_ms: 2.04}
+      - {from: D0 14:45:42, rate: 460.2, ms: 1.7, io_ms: 1.2}
+      - {from: D0 14:53:01, rate: 531.0, ms: 1.0, io_ms: 0.5}
+      - {from: D0 14:56:00, rate: 590.0, ms: 0.52, io_ms: 0.02}
+  - id: 1736620984
+    load+:
+      - {from: D0 14:00:10, rate: 47.81, ms: 16.82, io_ms: 11.6}
+      - {from: D0 14:01:00, rate: 42.78, ms: 37.12, io_ms: 31.9}
+      - {from: D0 14:02:30, rate: 37.75, ms: 54.52, io_ms: 49.3}
+      - {from: D0 14:05:00, rate: 34.53, ms: 64.38, io_ms: 59.16}
+      - {from: D0 14:45:42, rate: 39.26, ms: 40.02, io_ms: 34.8}
+      - {from: D0 14:53:01, rate: 45.3, ms: 19.72, io_ms: 14.5}
+      - {from: D0 14:56:00, rate: 50.33, ms: 5.8, io_ms: 0.58}
+  - id: 2953318470
+    load+:
+      - {from: D0 14:00:10, rate: 152.0, ms: 2.128, io_ms: 0.24}
+      - {from: D0 14:01:00, rate: 136.0, ms: 2.548, io_ms: 0.66}
+      - {from: D0 14:02:30, rate: 120.0, ms: 2.908, io_ms: 1.02}
+      - {from: D0 14:05:00, rate: 109.76, ms: 3.112, io_ms: 1.224}
+      - {from: D0 14:45:42, rate: 124.8, ms: 2.608, io_ms: 0.72}
+      - {from: D0 14:53:01, rate: 144.0, ms: 2.188, io_ms: 0.3}
+      - {from: D0 14:56:00, rate: 160.0, ms: 1.9, io_ms: 0.012}
+  - id: 2045893311
+    load+:
+      - {from: D0 14:00:10, rate: 212.8, ms: 1.737, io_ms: 0.26}
+      - {from: D0 14:01:00, rate: 190.4, ms: 2.192, io_ms: 0.715}
+      - {from: D0 14:02:30, rate: 168.0, ms: 2.582, io_ms: 1.105}
+      - {from: D0 14:05:00, rate: 153.66, ms: 2.803, io_ms: 1.326}
+      - {from: D0 14:45:42, rate: 174.72, ms: 2.257, io_ms: 0.78}
+      - {from: D0 14:53:01, rate: 201.6, ms: 1.802, io_ms: 0.325}
+      - {from: D0 14:56:00, rate: 224.0, ms: 1.49, io_ms: 0.013}
+  - id: 3127704588
+    load+:
+      - {from: D0 14:00:10, rate: 282.15, ms: 1.81, io_ms: 0.8}
+      - {from: D0 14:01:00, rate: 252.45, ms: 3.21, io_ms: 2.2}
+      - {from: D0 14:02:30, rate: 222.75, ms: 4.41, io_ms: 3.4}
+      - {from: D0 14:05:00, rate: 203.74, ms: 5.09, io_ms: 4.08}
+      - {from: D0 14:45:42, rate: 231.66, ms: 3.41, io_ms: 2.4}
+      - {from: D0 14:53:01, rate: 267.3, ms: 2.01, io_ms: 1.0}
+      - {from: D0 14:56:00, rate: 297.0, ms: 1.05, io_ms: 0.04}
+  - id: 2603915772
+    load+:
+      - {from: D0 14:00:10, rate: 288.7, ms: 3.64, io_ms: 2.0}
+      - {from: D0 14:01:00, rate: 258.31, ms: 7.14, io_ms: 5.5}
+      - {from: D0 14:02:30, rate: 227.92, ms: 10.14, io_ms: 8.5}
+      - {from: D0 14:05:00, rate: 208.48, ms: 11.84, io_ms: 10.2}
+      - {from: D0 14:45:42, rate: 237.04, ms: 7.64, io_ms: 6.0}
+      - {from: D0 14:53:01, rate: 273.51, ms: 4.14, io_ms: 2.5}
+      - {from: D0 14:56:00, rate: 303.9, ms: 1.74, io_ms: 0.1}
+  - id: 3780251196
+    load+:
+      - {from: D0 14:00:10, rate: 39.9, ms: 20.97, io_ms: 13.6}
+      - {from: D0 14:01:00, rate: 35.7, ms: 44.77, io_ms: 37.4}
+      - {from: D0 14:02:30, rate: 31.5, ms: 65.17, io_ms: 57.8}
+      - {from: D0 14:05:00, rate: 28.81, ms: 76.73, io_ms: 69.36}
+      - {from: D0 14:45:42, rate: 32.76, ms: 48.17, io_ms: 40.8}
+      - {from: D0 14:53:01, rate: 37.8, ms: 24.37, io_ms: 17.0}
+      - {from: D0 14:56:00, rate: 42.0, ms: 8.05, io_ms: 0.68}
+  - id: 1188430657
+    load+:
+      - {from: D0 14:00:10, rate: 171.0, ms: 4.46, io_ms: 2.8}
+      - {from: D0 14:01:00, rate: 153.0, ms: 9.36, io_ms: 7.7}
+      - {from: D0 14:02:30, rate: 135.0, ms: 13.56, io_ms: 11.9}
+      - {from: D0 14:05:00, rate: 123.48, ms: 15.94, io_ms: 14.28}
+      - {from: D0 14:45:42, rate: 140.4, ms: 10.06, io_ms: 8.4}
+      - {from: D0 14:53:01, rate: 162.0, ms: 5.16, io_ms: 3.5}
+      - {from: D0 14:56:00, rate: 180.0, ms: 1.8, io_ms: 0.14}
+  - id: 2459017823
+    load+:
+      - {from: D0 14:00:10, rate: 142.5, ms: 3.43, io_ms: 1.4}
+      - {from: D0 14:01:00, rate: 127.5, ms: 5.88, io_ms: 3.85}
+      - {from: D0 14:02:30, rate: 112.5, ms: 7.98, io_ms: 5.95}
+      - {from: D0 14:05:00, rate: 102.9, ms: 9.17, io_ms: 7.14}
+      - {from: D0 14:45:42, rate: 117.0, ms: 6.23, io_ms: 4.2}
+      - {from: D0 14:53:01, rate: 135.0, ms: 3.78, io_ms: 1.75}
+      - {from: D0 14:56:00, rate: 150.0, ms: 2.1, io_ms: 0.07}
+  - id: 3561409928
+    load+:
+      - {from: D0 14:00:10, rate: 1.995, ms: 258.77, io_ms: 213.6}
+      - {from: D0 14:01:00, rate: 1.785, ms: 632.57, io_ms: 587.4}
+      - {from: D0 14:02:30, rate: 1.575, ms: 952.97, io_ms: 907.8}
+      - {from: D0 14:05:00, rate: 1.441, ms: 1134.53, io_ms: 1089.36}
+      - {from: D0 14:45:42, rate: 1.638, ms: 685.97, io_ms: 640.8}
+      - {from: D0 14:53:01, rate: 1.89, ms: 312.17, io_ms: 267.0}
+      - {from: D0 14:56:00, rate: 2.1, ms: 55.85, io_ms: 10.68}
+    slow:
+      - {from: start, per_hour: 0}
+      - {from: D0 14:02:30, per_hour: 1200, ms: [1000, 1600]}
+      - {from: D0 14:05:00, per_hour: 2600, ms: [1000, 2200]}
+      - {from: D0 14:45:42, per_hour: 0}
+  - id: 1497562210
+    load+:
+      - {from: D0 14:00:10, rate: 608.0, ms: 0.5, io_ms: 0.2}
+      - {from: D0 14:01:00, rate: 544.0, ms: 0.85, io_ms: 0.55}
+      - {from: D0 14:02:30, rate: 480.0, ms: 1.15, io_ms: 0.85}
+      - {from: D0 14:05:00, rate: 439.04, ms: 1.32, io_ms: 1.02}
+      - {from: D0 14:45:42, rate: 499.2, ms: 0.9, io_ms: 0.6}
+      - {from: D0 14:53:01, rate: 576.0, ms: 0.55, io_ms: 0.25}
+      - {from: D0 14:56:00, rate: 640.0, ms: 0.31, io_ms: 0.01}
+  - id: 3896604175
+    load+:
+      - {from: D0 14:00:10, rate: 26.98, ms: 36.15, io_ms: 27.0}
+      - {from: D0 14:01:00, rate: 24.14, ms: 83.4, io_ms: 74.25}
+      - {from: D0 14:02:30, rate: 21.3, ms: 123.9, io_ms: 114.75}
+      - {from: D0 14:05:00, rate: 19.48, ms: 146.85, io_ms: 137.7}
+      - {from: D0 14:45:42, rate: 22.15, ms: 90.15, io_ms: 81.0}
+      - {from: D0 14:53:01, rate: 25.56, ms: 42.9, io_ms: 33.75}
+      - {from: D0 14:56:00, rate: 28.4, ms: 10.5, io_ms: 1.35}
+  - id: 2731198806
+    load+:
+      - {from: D0 14:00:10, rate: 1.377, ms: 1248.23, io_ms: 1081.8}
+      - {from: D0 14:01:00, rate: 1.232, ms: 3141.38, io_ms: 2974.95}
+      - {from: D0 14:02:30, rate: 1.087, ms: 4764.08, io_ms: 4597.65}
+      - {from: D0 14:05:00, rate: 0.9947, ms: 5683.61, io_ms: 5517.18}
+      - {from: D0 14:45:42, rate: 1.131, ms: 3411.83, io_ms: 3245.4}
+      - {from: D0 14:53:01, rate: 1.305, ms: 1518.68, io_ms: 1352.25}
+      - {from: D0 14:56:00, rate: 1.45, ms: 220.52, io_ms: 54.09}
+    slow:
+      - {from: start, per_hour: 0}
+      - {from: D0 14:01:00, per_hour: 1800, ms: [1500, 4200]}
+      - {from: D0 14:05:00, per_hour: 3580, ms: [4200, 7600]}
+      - {from: D0 14:45:42, per_hour: 2000, ms: [2500, 4500]}
+      - {from: D0 14:53:01, per_hour: 900, ms: [1000, 2000]}
+      - {from: D0 14:56:00, per_hour: 0}

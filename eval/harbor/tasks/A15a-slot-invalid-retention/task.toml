@@ -7,6 +7,7 @@ keywords = ["health", "replication-slot"]
 
 [metadata]
 category = "A-降噪"
+question_class = "search"
 conn = "api"
 compare_versions = true
 field_issue = "现场问题 1:复制槽保留位置无效时不判风险、不建议删除"

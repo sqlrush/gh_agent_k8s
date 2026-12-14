@@ -7,6 +7,7 @@ keywords = ["memanalyze", "history", "inference"]
 
 [metadata]
 category = "E-12月新问题"
+question_class = "analysis"
 conn = "api"
 compare_versions = true
 field_issue = "现场问题 5/6:事后模式的算子定位要标「推断」"

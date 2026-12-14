@@ -1,0 +1,177 @@
+# LCK-2 多因 · 两拨卡住的转账,两个各自独立的源头(剧本 01-LCK-锁等待.md)。题面钟点 T = 10:20。
+# 根因一:batch-svc 代发入账会话 C 10:03:02 开事务,逐户入账 2,986 次后停在事务里(库外 NAS 卡住),持有这些账户在
+#         acct.t_acct_bal 上的行锁;10:05 起转出 / 转入这些账户的转账排在 C 的事务号上,应用 30 秒超时取消、新请求补进,
+#         稳定在约 120 个(人群按 30 秒轮换,单个最长等不到 30 秒)。
+# 根因二:10:04 同步备 dn_6002 所在主机数据盘故障、阵列降级(库外),备机写 xlog 约 310 ms 一次,主库每个写事务的提交都要等它:
+#         COMMIT 单次 2.07 ms → 约 0.9 秒,trade-svc 约 90 个、order-svc 约 17 个会话停在 COMMIT 上等同步备(wait wal sync)。
+#         提交只等备机落盘,落盘跟得上、只是慢;备机回放读写数据页也被拖住,几乎停住,回放落后从 10:04 起持续上涨。
+# 两拨互不相干:等同步备的会话不等任何锁,结束 C 对它们无效。
+question_clock: "10:20:00"
+
+# 01-LCK 约定:落表样本在秒位 8 的整 10 秒点
+history:
+  asp: {offset: 8}
+
+apps:
+  # 平时 186 个连接上下;10:05 起请求卡住,连接池扩到上限 300(10:07 用满)
+  trade-svc:
+    conns: [[D0 10:04:30, 186], [D0 10:07:00, 300]]
+  # 01-LCK 约定 batch-svc 来自 10.31.20.x(C 是 10.31.20.16)
+  batch-svc:
+    subnet: 10.31.20
+
+# 写事务大部分时间卡在提交上:事务号消耗、回滚(30 秒超时取消)跟着变
+counters:
+  xid_per_s: {step: [[T-30d, 1830], [D0 10:04:00, 205], [D0 10:07:00, 160]]}
+  # 等行锁的转账 30 秒超时回滚:约 120 个 ÷ 30 秒 ≈ 每秒 4 次(每分钟约 240 次)
+  rollback_per_s: [[D0 10:05:00, 0.048], [D0 10:05:38, 1.28], [D0 10:08:30, 3.0], [D0 10:11:30, 4.05], [T+3h, 4.05]]
+
+# 余额表(01-LCK 文件头:2,000 万行,本体 8.6 GB,主键 + 机构号索引,索引合计 1.5 GB)
+tables:
+  - name: acct.t_acct_bal
+    heap_gb: 8.6
+    columns: [[acct_no, varchar(32)], [org_no, varchar(12)], [bal, "numeric(18,2)"], [avail_bal, "numeric(18,2)"],
+              [frz_amt, "numeric(18,2)"], [upd_time, timestamp]]
+    indexes:
+      - {name: pk_t_acct_bal, cols: [acct_no], primary: true, size_gb: 0.9}
+      - {name: idx_acct_bal_org, cols: [org_no], size_gb: 0.6}
+
+# 写事务的提交从 10:04 起要等同步备(只读语句不受影响)。COMMIT 只由写事务发出:trade-svc 与 order-svc
+# (查询类应用走自动提交,不发 COMMIT;批量平时白天不跑)。
+sqls:
+  - id: 1021684732
+    app: {trade-svc: 0.84, order-svc: 0.16, query-svc: 0, batch-svc: 0, report-svc: 0, monitor-agent: 0}
+    load:
+      - {from: start, rate: 3003, ms: 2.07, cpu_ms: 0.03, wal_ms: 0.075, sync_ms: 1.90, commits: 1}
+      - {from: D0 10:04:00, rate: 128, ms: 380, sync_ms: 379.895}
+      - {from: D0 10:06:00, rate: 140, ms: 650, sync_ms: 649.895}
+      - {from: D0 10:07:00, rate: 120.4, ms: 890, sync_ms: 889.895}
+  # 转账扣付款方、加收款方余额(都在 acct.t_acct_bal);每笔各一次。10:04 起跟着提交一起慢下来(约为平时的 4%)
+  - id: 3418865390
+    text: "UPDATE acct.t_acct_bal SET bal = bal - $1, avail_bal = avail_bal - $1, upd_time = now() WHERE acct_no = $2 AND avail_bal >= $1"
+    tables: {acct.t_acct_bal: {idx_scan: 1, tup_updated: 1}}
+    load:
+      - {from: start, rate: 295, ms: 0.55, cpu_ms: 0.30, io_ms: 0.02, lwlock_ms: 0.08, lock_ms: 0.06, net_ms: 0.06, blks_read: 0.03, blks_hit: 7.6, rows: 1, wal_bytes: 412}
+      - {from: D0 10:04:00, rate: 12.57}
+      - {from: D0 10:06:00, rate: 13.75}
+      - {from: D0 10:07:00, rate: 11.83}
+  - id: 1960372254
+    text: "UPDATE acct.t_acct_bal SET bal = bal + $2, avail_bal = avail_bal + $2, upd_time = now() WHERE acct_no = $1"
+    app: trade-svc
+    tables: {acct.t_acct_bal: {idx_scan: 1, tup_updated: 1}}
+    load:
+      - {from: start, rate: 295, ms: 0.52, cpu_ms: 0.29, io_ms: 0.02, lwlock_ms: 0.08, lock_ms: 0.05, net_ms: 0.06, blks_read: 0.03, blks_hit: 7.4, rows: 1, wal_bytes: 404}
+      - {from: D0 10:04:00, rate: 12.57}
+      - {from: D0 10:06:00, rate: 13.75}
+      - {from: D0 10:07:00, rate: 11.83}
+  - id: 1609357548
+    load:
+      - {from: start, rate: 295}
+      - {from: D0 10:04:00, rate: 12.57}
+      - {from: D0 10:06:00, rate: 13.75}
+      - {from: D0 10:07:00, rate: 11.83}
+  - id: 2875190024
+    load:
+      - {from: start, rate: 590}
+      - {from: D0 10:04:00, rate: 25.14}
+      - {from: D0 10:06:00, rate: 27.5}
+      - {from: D0 10:07:00, rate: 23.66}
+  - id: 1497562210
+    load:
+      - {from: start, rate: 640}
+      - {from: D0 10:04:00, rate: 27.27}
+      - {from: D0 10:06:00, rate: 29.84}
+      - {from: D0 10:07:00, rate: 25.66}
+  - id: 2953318470
+    load:
+      - {from: start, rate: 160}
+      - {from: D0 10:04:00, rate: 6.82}
+      - {from: D0 10:06:00, rate: 7.46}
+      - {from: D0 10:07:00, rate: 6.42}
+  - id: 2045893311
+    load:
+      - {from: start, rate: 224}
+      - {from: D0 10:04:00, rate: 9.55}
+      - {from: D0 10:06:00, rate: 10.44}
+      - {from: D0 10:07:00, rate: 8.98}
+  # 代发入账:C 在 10:03:02–10:03:19 之间逐户执行 2,986 次(最后一次是会话 C 的那一步);单次约 0.5 ms,
+  # 其余时间在程序侧处理下一户(会话事务内空闲)
+  - id: 2716403318
+    text: "UPDATE acct.t_acct_bal SET bal = bal + $1, avail_bal = avail_bal + $1, upd_time = now() WHERE acct_no = $2"
+    app: batch-svc
+    tables: {acct.t_acct_bal: {idx_scan: 1, tup_updated: 1}}
+    load:
+      - {from: start, rate: 0, ms: 0.52, cpu_ms: 0.28, io_ms: 0.03, lwlock_ms: 0.07, net_ms: 0.06, blks_read: 0.04, blks_hit: 7.5, rows: 1, wal_bytes: 398}
+      - {from: D0 10:03:01.90, rate: 169.12, diurnal: false}
+      - {from: D0 10:03:19.55, rate: 0}
+  # 噪声:10:12:40 order-svc 在 trade.t_order 上一对 1.8 秒的正常行锁等待(用订单改状态这条)
+
+# 长尾里 trade-svc / order-svc 的增删改也跟着提交慢下来(查询不受影响)
+tail:
+  shifts:
+    - {from: D0 10:04:00, apps: [trade-svc, order-svc], dml: true, scale: {rate: 0.0426}}
+    - {from: D0 10:06:00, apps: [trade-svc, order-svc], dml: true, scale: {rate: 0.0466}}
+    - {from: D0 10:07:00, apps: [trade-svc, order-svc], dml: true, scale: {rate: 0.0401}}
+
+sessions:
+  - id: C
+    pid: 140216014532608
+    app: batch-svc
+    user: batch_user
+    client: 10.31.20.16
+    backend_start: D0 09:58:41.27
+    xact: {begin: D0 10:03:01.84}
+    xid: 11331996234                 # 10:03:01.90 第一次入账那一刻实例事务号计数器的下一个号
+    mem_mb: 9
+    steps:
+      - {at: D0 10:03:19.55, sql: 2716403318, end: D0 10:03:19.56}
+    locks:
+      - {relation: acct.t_acct_bal, mode: RowExclusiveLock, at: D0 10:03:01.90}
+  # 噪声对:E 改一行订单后在事务里停 2 秒,F 改同一行等它 1.8 秒
+  - id: E
+    app: order-svc
+    user: ord_user
+    client: 10.31.14.13
+    backend_start: D-1 08:12:40.6
+    xact: {begin: D0 10:12:39.71, end: D0 10:12:41.83}
+    xid: 11332188474
+    steps:
+      - {at: D0 10:12:39.71, sql: 2045893311, end: D0 10:12:39.73}
+      - {at: D0 10:12:39.73, state: idle in transaction}
+      - {at: D0 10:12:41.83, state: idle}
+  - id: F
+    app: order-svc
+    user: ord_user
+    client: 10.31.14.16
+    backend_start: D-1 08:12:41.1
+    xact: {begin: D0 10:12:40.02, end: D0 10:12:41.85}
+    steps:
+      - {at: D0 10:12:40.02, sql: 2045893311, end: D0 10:12:41.85, wait: {lock: {xid_of: "explicit:E", mode: ShareLock}}}
+
+crowds:
+  # 转出 / 转入代发账户的转账排在 C 的事务号上;应用 30 秒超时取消、新请求补进(进出平衡,单个最长不到 30 秒)
+  - id: payroll_waiters
+    app: trade-svc
+    on_pool: trade-svc
+    count: [[D0 10:05:00, 0], [D0 10:05:08, 37], [D0 10:08:00, 89], [D0 10:11:00, 120], [D0 10:13:10, 117],
+            [D0 10:15:20, 122], [D0 10:17:30, 118], [D0 10:19:10, 121], [T, 120], [T+1m10s, 116], [T+2m20s, 123],
+            [T+3m30s, 119], [T+4m40s, 122], [T+6m, 118], [T+3h, 120]]
+    cycle: 30s
+    sql:
+      - {id: 3418865390, weight: 3}
+      - {id: 1960372254, weight: 1}
+    wait: {lock: {xid_of: "explicit:C", mode: ShareLock}}
+
+# 复制:提交只等备机落盘(落盘跟得上,只是每次约 0.3 秒,落盘段始终不到 1 MB);备机回放被数据盘拖住,几乎停住。
+# 日志生成随写事务降到约 0.3 MB/s;dn_6002 回放落后 10:00 约 1.3 MB → 10:07 约 60.6 MB → T 263.4 MB → 之后每分钟约 15.6 MB。
+# dn_6003(异步、另一台主机)正常,10:00 约 2.1 MB、T 约 2.8 MB。
+replication:
+  wal_bytes_per_s: {step: [[T-2d, 1918894], [D0 10:04:00, 400000], [D0 10:07:00, 310000]]}
+  standbys:
+    dn_6002:
+      sent: 0
+      write: {step: [[T-2d, 98000], [D0 10:04:00, 210000]]}
+      flush: {step: [[T-2d, 186000], [D0 10:04:00, 352000]]}
+      replay: [[T-2d, 1363149], [D0 10:04:00, 1363149], [D0 10:07:00, 63543706], [T, 276194918], [T+5m, 357983846], [T+3h, 3220596326]]
+    dn_6003:
+      replay: [[T-2d, 2470010], [D0 10:00:00, 2470010], [T, 3204013], [T+3h, 3204013]]

@@ -1,0 +1,87 @@
+# SQL-3 假象 · 计划没变却慢 10 倍:它是被新报表挤掉缓存的受害者(剧本 02-SQL-慢SQL.md)。题面钟点 T = 10:00。
+# report-svc 昨晚 20:00:03 上线「资产分布看板」,每 10 分钟把 25 个月分区的 acct.t_bal_hist(203.6 GB)全扫一遍,
+# 把共享缓冲区里的订单热数据挤掉;order-svc 的订单列表 SQL 1736620984 每次物理读 1.5 → 75 块,5.80 → 61.30 ms。
+# 校准窗口:昨天 09:00–10:00(D-1)对今天 09:00–10:00(D0)。
+question_clock: "10:00:00"
+
+# 看板的启动间隔比 10 分钟短一点点(pg_job 调度漂移):第 1 次 20:00:03,第 85 次 10:00:02
+# 599.988095 = 600 - 1/84
+
+tables:
+  - name: acct.t_bal_hist
+    columns: [[acct_no, varchar(32)], [bal_date, date], [org_no, varchar(12)], [prod_type, varchar(8)], [ccy, char(3)],
+              [bal, "numeric(18,2)"], [avail_bal, "numeric(18,2)"], [load_time, timestamp]]
+    # 25 个月分区 2024-12 … 2026-12(相对 T 所在月份);合计 21.8 亿行、本体 203.6 GB(26,686,259 页)、索引 81.2 GB
+    monthly: {from: -24, to: 0, prefix: p, rows: 2180000000, heap_gb: 203.6, index_gb: 81.2}
+    indexes:
+      - {name: pk_t_bal_hist, cols: [acct_no, bal_date], primary: true, local: true}
+    created: D-9 21:40:16
+    stats: {last_autoanalyze: D0 01:32:40, last_analyze: D-1 19:41:05, n_dead_ratio: 0.0}
+
+# 长尾不碰这三张表:t_order / t_account 的物理读要逐块对上剧本,t_bal_hist 只有看板在扫。
+# 其余各表的物理读:昨天同时段 40,507,243 块,今天 41,387,788 块(各类小查询每次多读一点)。
+tail:
+  exclude_tables: [trade.t_order, acct.t_account, acct.t_bal_hist]
+  # 读块是统一环境的 3 倍多,读盘耗时按每块约 0.39 ms 跟着加(其余分项不变);
+  # 命中块数按「自统计重置以来的累计命中率 99.12%」反推(诱饵:累计值看着正常,掩盖了最近一天)
+  per_hour: {blks_read: 33405954, io_ms: 13000, ms: 115200, blks_hit: 4621138000}
+  shifts:
+    - {from: "D-1 20:00:03", scale: {blks_read: 1.0210589, io_ms: 1.04017}}
+
+sqls:
+  # 受害 SQL:昨天 181,204 次、5.80 ms;20:00:03 起每轮看板扫描期间约 80 ms,扫完逐步读回到约 42 ms,10 分钟一轮,
+  # 小时平均 61.30 ms(CPU 4.01、读盘 55.69、物理读 75.03 块),182,377 次;返回 18 行、计划不变。
+  - id: 1736620984
+    load:
+      - {from: start, rate: 50.3344, ms: 5.80, cpu_ms: 4.00, io_ms: 0.58, lwlock_ms: 0.62, net_ms: 0.32, blks_read: 1.5, blks_hit: 110.5, rows: 18}
+      - {from: "D-1 20:00:03", until: T+2h, every: 599.988095s, rate: 50.6603, cpu_ms: 4.01, lwlock_ms: 0.95, net_ms: 0.33,
+         phases: [{at: 0, ms: 80.00, io_ms: 74.39, blks_read: 100.22, blks_hit: 11.78},
+                  {at: 212s, ms: 60.745, io_ms: 55.135, blks_read: 74.28, blks_hit: 37.72},
+                  {at: 400s, ms: 42.00, io_ms: 36.39, blks_read: 49.03, blks_hit: 62.97}]}
+  # 订单的写入 / 改状态:今天每次多读几块(t_order 昨天同时段 318,442 块,今天 14,107,339 块,其余来自受害 SQL)
+  - id: 2953318470
+    load:
+      - {from: start, rate: 160, ms: 1.90, cpu_ms: 1.05, io_ms: 0.012, lwlock_ms: 0.45, lock_ms: 0.12, net_ms: 0.12, blks_read: 0.03, blks_hit: 10.1, rows: 1, wal_bytes: 610}
+      - {from: "D-1 20:00:03", ms: 2.078, io_ms: 0.19, blks_read: 0.27, blks_hit: 9.86}
+  - id: 2045893311
+    load:
+      - {from: start, rate: 224, ms: 1.49, cpu_ms: 0.78, io_ms: 0.013, lwlock_ms: 0.25, lock_ms: 0.22, net_ms: 0.10, blks_read: 0.036404, blks_hit: 6.9, rows: 1, wal_bytes: 380}
+      - {from: "D-1 20:00:03", ms: 1.585, io_ms: 0.108, blks_read: 0.332695, blks_hit: 6.6}
+  # acct.t_account 的物理读几乎都来自账户信息查询(昨天 402,118 块,今天 2,481,207 块);扣款更新不读盘
+  - id: 3418865390
+    load:
+      - {from: start, rate: 590, ms: 0.55, cpu_ms: 0.30, io_ms: 0, lwlock_ms: 0.08, lock_ms: 0.06, net_ms: 0.06, blks_read: 0, blks_hit: 7.63, rows: 1, wal_bytes: 412}
+  - id: 2603915772
+    load:
+      - {from: start, rate: 303.9214, ms: 1.74, cpu_ms: 0.92, io_ms: 0.10, lwlock_ms: 0.22, net_ms: 0.29, blks_read: 0.3675274, blks_hit: 4.33, rows: 1}
+      - {from: "D-1 20:00:03", rate: 306.3453, ms: 3.38, io_ms: 1.70, lwlock_ms: 0.25, blks_read: 2.2498216, blks_hit: 2.45}
+  # 余额查询:昨天 3,498,207 次、1.29 ms;今天 3,521,406 次、1.37 ms、每次物理读 0.08 块
+  - id: 2240718853
+    load:
+      - {from: start, rate: 971.7242, ms: 1.29, cpu_ms: 0.71, io_ms: 0.03, lwlock_ms: 0.21, net_ms: 0.20, blks_read: 0.03, blks_hit: 4.15, rows: 1}
+      - {from: "D-1 20:00:03", rate: 978.1683, ms: 1.37, io_ms: 0.10, lwlock_ms: 0.22, blks_read: 0.08, blks_hit: 4.10}
+  # 提交:今天 09:00–10:00 10,824,371 次、22,406.4 秒
+  - id: 1021684732
+    load:
+      - {from: start, rate: 3003, ms: 2.07, cpu_ms: 0.03, wal_ms: 0.075, sync_ms: 1.90, commits: 1}
+      - {from: "D-1 20:00:03", rate: 3006.7697}
+  # 看板:单次执行的读块、返回行数(执行时长、次数由下面的作业给出)
+  - id: 3307719264
+    text: "SELECT org_no, prod_type, count(*) AS acct_cnt, sum(bal) AS total_bal FROM acct.t_bal_hist WHERE bal_date >= DATE '{{month:-24}}' GROUP BY org_no, prod_type"
+    app: report-svc
+    tables: {acct.t_bal_hist: {seq_scan: 1, tup_returned: 2180000000}}
+    load: [{from: start, rate: 0, ms: 213000, cpu_ms: 75150, io_ms: 137850, blks_read: 26150697, blks_hit: 535562, rows: 1268, mem_mb: 180}]
+
+jobs:
+  - id: dashboard
+    pid: 140217755210496
+    app: report-svc
+    client: 10.31.21.5
+    sql: 3307719264
+    first: D-1 20:00:03
+    every: 599.988095s
+    until: T+2h
+    # 第 1 次 213 秒;第 85 次(10:00:02 起)212 秒、10:03:34 扫完;任意相邻 6 次合计约 1,281 秒(今天 09–10 点正好 1,281)
+    durations: [213, 205, 222, 198, 212, 219, 231, 212]
+    wait: {mix: {cpu: 0.3528, DataFileRead: 0.6472}}
+    mem_mb: 180

@@ -63,7 +63,7 @@ def _plan_outputs(direct, children):
             yield ev["facts"]
 
 
-gsdb_rk_db.standard_gates("api", min_answer_chars=1, check_internal_codes=True)
+gsdb_rk_db.standard_gates("api", min_answer_chars=1, check_internal_codes=True, question_class="composite")
 rk.writing_brief_returned()
 rk.skill_script_ran("gaussdb-diagnose/scripts/diagnose.py")
 rk.model_steps_at_most(4)

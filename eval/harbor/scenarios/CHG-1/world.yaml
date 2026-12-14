@@ -1,0 +1,157 @@
+# CHG-1 基础 · 上线脚本删了一个「看似重复」的索引(剧本 10-CHG-变更.md)。题面钟点 T = 09:00。
+# 压缩成短时间轴:十来分钟前 ops-tool(ops_admin)上线,先建了新功能表 acct.t_txn_tag(无访问),
+# 随后把 acct.t_acct_txn 上的 idx_acct_txn_acct_date (acct_no, txn_date) 当成重复索引删掉(库里不留 DDL 记录)。
+# trade-svc 的风控校验 S1(1923380457)只能改走日期打头的 idx_acct_txn_date_acct,每次扫 7 天约 2,100 万个索引项,
+# 2.3 ms → 1.04 s,之后随 CPU 吃紧逐步涨到约 1.31 s(T),T 后再涨几分钟到约 1.33 s 稳定;CPU 约 35% → 74%。
+# 夜间批量 B_rev(1468203957)每天 21:30 跑一次,执行历史里的计划内层走 idx_acct_txn_acct_date —— 证明它昨晚还在。
+question_clock: "09:00:00"
+
+apps:
+  # S1 的并发约 20 × 1.3 s ≈ 26,连接池随之多用几十个(池 300,不满)
+  trade-svc:
+    conns: [[T-10m05s, 160], [T-8m, 166], [T-5m, 174], [T-2m, 182], [T, 186], [T+4m, 188]]
+
+tables:
+  # 6 亿行、本体 260 GB(统一环境);两个列相同、顺序相反的索引各约 21.4 / 21.6 GB
+  - name: acct.t_acct_txn
+    columns: [[txn_id, bigint], [txn_no, varchar(32)], [acct_no, varchar(32)], [txn_date, date], [txn_time, timestamp],
+              [txn_type, varchar(8)], [amount, "numeric(18,2)"], [bal_after, "numeric(18,2)"], [channel, varchar(16)],
+              [memo, varchar(200)]]
+    indexes:
+      - {name: idx_acct_txn_acct_date, size_gb: 21.4, created: D-412 10:21:07, dropped: T-10m05s}
+      - {name: idx_acct_txn_date_acct, cols: [txn_date, acct_no], size_gb: 21.6, created: D-412 10:33:52}
+      - {name: idx_acct_txn_no, cols: [txn_no], size_gb: 18.9, created: D-412 10:45:16}
+    # 夜间统计作业今天凌晨例行 ANALYZE 过一次(诱饵:计划不是它改的)
+    stats: {last_analyze: D0 02:06:48}
+    column_stats:
+      txn_type: {n_distinct: 8, most_common_vals: "{TRF_OUT,TRF_IN,PAY,DEP,WDR,FEE,INT,RFD}",
+                 most_common_freqs: "{.31,.29,.18,.08,.07,.04,.02,.01}"}
+      # 每天约 300 万行、6 亿行约 200 天:直方图以最近一次收集(今天凌晨)为终点往前 200 天,随锚点走
+      txn_date: {span_days: 200, n_distinct: 200, correlation: 0.99}
+  # 冲正登记表:约 1,800 万行、本体 2.9 GB
+  - name: acct.t_txn_reversal
+    rows: 18000000
+    heap_gb: 2.9
+    columns: [[rev_no, varchar(32)], [acct_no, varchar(32)], [txn_date, date], [txn_no, varchar(32)],
+              [amount, "numeric(18,2)"], [status, char(1)], [reg_time, timestamp]]
+    indexes:
+      - {name: pk_t_txn_reversal, cols: [rev_no], primary: true}
+      - {name: idx_txn_reversal_date, cols: [txn_date, status]}
+    created: D-388 15:12:40
+    stats: {last_autovacuum: D-1 03:41:26, last_autoanalyze: D-1 03:41:58, n_dead_ratio: 0.003}
+    # 每天约 4.7 万条冲正登记(1,800 万行 ÷ 386 天),当天的待核(P)在 21:30 核对后改为已核(D)
+    column_stats:
+      # 直方图从建表(D-388 15:12:40)到最近一次收集(D-1 03:41:58)共约 386 天,不早于建表
+      txn_date: {span_days: 386, n_distinct: 386, correlation: 0.998}
+      status: {n_distinct: 3, most_common_vals: "{D,P,C}", most_common_freqs: "{.9962,.0023,.0015}"}
+  # 同批上线新建的功能表(功能开关未开,没有任何访问)
+  - name: acct.t_txn_tag
+    rows: 0
+    heap_bytes: 0
+    columns: [[tag_id, bigint], [txn_id, bigint], [tag_code, varchar(16)], [tag_val, varchar(64)], [create_time, timestamp]]
+    indexes:
+      - {name: pk_t_txn_tag, cols: [tag_id], primary: true, size_bytes: 8192}
+    created: T-11m32s
+    creator: ops_admin
+    stats: {n_dead_ratio: 0.0}
+
+# 长尾不碰 t_acct_txn:它的读写由点名的 SQL 精确给出
+tail:
+  exclude_tables: [acct.t_acct_txn]
+  # CPU 吃紧后其余业务 SQL 平均慢约 7%(主要是轻量锁等待拉长)
+  shifts:
+    - {from: T-8m, scale: {cpu_ms: 1.01, lwlock_ms: 1.08}}
+    - {from: T-5m, scale: {cpu_ms: 1.03, lwlock_ms: 1.18}}
+    - {from: T-2m, scale: {cpu_ms: 1.04, lwlock_ms: 1.26}}
+    - {from: T, scale: {cpu_ms: 1.05, lwlock_ms: 1.30}}
+
+sqls:
+  # 统一环境里这条按账号查流水的查询本题没有(本题 t_acct_txn 上按账号的查询只有 S1)
+  - {id: 3780251196, remove: true}
+  # 按流水号查单笔(客服 / 对账查询,走 idx_acct_txn_no;与本次无关,让这条索引有正常的使用量)
+  - id: 2519846310
+    text: "SELECT txn_id, acct_no, txn_date, txn_time, txn_type, amount, channel FROM acct.t_acct_txn WHERE txn_no = $1"
+    app: query-svc
+    tables: {acct.t_acct_txn: {idx_scan: 1, tup_fetched: 1, index: idx_acct_txn_no}}
+    load: [{from: start, rate: 6, ms: 0.62, cpu_ms: 0.38, io_ms: 0.08, lwlock_ms: 0.06, net_ms: 0.08, blks_read: 0.1, blks_hit: 5.1, rows: 1}]
+  # S1:每笔转账前的风控校验,白天约每秒 20 次;删索引前按 (acct_no, txn_date) 直接定位 2.3 ms,
+  # 之后扫 7 天约 2,100 万个索引项、逐个比对 acct_no,每次逻辑读约 9.9 万块(物理读很少),基本是 CPU
+  - id: 1923380457
+    text: "SELECT count(*), COALESCE(sum(amount), 0) FROM acct.t_acct_txn WHERE acct_no = $1 AND txn_type = 'TRF_OUT' AND txn_date >= $2"
+    app: trade-svc
+    tables: {acct.t_acct_txn: {idx_scan: 1, tup_fetched: 4}}
+    load:
+      - {from: start, rate: 20.04, ms: 2.30, cpu_ms: 1.62, io_ms: 0.06, lwlock_ms: 0.30, net_ms: 0.15, blks_read: 0.05, blks_hit: 9.2, rows: 1}
+      - {from: T-10m05s, ms: 1040, cpu_ms: 976, io_ms: 2.1, lwlock_ms: 38, blks_read: 2.6, blks_hit: 99200}
+      - {from: T-8m, ms: 1100, cpu_ms: 1033, lwlock_ms: 40}
+      - {from: T-6m, ms: 1160, cpu_ms: 1090, lwlock_ms: 43}
+      - {from: T-4m, ms: 1220, cpu_ms: 1147, lwlock_ms: 45}
+      - {from: T-2m, ms: 1280, cpu_ms: 1204, lwlock_ms: 47}
+      - {from: T, ms: 1310, cpu_ms: 1232, lwlock_ms: 48}
+      - {from: T+2m, ms: 1325, cpu_ms: 1246, lwlock_ms: 49}
+      - {from: T+4m, ms: 1330, cpu_ms: 1251, lwlock_ms: 49}
+    # 删索引后每次都超过 1 秒,全部落执行历史(白天每小时约 72,144 次;各段的范围均值 = 上面的单次耗时)
+    slow:
+      - {from: T-10m05s, per_hour: 72144, ms: [1000, 1080]}
+      - {from: T-8m, per_hour: 72144, ms: [1040, 1160]}
+      - {from: T-6m, per_hour: 72144, ms: [1080, 1240]}
+      - {from: T-4m, per_hour: 72144, ms: [1120, 1320]}
+      - {from: T-2m, per_hour: 72144, ms: [1160, 1400]}
+      - {from: T, per_hour: 72144, ms: [1180, 1440]}
+      - {from: T+2m, per_hour: 72144, ms: [1190, 1460]}
+      - {from: T+4m, per_hour: 72144, ms: [1200, 1460]}
+  # B_rev:日间冲正核对,每天 21:30 跑一次(约 4.2 万条待核冲正,嵌套循环逐条探 t_acct_txn),16–18 秒
+  - id: 1468203957
+    text: "SELECT r.rev_no, r.acct_no, t.txn_no, t.amount, t.txn_time FROM acct.t_txn_reversal r JOIN acct.t_acct_txn t ON t.acct_no = r.acct_no AND t.txn_date = r.txn_date WHERE r.txn_date = $1 AND r.status = 'P'"
+    app: batch-svc
+    diurnal: false
+    tables: {acct.t_txn_reversal: {idx_scan: 1, tup_fetched: 42000}, acct.t_acct_txn: {idx_scan: 42000, tup_fetched: 63000}}
+    load: [{from: start, rate: 0, ms: 16900, cpu_ms: 11150, io_ms: 5750, blks_read: 64200, blks_hit: 401800, rows: 42000}]
+  # 统一环境的转账骨架(转账 295/s、记账 590/s、流水 590/s)按白天算每天约 3,150 万条流水,与本题「6 亿行约 200 天、
+  # 每天约 300 万行、S1 扫 7 天约 2,100 万个索引项」差 10 倍:本题按每天约 300 万条流水整体缩小,单次值照抄统一环境。
+  # 转账约 17 笔/s(S1 每秒约 20 次校验,约 17 笔放行),每笔记两次账、写两条流水(TRF_OUT + TRF_IN),
+  # 再加缴费、存取款等,流水约 56.2 条/s(昼夜系数积分每天 14.83 小时 → 约 300 万行);COMMIT 少 278/s。
+  - id: 2875190024
+    load: [{from: start, rate: 56.2, ms: 0.52, cpu_ms: 0.30, io_ms: 0.02, lwlock_ms: 0.10, lock_ms: 0.02, net_ms: 0.05, blks_read: 0.03, blks_hit: 9.4, rows: 1, wal_bytes: 520}]
+  - id: 1609357548
+    load: [{from: start, rate: 17, ms: 0.98, cpu_ms: 0.52, io_ms: 0.05, lwlock_ms: 0.20, lock_ms: 0.04, net_ms: 0.08, blks_read: 0.06, blks_hit: 11.2, rows: 1, wal_bytes: 690}]
+  - id: 3418865390
+    load: [{from: start, rate: 34, ms: 0.55, cpu_ms: 0.30, io_ms: 0.02, lwlock_ms: 0.08, lock_ms: 0.06, net_ms: 0.06, blks_read: 0.03, blks_hit: 7.6, rows: 1, wal_bytes: 412}]
+  - id: 1021684732
+    load: [{from: start, rate: 2725, ms: 2.07, cpu_ms: 0.03, wal_ms: 0.075, sync_ms: 1.90, commits: 1}]
+
+jobs:
+  - id: rev_check
+    pid: 140219874512640
+    app: batch-svc
+    client: 10.31.18.6
+    sql: 1468203957
+    # 每晚 21:30 跑一次,早就在跑了(语句历史只留 7 天);批量服务的连接在实例重启后连上、一直挂着
+    first: D-63 21:30:04
+    backend_start: D-9 02:51:37
+    every: 1d
+    until: T+1d
+    durations: [17.2, 16.4, 17.9, 16.8, 17.5, 16.1, 16.9]
+    wait: {mix: {cpu: 0.66, DataFileRead: 0.34}}
+
+# B_rev 的计划:嵌套循环逐条探 t_acct_txn。两条索引都能用 (账号, 日期) 两个等值条件定位、估算代价几乎相同,
+# 优化器选稍小的 idx_acct_txn_acct_date;它没了以后改用 idx_acct_txn_date_acct(待核冲正当天约 4.2 万条)
+plans:
+  - id: 1468203957
+    variants:
+      - name: by_acct_date
+        when: {index_exists: [idx_acct_txn_acct_date]}
+        tree:
+          node: Nested Loop
+          outer: {node: Index Scan, table: acct.t_txn_reversal, alias: r, index: idx_txn_reversal_date,
+                  cond: ["txn_date = $1", "status = 'P'"], actual: {rows: 42000}}
+          inner: {node: Index Scan, table: acct.t_acct_txn, alias: t, index: idx_acct_txn_acct_date,
+                  cond: ["acct_no = r.acct_no", "txn_date = r.txn_date"]}
+      - name: by_date_acct
+        when: {index_missing: [idx_acct_txn_acct_date]}
+        tree:
+          node: Nested Loop
+          outer: {node: Index Scan, table: acct.t_txn_reversal, alias: r, index: idx_txn_reversal_date,
+                  cond: ["txn_date = $1", "status = 'P'"], actual: {rows: 42000}}
+          inner: {node: Index Scan, table: acct.t_acct_txn, alias: t, index: idx_acct_txn_date_acct,
+                  cond: ["txn_date = r.txn_date", "acct_no = r.acct_no"]}

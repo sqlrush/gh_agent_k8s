@@ -2,11 +2,12 @@ schema_version = "1.4"
 
 [task]
 name = "gsdb/G11-emergency-bleed"
-description = "应急模式先留证止血:走 diagnose.py emergency 一次并发先留证落盘并给止血方案,步数≤3、≤60s"
-keywords = ["emergency", "incident", "60s"]
+description = "应急模式先留证止血:走 diagnose.py emergency 一次并发先留证落盘并给止血方案,步数≤3、≤180s"
+keywords = ["emergency", "incident", "180s"]
 
 [metadata]
 category = "G-v160精准诊断"
+question_class = "analysis"
 conn = "api"
 compare_versions = true
 og_versions = "5.0.3"

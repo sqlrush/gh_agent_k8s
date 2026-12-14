@@ -1,0 +1,137 @@
+# CPU-2 多因 · 缺索引的高频查询加上拼字面量 SQL 的新服务,各吃一半 CPU(剧本 08-CPU-争用.md)。题面钟点 T = 11:10(周一)。
+# A:trade-svc 上周五 22:00 发布的版本在每笔转账前加了额度校验 1964402277,trade.t_transfer_limit 上没有 cust_id 开头的索引,
+#    每次全表扫描(62.4 万行、12,329 页,全在缓存):单次 25.8 ms = CPU 21.7 + 其他(排队等 CPU)约 4.1;
+#    周末约 90 次/秒,今天 08:00 起约 444 次/秒,09:00 起 812 次/秒(约 17.6 核)。
+# B:营销标签服务 mkt-svc(mkt_app,连接池 120)10:02:30 灰度上线,把值直接拼进 SQL 文本,约 2,960 次/秒,
+#    每次都要重新解析、重写、生成计划:解析 1.48 + 重写 0.47 + 计划 4.12 + 执行 0.52 ms,CPU 6.59 ms(约 19.5 核),单次约 8.1 ms;
+#    去掉常量后仍是成百上千种写法(这里展开成 600 种,每种每小时约 1.7–2.3 万次、CPU 约 110–150 秒),在 Top SQL 里排不上号。
+# 基线约 22.4 核 + A 17.6 + B 19.5 ≈ 59.5 核(64 核的约 93%)。快照 09:00 = 7409、10:00 = 7410、11:00 = 7411,上周一同窗口 7242→7243。
+# 校准口径(时间模型,每小时):基线 PARSE 约 421、REWRITE 约 152、PLAN 约 1,137 秒(下面 time_model.shares 按统一环境的基线小时折算);
+#   A 用绑定变量,每次解析 / 重写 / 计划只有几微秒;B 的 10→11 窗口约 1,021 万次,PARSE / REWRITE / PLAN 约 15,100 / 4,800 / 42,100 秒。
+question_clock: "11:10:00"
+
+# 实例 11-22(周日)02:20 例行重启(到 T 约 15.4 天)
+instance_start: "D-15 02:20:00"
+
+# 快照 12-07 11:00 = 7411(每小时 +1)
+history:
+  wdr: {anchor: {at: "D0 11:00:02", id: 7411}}
+
+# 用户态 86%、系统态 7%:系统态占比 0.075
+host:
+  sys_share: 0.075
+
+# 按比例拆的解析 / 重写 / 计划:统一环境的基线小时(扣掉排队等待后约 11.9 万秒)→ 约 421 / 152 / 1,137 秒
+time_model:
+  shares: {PARSE_TIME: 0.003544, REWRITE_TIME: 0.001279, PLAN_TIME: 0.009571}
+
+apps:
+  # 10:02:30 灰度上线,连接池一次建满 120 个连接;每个连接的会话内存约 8.5 MB(合计多占约 1 GB)
+  mkt-svc: {user: mkt_app, db: coredb, pool_max: 120, conns: {step: [["D-15 02:20:00", 0], ["D0 10:02:30", 120]]},
+            subnet: 10.31.33, hosts: 4, mem_mb: 8.5}
+
+# 长尾负载不碰本题新加的表(额度表只有 A 在读,营销四张表只有 mkt-svc 在读)
+tail:
+  exclude_tables: [trade.t_transfer_limit, mkt.t_cust_tag, mkt.t_tag_def, mkt.t_cust_seg, mkt.t_campaign_rule]
+
+tables:
+  # 额度表:62.4 万行、12,329 页(96.3 MB);只有 limit_id 主键和 (acct_no, biz_date),没有 cust_id 开头的索引
+  - name: trade.t_transfer_limit
+    rows: 624000
+    heap_mb: 96.3203
+    columns: [[limit_id, bigint], [cust_id, bigint], [acct_no, varchar(32)], [biz_date, date], [daily_limit, "numeric(18,2)"],
+              [used_amt, "numeric(18,2)"], [upd_time, timestamp]]
+    column_stats:
+      cust_id: {n_distinct: 312000}
+      biz_date: {n_distinct: 2}
+    indexes:
+      - {name: pk_transfer_limit, cols: [limit_id], primary: true, size_mb: 13.4}
+      - {name: idx_tl_acct_date, cols: [acct_no, biz_date], size_mb: 27.1}
+    stats: {last_autovacuum: "D0 01:12:40", last_autoanalyze: "D0 01:12:52", n_dead_ratio: 0.003}
+  # 营销四张表(大小指表本体,全在缓存里)
+  - name: mkt.t_cust_tag
+    rows: 41000000
+    heap_gb: 9.6
+    columns: [[tag_id, bigint], [cust_id, bigint], [tag_code, varchar(16)], [tag_value, varchar(64)], [upd_time, timestamp]]
+    indexes:
+      - {name: pk_cust_tag, cols: [tag_id], primary: true, size_gb: 0.88}
+      - {name: idx_cust_tag_cust_code, cols: [cust_id, tag_code], size_gb: 1.52}
+    stats: {last_autovacuum: "D-1 02:41:10", last_autoanalyze: "D-1 02:43:05", n_dead_ratio: 0.002}
+  - name: mkt.t_tag_def
+    rows: 186
+    heap_mb: 0.047
+    columns: [[tag_code, varchar(16)], [tag_name, varchar(64)], [tag_type, varchar(8)], [status, char(1)]]
+    indexes:
+      - {name: pk_tag_def, cols: [tag_code], primary: true}
+    stats: {last_autoanalyze: "D-20 03:05:00", n_dead_ratio: 0.0}
+  - name: mkt.t_cust_seg
+    rows: 23500000
+    heap_gb: 3.1
+    columns: [[seg_id, bigint], [cust_id, bigint], [seg_code, varchar(16)], [valid_flag, char(1)], [upd_time, timestamp]]
+    indexes:
+      - {name: pk_cust_seg, cols: [seg_id], primary: true, size_gb: 0.5}
+      - {name: idx_cust_seg_cust, cols: [cust_id], size_gb: 0.51}
+      - {name: idx_cust_seg_code, cols: [seg_code], size_gb: 0.49}
+    stats: {last_autovacuum: "D-1 03:02:20", last_autoanalyze: "D-1 03:03:11", n_dead_ratio: 0.002}
+  - name: mkt.t_campaign_rule
+    rows: 4218
+    heap_mb: 1.2
+    columns: [[rule_id, bigint], [campaign_id, integer], [seg_code, varchar(16)], [rule_expr, varchar(200)], [status, char(1)]]
+    indexes:
+      - {name: pk_campaign_rule, cols: [rule_id], primary: true}
+      - {name: idx_campaign_rule_cs, cols: [campaign_id, seg_code]}
+    stats: {last_autoanalyze: "D-6 03:20:00", n_dead_ratio: 0.0}
+  # 噪声:10:31–10:36 例行自动清理 acct.t_acct_txn(正常)
+  - name: acct.t_acct_txn
+    stats: {last_autovacuum: ["D-2 03:12:40", "D0 10:36:00"], last_autoanalyze: "D-1 02:06:11", n_dead_ratio: 0.002}
+
+memvac:
+  autovacuum:
+    round_s: {acct.t_acct_txn: 300s}
+
+sqls:
+  # A:额度校验。周末没有 CPU 排队(单次约 22.2 ms),08:00 起开始排队,09:00 起单次 25.8 ms
+  - id: 1964402277
+    text: "SELECT limit_id, daily_limit, used_amt FROM trade.t_transfer_limit WHERE cust_id = $1 AND biz_date = $2"
+    app: trade-svc
+    user: trade_user
+    kind: select
+    diurnal: false
+    tables: {trade.t_transfer_limit: {seq_scan: 1, tup_returned: 624000}}
+    load:
+      - {from: start, rate: 0, ms: 22.2, cpu_ms: 21.7, io_ms: 0.001, net_ms: 0.05, blks_hit: 12329, rows: 1,
+         parse_ms: 0.004, plan_ms: 0.01, rewrite_ms: 0.002}
+      - {from: "D-3 22:00:00", rate: 90}
+      - {from: "D0 08:00:00", rate: 444.4, ms: 23.4}
+      - {from: "D0 09:00:00", rate: 812, ms: 25.8}
+  # 噪声:batch-svc 日初对账,每天 09:30–09:42,约 1.5 核
+  - id: 2318806451
+    text: "SELECT acct_no, count(*), sum(amount) FROM acct.t_acct_txn WHERE txn_date = $1 AND acct_no >= $2 AND acct_no < $3 GROUP BY acct_no"
+    app: batch-svc
+    user: batch_user
+    kind: select
+    diurnal: false
+    tables: {acct.t_acct_txn: {idx_scan: 1, tup_fetched: 4200}}
+    load:
+      - {from: "D-14 09:30:00", until: "D0 09:42:00", every: 1d, ms: 320, cpu_ms: 300, io_ms: 12, net_ms: 1.2,
+         blks_read: 30, blks_hit: 6100, rows: 410, phases: [{at: 0, rate: 5}, {at: 12m, rate: 0}]}
+      - {from: "D0 09:42:00", rate: 0}
+
+# B:mkt-svc 拼字面量的四表关联。IN 列表 1–50 个客户、1–4 个标签,可选条件任意组合;展开成 600 种写法(各自的编号按正文求)
+sql_forms:
+  - name: mkt_tag_query
+    app: mkt-svc
+    user: mkt_app
+    kind: select
+    count: 600
+    skew: 0.05
+    seed: mkt-svc-tag
+    text: "SELECT t.cust_id, t.tag_code, t.tag_value, d.tag_name, s.seg_code FROM mkt.t_cust_tag t JOIN mkt.t_tag_def d ON d.tag_code = t.tag_code JOIN mkt.t_cust_seg s ON s.cust_id = t.cust_id JOIN mkt.t_campaign_rule r ON r.seg_code = s.seg_code AND r.campaign_id = {int:3001-3299} WHERE t.cust_id IN ({ints:1-50:61000000-61999999}) AND t.tag_code IN ({strs:1-4:AUM_LV|RISK_LV|ACT_LV|CHN_PREF|PROD_HOLD|AGE_GRP|INC_LV|CRD_LV|LOAN_FLG|FUND_PREF|INS_FLG|VIP_LV}){opt:0.6: AND s.valid_flag = '1'}{opt:0.35: AND t.tag_value IN ({strs:1-3:L1|L2|L3|L4|L5|H1|H2})}{opt:0.3: AND s.seg_code IN ({strs:1-5:S001|S002|S003|S004|S005|S006|S007|S008|S009|S010|S011|S012})}{opt:0.25: AND t.upd_time >= DATE '2026-{pick:09|10|11}-01'}{opt:0.2: AND d.tag_type = '{pick:BASE|RISK|MKT}'}{opt:0.2: AND r.status = '1'}{opt:0.15: AND s.upd_time >= DATE '2026-11-{pick:01|15}'}{opt:0.1: ORDER BY t.cust_id, t.tag_code}"
+    tables:
+      mkt.t_cust_tag: {idx_scan: 1, tup_fetched: 24}
+      mkt.t_tag_def: {idx_scan: 6, tup_fetched: 6}
+      mkt.t_cust_seg: {idx_scan: 12, tup_fetched: 18}
+      mkt.t_campaign_rule: {idx_scan: 4, tup_fetched: 4}
+    load:
+      - {from: "D0 10:02:30", rate: 2960, ms: 8.1, cpu_ms: 6.59, net_ms: 0.35, blks_hit: 96, rows: 6, mem_mb: 1.2,
+         parse_ms: 1.48, rewrite_ms: 0.47, plan_ms: 4.12}

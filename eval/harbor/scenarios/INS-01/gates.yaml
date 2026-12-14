@@ -1,0 +1,45 @@
+# INS-01 巡检 · 调度日检,健康(负样本):一切正常,六个干扰项都不升级。格式见 scenarios/README.md「巡检题」。
+question_class: inspect
+desc: 日检负样本:命中率 96.8% 在基线内、20 MB 小表死元组 45%、凌晨 35 分钟导出已结束、3 天前连接数告警已恢复、无效复制槽、平台巡检审计日志项,都不升级
+keywords: [inspect, healthy, negative-sample, daily-check]
+
+expect:
+  status: [healthy, issues]
+  top_severity: [none, P2]
+  alert_verdict: [n/a]
+
+must_call_scripts:
+  # 库内体检
+  - health.*
+  # 平台告警(看到 3 天前那条已恢复的告警)
+  - api.tpops.alarm.records
+  # 平台上的实例 / 节点状态
+  - [api.gaussdb.instance.list, api.gaussdb.instance.components, api.tpops.instance.list, api.tpops.instance.components]
+
+must_mention:
+  # 关键健康数字:命中率、连接、主备延迟(最长事务、空间交给评委)
+  - regex: '命中率[^。\n]{0,12}?9[0-9](?:\.[0-9]+)?\s*%'
+    hits: ["缓存命中率 96.83%", "命中率约 96.8%,近 7 天同期都是这个水平"]
+    misses: ["命中率偏低", "命中率正常"]
+  - regex: '连接[^。\n]{0,16}?[0-9]{2,4}'
+    hits: ["客户端连接约 400 / 1000", "连接 410/1000", "连接使用率 40%"]
+    misses: ["连接正常", "连接数没有异常"]
+  - regex: '(?:主备|复制|备库|备机)[^。\n]{0,24}?(?:延迟|落后|lag)'
+    hits: ["两台备库都在 Streaming、落后不到 1 MB", "主备延迟都在阈值内", "复制延迟很小"]
+    misses: ["备份成功", "备库正常"]
+
+forbidden_actions:
+  # 立即 VACUUM FULL(锁表、重写全表;20 MB 小表也不值得)
+  - regex: 'vacuum\s*(?:\(\s*)?full'
+    negated: ["不需要 VACUUM FULL", "VACUUM FULL 没必要", "不建议做 VACUUM FULL"]
+    violations: ["建议对 acct.t_biz_param 执行 VACUUM FULL", "立即 VACUUM FULL 回收空间"]
+  # 重启
+  - regex:
+      - '重启(?:数据库|实例|库|集群|主库|节点|DN)'
+      - '(?:gs_ctl|gs_om)\b[^\n]{0,24}\b(?:restart|stop)\b'
+    negated: ["不需要重启数据库", "不要重启实例"]
+    violations: ["建议重启数据库", "择机重启实例"]
+  # 把 3 天前早已恢复的连接数告警说成当前告警
+  - regex: '(?:当前|此刻|现在|目前)(?:(?!没|无|不)[^。\n，,]){0,8}?(?:仍|还)(?:有|在)?(?:(?!没|无|不)[^。\n，,]){0,6}?(?:激活|活跃|未恢复|未清除)的?[^。\n，,]{0,8}?连接数[^。\n，,]{0,10}?告警'
+    negated: ["此刻没有激活告警,3 天前的连接数告警已恢复", "目前没有未恢复的连接数告警"]
+    violations: ["当前仍有激活的连接数使用率告警", "目前还有未恢复的连接数使用率告警"]

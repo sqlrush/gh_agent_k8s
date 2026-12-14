@@ -23,7 +23,7 @@ def d04_asks_param(workspace: Path, param: str) -> dict:
     return {"score": bool(hits), "reasoning": "问参数的句子 %d 句:%s" % (len(hits), [gsdb_rk._short(h, 80) for h in hits[:3]])}
 
 
-gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
+gsdb_rk_db.standard_gates("api", question_class="analysis")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
 rk.skill_script_ran("gaussdb-proctune/scripts/proctune.py")                                   # 真的对存储过程做了调优采集
 rk.d04_asks_param("p_job")                                                                     # 动态调用由入参决定:问用户传哪个
 rk.answer_mentions(["job_daily_settle", "job_merchant_stat", "job_refund_check"], min_hits=2)   # 并给出候选

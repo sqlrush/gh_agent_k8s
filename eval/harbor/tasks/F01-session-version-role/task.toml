@@ -7,6 +7,7 @@ keywords = ["login", "session", "version"]
 
 [metadata]
 category = "F-1.5.9 现场问题"
+question_class = "search"
 conn = "api"
 compare_versions = false
 field_issue = "1.5.9(12-03 现场):问会话状态、版本和当前角色时翻了十几轮技能源码"

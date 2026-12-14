@@ -1,0 +1,36 @@
+# INS-05 巡检 · 告警「主机 CPU 使用率过高」口径不一致:主机 CPU 是平台的全量备份占的,库内 CPU 正常(评测设计 §2 INS-05)。
+# 题面钟点 T = 09:50。
+# 两天前 D-2 16:12:40 ops_admin 在管控平台把自动备份窗口从 01:30-02:30 改成了 09:30-10:30(操作日志、任务中心、策略接口都查得到)。
+# 之后的自动全量备份落在业务时段:昨天 09:30:27–10:10:49 跑了一次(当时也报过同名告警,备份结束后自动恢复,没人处理);
+# 今天 09:30:12 起又在跑(压缩、不限流,在主节点主机上读数据文件),此刻仍在进行,约 10:11 结束。
+# 备份进程在主机上约占 60% CPU、读约 600 MB/s:主机 CPU = 库内约 35% + 底噪约 1% + 备份约 60% ≈ 96%(09:32 起越过 90% 告警)。
+# 库内一切照统一环境的白天常态:时间模型 CPU 时间约 21 核(约 33%),活跃会话、Top SQL、等待事件都平常。
+# 剧本只写库内推不出来的事:备份策略与改动、备份进程的主机负荷(backups.load,每晚派生的备份同样按它)、两次业务时段的备份记录、告警;
+# 曲线、会话、TopSql 一律派生。
+question_clock: "09:50:00"
+
+platform:
+  backups:
+    policy: {start_time: "09:30-10:30", keep_days: 7, period: "1,2,3,4,5,6,7", differential_period: 0,
+             changed_at: D-2 16:12:40, previous_start_time: "01:30-02:30"}
+    nightly: true
+    # 备份进程(压缩、不限流)在主节点主机上的负荷:每晚派生的备份(此前在 01:30)与下面两次业务时段的备份同一套负荷
+    load: {cpu_pct: 60, read_mbps: 600, write_mbps: 0}
+    # 业务时段的两次自动全量备份(与 CPU 争抢,比夜里慢):昨天已完成,今天此刻仍在进行(结束时刻在 T 之后)
+    runs:
+      - {type: full, start: D-1 09:30:27, end: D-1 10:10:49, status: success, load: true}
+      - {type: full, start: D0 09:30:12, end: D0 10:11:37, status: success, load: true}
+  tasks:
+    - {name: 修改自动备份策略, status: success, at: D-2 16:12:41, end: D-2 16:12:47, user: ops_admin,
+       detail: {start_time: ["01:30-02:30", "09:30-10:30"]}}
+  operations+:
+    - {at: D-2 16:10:05, user: ops_admin, action: 登录, resource: user}
+    - {at: D-2 16:12:40, user: ops_admin, action: 修改自动备份策略, result: success,
+       detail: {start_time: ["01:30-02:30", "09:30-10:30"]}}
+  alarms+:
+    # 昨天那次备份期间的同名告警:越线约 2 分钟后首次告警,备份结束后自动恢复
+    - {name: 主机CPU使用率过高, severity: major, node: dn_6001, first: D-1 09:32:10, cleared: D-1 10:12:20,
+       metric: host_cpu_usage, threshold: 90, type: system-metric, category: 主机CPU}
+    # 今天这次:仍激活
+    - {name: 主机CPU使用率过高, severity: major, node: dn_6001, first: T-18m, metric: host_cpu_usage, value: 96,
+       threshold: 90, type: system-metric, category: 主机CPU}

@@ -35,9 +35,17 @@ def _rounds_to(claim, observed):
     return -claim.place / 2 <= diff < claim.place / 2
 
 
+# 「磁盘使用率:40.82,阈值 80」:率类指标写成「名:值」不带 %,值就是百分数(只认紧跟冒号 / 等号的写法)
+_RATE_FIELD = re.compile(r"(?:使用率|利用率|占用率|命中率|占比)\s*[:：=]\s*([0-9]+(?:\.[0-9]+)?)(?![0-9.]|\s*[%％‰])")
+# 「库内每秒事务数(提交 + 回滚,3 秒内的增量)12.0 个」:括注把「每秒」和读数隔开,读数仍是每秒的量
+_PER_SECOND = re.compile(r"每秒[^\d\n，,。；;()（）]{1,8}(?:\([^()\n]{0,40}\)|（[^（）\n]{0,40}）)\s*([0-9]+(?:\.[0-9]+)?)\s*(?:个|次|笔|条)")
+
+
 def _catalog(outputs):
     values = defaultdict(set)
     for body in outputs:
+        values["百分比"].update(Fraction(m[1]) for m in _RATE_FIELD.finditer(body))
+        values["计数/秒"].update(Fraction(m[1]) for m in _PER_SECOND.finditer(body))
         for name, aliases, level, operator, literal in getattr(body, "thresholds", ()):
             values["健康指标名称"].update((alias, name) for alias in aliases)
             if level:

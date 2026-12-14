@@ -1,0 +1,249 @@
+# IO-4 连锁 · 读写量没变、单次 IO 慢了约 20 倍,压力来自库外(剧本 09-IO-容量.md)。题面钟点 T = 10:00。
+# coredb 的数据盘(pg_xlog 也在上面)是共享存储池上划出的一个卷。昨天(D-1)15:08:10 同池另一套系统启动全量备份,
+# 存储池后端被占满:15:08–15:10 爬升,15:10–15:20 最重(单次读约 8 ms、单次日志写约 1.5 ms,都是平时的约 20 倍),
+# 15:20:30 存储管理员限速,15:21 恢复。这些只记在存储侧和那套系统的作业日志里,库里取不到。
+# 库内表现:读写次数、CPU、计划、参数都没变(吞吐小幅下降),单次 IO 变慢带出轻量锁、行锁、其余耗时上升;
+# 平均活跃会话约 42 → 110 多;超过 1 秒的执行历史集中在 15:10–15:20。落到 15:00–16:00 的 WDR 窗口里被摊薄:
+# DB time +约 30%、单次读平均约 4 倍。T 时刻一切正常。
+# 诱饵:15:00–16:00 窗口按总耗时排第一的是 report-svc 的网点报表 3054418827(各网点轮询,每小时 360 次、平时每次约 16.4 秒),
+# 它只是和所有 SQL 一起变慢(次数、物理读不变);整点快照是噪声。
+# 争用各时刻(15:08 / 15:09 / 15:10 / 15:20 / 15:20:30 / 15:21)按争用程度 0.1 / 0.3 / 1 / 0.5 / 0.15 / 0 插值放大各分项,
+# 点名 SQL 的分段与长尾的 shifts 都按同一套倍数(见下方 sqls 前的说明)。
+question_clock: "10:00:00"
+# 评测侧标注:故障时段 = 昨天下午 IO 抖动那 13 分钟(tail.shifts 的起止)。replay_smoke 据此核对首诊「评估：」时段(bin/smoke_window.py);
+# mock 不读它,交付的 mock 镜像打包时去掉
+fault_window: {from: 'D-1 15:08:00', to: 'D-1 15:21:00'}
+
+# 主机:争用那十几分钟 IO 等待与利用率上去(读写次数不变);只有实时累计值,看不到历史。disk_util_pct 只作记录。
+host:
+  iowait_pct: {step: [[D-9 00:00:00, 1.8], [D-1 15:08:00, 3.5], [D-1 15:09:00, 6.8], [D-1 15:10:00, 11.5], [D-1 15:20:00, 6.0],
+                      [D-1 15:20:30, 2.6], [D-1 15:21:00, 1.8]]}
+  disk_util_pct: {step: [[D-9 00:00:00, 30], [D-1 15:08:00, 62], [D-1 15:09:00, 91], [D-1 15:10:00, 100], [D-1 15:20:00, 88],
+                         [D-1 15:20:30, 45], [D-1 15:21:00, 30]]}
+
+# 统一环境的日报作业(report-svc 的 rpt.p_daily_report,每 8 小时一次、约 8 分钟、读约 124 万块)原本 07:00 / 15:00 / 23:00 跑,
+# 15:00 那次正好在对比窗口里、紧挨着争用开始;本题挪到 01:00 / 09:00 / 17:00,让 14:00–16:00 两个小时的库内负载一样
+jobs:
+  - {id: daily_report, first: D-30 01:00:00}
+
+# 网点报表要用的列与索引(统一环境的转账表没有)
+tables:
+  - name: trade.t_transfer
+    columns+: [[branch_no, varchar(12)], [trans_date, date], [trans_type, varchar(8)], [fee, "numeric(18,2)"], [acct_no, varchar(32)]]
+    column_stats:
+      branch_no: {n_distinct: 360}
+    indexes:
+      - {name: idx_transfer_branch_date, cols: [branch_no, trans_date], size_gb: 38.6}
+
+# 长尾:网点报表单独点名,从长尾合计里扣掉它的那一份(每小时 360 次 × 单次值),白天合计不变
+tail:
+  per_hour: {calls: 10524640, ms: 102252, cpu_ms: 58931, io_ms: 4859.5, lwlock_ms: 15493, net_ms: 6793,
+             blks_read: 7650480, blks_hit: 845500000}
+  shifts: [{from: 'D-1 15:08:00', scale: {io_ms: 2.9, lwlock_ms: 1.34, lock_ms: 1.325, rate: 0.992, ms: 1.02422}}, {from: 'D-1 15:09:00', scale: {io_ms: 6.7, lwlock_ms: 2.02, lock_ms: 1.975, rate: 0.976, ms: 1.07267}}, {from: 'D-1 15:10:00', scale: {io_ms: 20.0, lwlock_ms: 4.4, lock_ms: 4.25, rate: 0.92, ms: 1.24224}}, {from: 'D-1 15:20:00', scale: {io_ms: 10.5, lwlock_ms: 2.7, lock_ms: 2.625, rate: 0.96, ms: 1.12112}}, {from: 'D-1 15:20:30', scale: {io_ms: 3.85, lwlock_ms: 1.51, lock_ms: 1.4875, rate: 0.988, ms: 1.03634}}, {from: 'D-1 15:21:00', scale: {io_ms: 1.0, lwlock_ms: 1.0, lock_ms: 1.0, rate: 1.0}}]
+
+sqls:
+  # 网点报表:report-svc 按网点轮询(每 10 秒一个网点,每小时 360 次,白天夜里一样),取本月至今的转账做渠道汇总。
+  # 平时每次约 16.4 秒(CPU 12.6、读盘约 3.07 = 7,670 块 × 0.4 ms),每次都超过 1 秒、都落执行历史;
+  # 争用那 10 分钟每次读盘多约 58 秒(7,670 块 × 约 7.6 ms),单次约 75 秒;次数、物理读不变,计划只有一种。
+  - id: 3054418827
+    text: "SELECT branch_no, channel, trans_type, count(*) AS txn_cnt, sum(amount) AS txn_amt, sum(fee) AS fee_amt, count(DISTINCT acct_no) AS acct_cnt FROM trade.t_transfer WHERE branch_no = $1 AND trans_date >= date_trunc('month', current_date) AND trans_date <= current_date GROUP BY branch_no, channel, trans_type"
+    app: report-svc
+    user: rpt_user
+    kind: select
+    diurnal: false
+    tables:
+      trade.t_transfer: {idx_scan: 1, tup_fetched: 186000, index: idx_transfer_branch_date}
+    load:
+      - {from: start, rate: 0.1, ms: 16420, cpu_ms: 12600, io_ms: 3068, lwlock_ms: 400, net_ms: 20, blks_read: 7670,
+         blks_hit: 180000, rows: 36, sort_count: 1, mem_mb: 48}
+      - {from: "D-1 15:08:00", io_ms: 8897, ms: 22249}
+      - {from: "D-1 15:09:00", io_ms: 20555, ms: 33907}
+      - {from: "D-1 15:10:00", io_ms: 61360, ms: 74712}
+      - {from: "D-1 15:20:00", io_ms: 32214, ms: 45566}
+      - {from: "D-1 15:20:30", io_ms: 11811, ms: 25163}
+      - {from: "D-1 15:21:00", io_ms: 3068, ms: 16420}
+    slow:
+      - {from: start, per_hour: 360, ms: [14200, 19800]}
+      - {from: "D-1 15:10:02", per_hour: 360, ms: [61000, 92000]}
+      - {from: "D-1 15:20:51", per_hour: 360, ms: [14200, 19800]}
+  # 以下是统一环境的点名业务 SQL:平时一段照抄,争用各时刻的分段按 gen.py 的倍数放大(读盘 ×20、写日志 ×20、轻量锁 ×4.4、
+  # 行锁 ×4.25、其余 ×6.5,速率 ×0.92 / 提交 ×0.89,按争用程度插值);slow 是争用那 10 分钟落执行历史的部分。
+  - id: 1021684732
+    load:
+      - {from: start, rate: 3003, ms: 2.07, cpu_ms: 0.03, wal_ms: 0.075, sync_ms: 1.9, commits: 1}
+      - {from: 'D-1 15:08:00', rate: 2969.97, ms: 2.24825, cpu_ms: 0.03, wal_ms: 0.2175, sync_ms: 1.9, commits: 1}
+      - {from: 'D-1 15:09:00', rate: 2903.9, ms: 2.60475, cpu_ms: 0.03, wal_ms: 0.5025, sync_ms: 1.9, commits: 1}
+      - {from: 'D-1 15:10:00', rate: 2672.67, ms: 3.8525, cpu_ms: 0.03, wal_ms: 1.5, sync_ms: 1.9, commits: 1}
+      - {from: 'D-1 15:20:00', rate: 2837.84, ms: 2.96125, cpu_ms: 0.03, wal_ms: 0.7875, sync_ms: 1.9, commits: 1}
+      - {from: 'D-1 15:20:30', rate: 2953.45, ms: 2.33737, cpu_ms: 0.03, wal_ms: 0.28875, sync_ms: 1.9, commits: 1}
+      - {from: 'D-1 15:21:00', rate: 3003, ms: 2.07, cpu_ms: 0.03, wal_ms: 0.075, sync_ms: 1.9, commits: 1}
+  - id: 2240718853
+    load:
+      - {from: start, rate: 971.7, ms: 1.29, cpu_ms: 0.71, io_ms: 0.03, lwlock_ms: 0.21, net_ms: 0.2, blks_read: 0.03, blks_hit: 4.15, rows: 1}
+      - {from: 'D-1 15:08:00', rate: 963.926, ms: 1.4954, cpu_ms: 0.71, io_ms: 0.087, lwlock_ms: 0.2814, net_ms: 0.2, blks_read: 0.03, blks_hit: 4.15, rows: 1}
+      - {from: 'D-1 15:09:00', rate: 948.379, ms: 1.9062, cpu_ms: 0.71, io_ms: 0.201, lwlock_ms: 0.4242, net_ms: 0.2, blks_read: 0.03, blks_hit: 4.15, rows: 1}
+      - {from: 'D-1 15:10:00', rate: 893.964, ms: 3.344, cpu_ms: 0.71, io_ms: 0.6, lwlock_ms: 0.924, net_ms: 0.2, blks_read: 0.03, blks_hit: 4.15, rows: 1}
+      - {from: 'D-1 15:20:00', rate: 932.832, ms: 2.317, cpu_ms: 0.71, io_ms: 0.315, lwlock_ms: 0.567, net_ms: 0.2, blks_read: 0.03, blks_hit: 4.15, rows: 1}
+      - {from: 'D-1 15:20:30', rate: 960.04, ms: 1.5981, cpu_ms: 0.71, io_ms: 0.1155, lwlock_ms: 0.3171, net_ms: 0.2, blks_read: 0.03, blks_hit: 4.15, rows: 1}
+      - {from: 'D-1 15:21:00', rate: 971.7, ms: 1.29, cpu_ms: 0.71, io_ms: 0.03, lwlock_ms: 0.21, net_ms: 0.2, blks_read: 0.03, blks_hit: 4.15, rows: 1}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 2218.8, ms: [1000, 2400]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 3418865390
+    load:
+      - {from: start, rate: 590, ms: 0.55, cpu_ms: 0.3, io_ms: 0.02, lwlock_ms: 0.08, lock_ms: 0.06, net_ms: 0.06, blks_read: 0.03, blks_hit: 7.6, rows: 1, wal_bytes: 412}
+      - {from: 'D-1 15:08:00', rate: 585.28, ms: 0.6512, cpu_ms: 0.3, io_ms: 0.058, lwlock_ms: 0.1072, lock_ms: 0.0795, net_ms: 0.06, blks_read: 0.03, blks_hit: 7.6, rows: 1, wal_bytes: 412}
+      - {from: 'D-1 15:09:00', rate: 575.84, ms: 0.8536, cpu_ms: 0.3, io_ms: 0.134, lwlock_ms: 0.1616, lock_ms: 0.1185, net_ms: 0.06, blks_read: 0.03, blks_hit: 7.6, rows: 1, wal_bytes: 412}
+      - {from: 'D-1 15:10:00', rate: 542.8, ms: 1.562, cpu_ms: 0.3, io_ms: 0.4, lwlock_ms: 0.352, lock_ms: 0.255, net_ms: 0.06, blks_read: 0.03, blks_hit: 7.6, rows: 1, wal_bytes: 412}
+      - {from: 'D-1 15:20:00', rate: 566.4, ms: 1.056, cpu_ms: 0.3, io_ms: 0.21, lwlock_ms: 0.216, lock_ms: 0.1575, net_ms: 0.06, blks_read: 0.03, blks_hit: 7.6, rows: 1, wal_bytes: 412}
+      - {from: 'D-1 15:20:30', rate: 582.92, ms: 0.7018, cpu_ms: 0.3, io_ms: 0.077, lwlock_ms: 0.1208, lock_ms: 0.08925, net_ms: 0.06, blks_read: 0.03, blks_hit: 7.6, rows: 1, wal_bytes: 412}
+      - {from: 'D-1 15:21:00', rate: 590, ms: 0.55, cpu_ms: 0.3, io_ms: 0.02, lwlock_ms: 0.08, lock_ms: 0.06, net_ms: 0.06, blks_read: 0.03, blks_hit: 7.6, rows: 1, wal_bytes: 412}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 1109.4, ms: [1000, 2200]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 1609357548
+    load:
+      - {from: start, rate: 295, ms: 0.98, cpu_ms: 0.52, io_ms: 0.05, lwlock_ms: 0.2, lock_ms: 0.04, net_ms: 0.08, blks_read: 0.06, blks_hit: 11.2, rows: 1, wal_bytes: 690}
+      - {from: 'D-1 15:08:00', rate: 292.64, ms: 1.2055, cpu_ms: 0.52, io_ms: 0.145, lwlock_ms: 0.268, lock_ms: 0.053, net_ms: 0.08, blks_read: 0.06, blks_hit: 11.2, rows: 1, wal_bytes: 690}
+      - {from: 'D-1 15:09:00', rate: 287.92, ms: 1.6565, cpu_ms: 0.52, io_ms: 0.335, lwlock_ms: 0.404, lock_ms: 0.079, net_ms: 0.08, blks_read: 0.06, blks_hit: 11.2, rows: 1, wal_bytes: 690}
+      - {from: 'D-1 15:10:00', rate: 271.4, ms: 3.235, cpu_ms: 0.52, io_ms: 1.0, lwlock_ms: 0.88, lock_ms: 0.17, net_ms: 0.08, blks_read: 0.06, blks_hit: 11.2, rows: 1, wal_bytes: 690}
+      - {from: 'D-1 15:20:00', rate: 283.2, ms: 2.1075, cpu_ms: 0.52, io_ms: 0.525, lwlock_ms: 0.54, lock_ms: 0.105, net_ms: 0.08, blks_read: 0.06, blks_hit: 11.2, rows: 1, wal_bytes: 690}
+      - {from: 'D-1 15:20:30', rate: 291.46, ms: 1.31825, cpu_ms: 0.52, io_ms: 0.1925, lwlock_ms: 0.302, lock_ms: 0.0595, net_ms: 0.08, blks_read: 0.06, blks_hit: 11.2, rows: 1, wal_bytes: 690}
+      - {from: 'D-1 15:21:00', rate: 295, ms: 0.98, cpu_ms: 0.52, io_ms: 0.05, lwlock_ms: 0.2, lock_ms: 0.04, net_ms: 0.08, blks_read: 0.06, blks_hit: 11.2, rows: 1, wal_bytes: 690}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 832.049, ms: [1000, 2200]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 2875190024
+    load:
+      - {from: start, rate: 590, ms: 0.52, cpu_ms: 0.3, io_ms: 0.02, lwlock_ms: 0.1, lock_ms: 0.02, net_ms: 0.05, blks_read: 0.03, blks_hit: 9.4, rows: 1, wal_bytes: 520}
+      - {from: 'D-1 15:08:00', rate: 585.28, ms: 0.615, cpu_ms: 0.3, io_ms: 0.058, lwlock_ms: 0.134, lock_ms: 0.0265, net_ms: 0.05, blks_read: 0.03, blks_hit: 9.4, rows: 1, wal_bytes: 520}
+      - {from: 'D-1 15:09:00', rate: 575.84, ms: 0.805, cpu_ms: 0.3, io_ms: 0.134, lwlock_ms: 0.202, lock_ms: 0.0395, net_ms: 0.05, blks_read: 0.03, blks_hit: 9.4, rows: 1, wal_bytes: 520}
+      - {from: 'D-1 15:10:00', rate: 542.8, ms: 1.47, cpu_ms: 0.3, io_ms: 0.4, lwlock_ms: 0.44, lock_ms: 0.085, net_ms: 0.05, blks_read: 0.03, blks_hit: 9.4, rows: 1, wal_bytes: 520}
+      - {from: 'D-1 15:20:00', rate: 566.4, ms: 0.995, cpu_ms: 0.3, io_ms: 0.21, lwlock_ms: 0.27, lock_ms: 0.0525, net_ms: 0.05, blks_read: 0.03, blks_hit: 9.4, rows: 1, wal_bytes: 520}
+      - {from: 'D-1 15:20:30', rate: 582.92, ms: 0.6625, cpu_ms: 0.3, io_ms: 0.077, lwlock_ms: 0.151, lock_ms: 0.02975, net_ms: 0.05, blks_read: 0.03, blks_hit: 9.4, rows: 1, wal_bytes: 520}
+      - {from: 'D-1 15:21:00', rate: 590, ms: 0.52, cpu_ms: 0.3, io_ms: 0.02, lwlock_ms: 0.1, lock_ms: 0.02, net_ms: 0.05, blks_read: 0.03, blks_hit: 9.4, rows: 1, wal_bytes: 520}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 998.459, ms: [1000, 2200]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 1736620984
+    load:
+      - {from: start, rate: 50.33, ms: 5.8, cpu_ms: 4.0, io_ms: 0.58, lwlock_ms: 0.62, net_ms: 0.32, blks_read: 1.5, blks_hit: 110.5, rows: 18}
+      - {from: 'D-1 15:08:00', rate: 49.9274, ms: 7.2668, cpu_ms: 4.0, io_ms: 1.682, lwlock_ms: 0.8308, net_ms: 0.32, blks_read: 1.5, blks_hit: 110.5, rows: 18}
+      - {from: 'D-1 15:09:00', rate: 49.1221, ms: 10.2004, cpu_ms: 4.0, io_ms: 3.886, lwlock_ms: 1.2524, net_ms: 0.32, blks_read: 1.5, blks_hit: 110.5, rows: 18}
+      - {from: 'D-1 15:10:00', rate: 46.3036, ms: 20.468, cpu_ms: 4.0, io_ms: 11.6, lwlock_ms: 2.728, net_ms: 0.32, blks_read: 1.5, blks_hit: 110.5, rows: 18}
+      - {from: 'D-1 15:20:00', rate: 48.3168, ms: 13.134, cpu_ms: 4.0, io_ms: 6.09, lwlock_ms: 1.674, net_ms: 0.32, blks_read: 1.5, blks_hit: 110.5, rows: 18}
+      - {from: 'D-1 15:20:30', rate: 49.726, ms: 8.0002, cpu_ms: 4.0, io_ms: 2.233, lwlock_ms: 0.9362, net_ms: 0.32, blks_read: 1.5, blks_hit: 110.5, rows: 18}
+      - {from: 'D-1 15:21:00', rate: 50.33, ms: 5.8, cpu_ms: 4.0, io_ms: 0.58, lwlock_ms: 0.62, net_ms: 0.32, blks_read: 1.5, blks_hit: 110.5, rows: 18}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 610.169, ms: [1000, 2600]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 2953318470
+    load:
+      - {from: start, rate: 160, ms: 1.9, cpu_ms: 1.05, io_ms: 0.012, lwlock_ms: 0.45, lock_ms: 0.12, net_ms: 0.12, blks_read: 0.03, blks_hit: 10.1, rows: 1, wal_bytes: 610}
+      - {from: 'D-1 15:08:00', rate: 158.72, ms: 2.1962, cpu_ms: 1.05, io_ms: 0.0348, lwlock_ms: 0.603, lock_ms: 0.159, net_ms: 0.12, blks_read: 0.03, blks_hit: 10.1, rows: 1, wal_bytes: 610}
+      - {from: 'D-1 15:09:00', rate: 156.16, ms: 2.7886, cpu_ms: 1.05, io_ms: 0.0804, lwlock_ms: 0.909, lock_ms: 0.237, net_ms: 0.12, blks_read: 0.03, blks_hit: 10.1, rows: 1, wal_bytes: 610}
+      - {from: 'D-1 15:10:00', rate: 147.2, ms: 4.862, cpu_ms: 1.05, io_ms: 0.24, lwlock_ms: 1.98, lock_ms: 0.51, net_ms: 0.12, blks_read: 0.03, blks_hit: 10.1, rows: 1, wal_bytes: 610}
+      - {from: 'D-1 15:20:00', rate: 153.6, ms: 3.381, cpu_ms: 1.05, io_ms: 0.126, lwlock_ms: 1.215, lock_ms: 0.315, net_ms: 0.12, blks_read: 0.03, blks_hit: 10.1, rows: 1, wal_bytes: 610}
+      - {from: 'D-1 15:20:30', rate: 158.08, ms: 2.3443, cpu_ms: 1.05, io_ms: 0.0462, lwlock_ms: 0.6795, lock_ms: 0.1785, net_ms: 0.12, blks_read: 0.03, blks_hit: 10.1, rows: 1, wal_bytes: 610}
+      - {from: 'D-1 15:21:00', rate: 160, ms: 1.9, cpu_ms: 1.05, io_ms: 0.012, lwlock_ms: 0.45, lock_ms: 0.12, net_ms: 0.12, blks_read: 0.03, blks_hit: 10.1, rows: 1, wal_bytes: 610}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 665.639, ms: [1000, 2400]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 2045893311
+    load:
+      - {from: start, rate: 224, ms: 1.49, cpu_ms: 0.78, io_ms: 0.013, lwlock_ms: 0.25, lock_ms: 0.22, net_ms: 0.1, blks_read: 0.0336, blks_hit: 6.9, rows: 1, wal_bytes: 380}
+      - {from: 'D-1 15:08:00', rate: 222.208, ms: 1.74105, cpu_ms: 0.78, io_ms: 0.0377, lwlock_ms: 0.335, lock_ms: 0.2915, net_ms: 0.1, blks_read: 0.0336, blks_hit: 6.9, rows: 1, wal_bytes: 380}
+      - {from: 'D-1 15:09:00', rate: 218.624, ms: 2.24315, cpu_ms: 0.78, io_ms: 0.0871, lwlock_ms: 0.505, lock_ms: 0.4345, net_ms: 0.1, blks_read: 0.0336, blks_hit: 6.9, rows: 1, wal_bytes: 380}
+      - {from: 'D-1 15:10:00', rate: 206.08, ms: 4.0005, cpu_ms: 0.78, io_ms: 0.26, lwlock_ms: 1.1, lock_ms: 0.935, net_ms: 0.1, blks_read: 0.0336, blks_hit: 6.9, rows: 1, wal_bytes: 380}
+      - {from: 'D-1 15:20:00', rate: 215.04, ms: 2.74525, cpu_ms: 0.78, io_ms: 0.1365, lwlock_ms: 0.675, lock_ms: 0.5775, net_ms: 0.1, blks_read: 0.0336, blks_hit: 6.9, rows: 1, wal_bytes: 380}
+      - {from: 'D-1 15:20:30', rate: 221.312, ms: 1.86658, cpu_ms: 0.78, io_ms: 0.05005, lwlock_ms: 0.3775, lock_ms: 0.32725, net_ms: 0.1, blks_read: 0.0336, blks_hit: 6.9, rows: 1, wal_bytes: 380}
+      - {from: 'D-1 15:21:00', rate: 224, ms: 1.49, cpu_ms: 0.78, io_ms: 0.013, lwlock_ms: 0.25, lock_ms: 0.22, net_ms: 0.1, blks_read: 0.0336, blks_hit: 6.9, rows: 1, wal_bytes: 380}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 721.109, ms: [1000, 2400]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 3127704588
+    load:
+      - {from: start, rate: 297, ms: 1.05, cpu_ms: 0.66, io_ms: 0.04, lwlock_ms: 0.12, net_ms: 0.16, blks_read: 0.06, blks_hit: 9.8, rows: 6}
+      - {from: 'D-1 15:08:00', rate: 294.624, ms: 1.2053, cpu_ms: 0.66, io_ms: 0.116, lwlock_ms: 0.1608, net_ms: 0.16, blks_read: 0.06, blks_hit: 9.8, rows: 6}
+      - {from: 'D-1 15:09:00', rate: 289.872, ms: 1.5159, cpu_ms: 0.66, io_ms: 0.268, lwlock_ms: 0.2424, net_ms: 0.16, blks_read: 0.06, blks_hit: 9.8, rows: 6}
+      - {from: 'D-1 15:10:00', rate: 273.24, ms: 2.603, cpu_ms: 0.66, io_ms: 0.8, lwlock_ms: 0.528, net_ms: 0.16, blks_read: 0.06, blks_hit: 9.8, rows: 6}
+      - {from: 'D-1 15:20:00', rate: 285.12, ms: 1.8265, cpu_ms: 0.66, io_ms: 0.42, lwlock_ms: 0.324, net_ms: 0.16, blks_read: 0.06, blks_hit: 9.8, rows: 6}
+      - {from: 'D-1 15:20:30', rate: 293.436, ms: 1.28295, cpu_ms: 0.66, io_ms: 0.154, lwlock_ms: 0.1812, net_ms: 0.16, blks_read: 0.06, blks_hit: 9.8, rows: 6}
+      - {from: 'D-1 15:21:00', rate: 297, ms: 1.05, cpu_ms: 0.66, io_ms: 0.04, lwlock_ms: 0.12, net_ms: 0.16, blks_read: 0.06, blks_hit: 9.8, rows: 6}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 832.049, ms: [1000, 2300]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 2603915772
+    load:
+      - {from: start, rate: 303.9, ms: 1.74, cpu_ms: 0.92, io_ms: 0.1, lwlock_ms: 0.22, net_ms: 0.29, blks_read: 0.3675, blks_hit: 4.33, rows: 1}
+      - {from: 'D-1 15:08:00', rate: 301.469, ms: 2.1203, cpu_ms: 0.92, io_ms: 0.29, lwlock_ms: 0.2948, net_ms: 0.29, blks_read: 0.3675, blks_hit: 4.33, rows: 1}
+      - {from: 'D-1 15:09:00', rate: 296.606, ms: 2.8809, cpu_ms: 0.92, io_ms: 0.67, lwlock_ms: 0.4444, net_ms: 0.29, blks_read: 0.3675, blks_hit: 4.33, rows: 1}
+      - {from: 'D-1 15:10:00', rate: 279.588, ms: 5.543, cpu_ms: 0.92, io_ms: 2.0, lwlock_ms: 0.968, net_ms: 0.29, blks_read: 0.3675, blks_hit: 4.33, rows: 1}
+      - {from: 'D-1 15:20:00', rate: 291.744, ms: 3.6415, cpu_ms: 0.92, io_ms: 1.05, lwlock_ms: 0.594, net_ms: 0.29, blks_read: 0.3675, blks_hit: 4.33, rows: 1}
+      - {from: 'D-1 15:20:30', rate: 300.253, ms: 2.31045, cpu_ms: 0.92, io_ms: 0.385, lwlock_ms: 0.3322, net_ms: 0.29, blks_read: 0.3675, blks_hit: 4.33, rows: 1}
+      - {from: 'D-1 15:21:00', rate: 303.9, ms: 1.74, cpu_ms: 0.92, io_ms: 0.1, lwlock_ms: 0.22, net_ms: 0.29, blks_read: 0.3675, blks_hit: 4.33, rows: 1}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 998.459, ms: [1000, 2300]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 3780251196
+    load:
+      - {from: start, rate: 42, ms: 8.05, cpu_ms: 5.25, io_ms: 0.68, lwlock_ms: 0.85, net_ms: 0.76, blks_read: 0.97, blks_hit: 135, rows: 20}
+      - {from: 'D-1 15:08:00', rate: 41.664, ms: 9.9115, cpu_ms: 5.25, io_ms: 1.972, lwlock_ms: 1.139, net_ms: 0.76, blks_read: 0.97, blks_hit: 135, rows: 20}
+      - {from: 'D-1 15:09:00', rate: 40.992, ms: 13.6345, cpu_ms: 5.25, io_ms: 4.556, lwlock_ms: 1.717, net_ms: 0.76, blks_read: 0.97, blks_hit: 135, rows: 20}
+      - {from: 'D-1 15:10:00', rate: 38.64, ms: 26.665, cpu_ms: 5.25, io_ms: 13.6, lwlock_ms: 3.74, net_ms: 0.76, blks_read: 0.97, blks_hit: 135, rows: 20}
+      - {from: 'D-1 15:20:00', rate: 40.32, ms: 17.3575, cpu_ms: 5.25, io_ms: 7.14, lwlock_ms: 2.295, net_ms: 0.76, blks_read: 0.97, blks_hit: 135, rows: 20}
+      - {from: 'D-1 15:20:30', rate: 41.496, ms: 10.8423, cpu_ms: 5.25, io_ms: 2.618, lwlock_ms: 1.2835, net_ms: 0.76, blks_read: 0.97, blks_hit: 135, rows: 20}
+      - {from: 'D-1 15:21:00', rate: 42, ms: 8.05, cpu_ms: 5.25, io_ms: 0.68, lwlock_ms: 0.85, net_ms: 0.76, blks_read: 0.97, blks_hit: 135, rows: 20}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 499.23, ms: [1000, 2800]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 1188430657
+    load:
+      - {from: start, rate: 180, ms: 1.8, cpu_ms: 1.15, io_ms: 0.14, lwlock_ms: 0.2, net_ms: 0.19, blks_read: 0.2, blks_hit: 17.6, rows: 10}
+      - {from: 'D-1 15:08:00', rate: 178.56, ms: 2.2, cpu_ms: 1.15, io_ms: 0.406, lwlock_ms: 0.268, net_ms: 0.19, blks_read: 0.2, blks_hit: 17.6, rows: 10}
+      - {from: 'D-1 15:09:00', rate: 175.68, ms: 3.0, cpu_ms: 1.15, io_ms: 0.938, lwlock_ms: 0.404, net_ms: 0.19, blks_read: 0.2, blks_hit: 17.6, rows: 10}
+      - {from: 'D-1 15:10:00', rate: 165.6, ms: 5.8, cpu_ms: 1.15, io_ms: 2.8, lwlock_ms: 0.88, net_ms: 0.19, blks_read: 0.2, blks_hit: 17.6, rows: 10}
+      - {from: 'D-1 15:20:00', rate: 172.8, ms: 3.8, cpu_ms: 1.15, io_ms: 1.47, lwlock_ms: 0.54, net_ms: 0.19, blks_read: 0.2, blks_hit: 17.6, rows: 10}
+      - {from: 'D-1 15:20:30', rate: 177.84, ms: 2.4, cpu_ms: 1.15, io_ms: 0.539, lwlock_ms: 0.302, net_ms: 0.19, blks_read: 0.2, blks_hit: 17.6, rows: 10}
+      - {from: 'D-1 15:21:00', rate: 180, ms: 1.8, cpu_ms: 1.15, io_ms: 0.14, lwlock_ms: 0.2, net_ms: 0.19, blks_read: 0.2, blks_hit: 17.6, rows: 10}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 832.049, ms: [1000, 2300]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 2459017823
+    load:
+      - {from: start, rate: 150, ms: 2.1, cpu_ms: 1.38, io_ms: 0.07, lwlock_ms: 0.25, net_ms: 0.18, blks_read: 0.09, blks_hit: 12.4, rows: 4}
+      - {from: 'D-1 15:08:00', rate: 148.8, ms: 2.439, cpu_ms: 1.38, io_ms: 0.203, lwlock_ms: 0.335, net_ms: 0.18, blks_read: 0.09, blks_hit: 12.4, rows: 4}
+      - {from: 'D-1 15:09:00', rate: 146.4, ms: 3.117, cpu_ms: 1.38, io_ms: 0.469, lwlock_ms: 0.505, net_ms: 0.18, blks_read: 0.09, blks_hit: 12.4, rows: 4}
+      - {from: 'D-1 15:10:00', rate: 138.0, ms: 5.49, cpu_ms: 1.38, io_ms: 1.4, lwlock_ms: 1.1, net_ms: 0.18, blks_read: 0.09, blks_hit: 12.4, rows: 4}
+      - {from: 'D-1 15:20:00', rate: 144.0, ms: 3.795, cpu_ms: 1.38, io_ms: 0.735, lwlock_ms: 0.675, net_ms: 0.18, blks_read: 0.09, blks_hit: 12.4, rows: 4}
+      - {from: 'D-1 15:20:30', rate: 148.2, ms: 2.6085, cpu_ms: 1.38, io_ms: 0.2695, lwlock_ms: 0.3775, net_ms: 0.18, blks_read: 0.09, blks_hit: 12.4, rows: 4}
+      - {from: 'D-1 15:21:00', rate: 150, ms: 2.1, cpu_ms: 1.38, io_ms: 0.07, lwlock_ms: 0.25, net_ms: 0.18, blks_read: 0.09, blks_hit: 12.4, rows: 4}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 721.109, ms: [1000, 2400]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 3561409928
+    load:
+      - {from: start, rate: 2.1, ms: 55.85, cpu_ms: 39.98, io_ms: 10.68, lwlock_ms: 2.13, net_ms: 0.35, blks_read: 66, blks_hit: 52000, rows: 14}
+      - {from: 'D-1 15:08:00', rate: 2.0832, ms: 78.3567, cpu_ms: 39.98, io_ms: 30.972, lwlock_ms: 2.8542, net_ms: 0.35, blks_read: 66, blks_hit: 52000, rows: 14}
+      - {from: 'D-1 15:09:00', rate: 2.0496, ms: 123.37, cpu_ms: 39.98, io_ms: 71.556, lwlock_ms: 4.3026, net_ms: 0.35, blks_read: 66, blks_hit: 52000, rows: 14}
+      - {from: 'D-1 15:10:00', rate: 1.932, ms: 280.917, cpu_ms: 39.98, io_ms: 213.6, lwlock_ms: 9.372, net_ms: 0.35, blks_read: 66, blks_hit: 52000, rows: 14}
+      - {from: 'D-1 15:20:00', rate: 2.016, ms: 168.384, cpu_ms: 39.98, io_ms: 112.14, lwlock_ms: 5.751, net_ms: 0.35, blks_read: 66, blks_hit: 52000, rows: 14}
+      - {from: 'D-1 15:20:30', rate: 2.0748, ms: 89.6101, cpu_ms: 39.98, io_ms: 41.118, lwlock_ms: 3.2163, net_ms: 0.35, blks_read: 66, blks_hit: 52000, rows: 14}
+      - {from: 'D-1 15:21:00', rate: 2.1, ms: 55.85, cpu_ms: 39.98, io_ms: 10.68, lwlock_ms: 2.13, net_ms: 0.35, blks_read: 66, blks_hit: 52000, rows: 14}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 221.88, ms: [1000, 2600]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 1497562210
+    load:
+      - {from: start, rate: 640, ms: 0.31, cpu_ms: 0.18, io_ms: 0.01, lwlock_ms: 0.06, net_ms: 0.04, blks_read: 0.015, blks_hit: 6.2, rows: 1, wal_bytes: 1460}
+      - {from: 'D-1 15:08:00', rate: 634.88, ms: 0.3604, cpu_ms: 0.18, io_ms: 0.029, lwlock_ms: 0.0804, net_ms: 0.04, blks_read: 0.015, blks_hit: 6.2, rows: 1, wal_bytes: 1460}
+      - {from: 'D-1 15:09:00', rate: 624.64, ms: 0.4612, cpu_ms: 0.18, io_ms: 0.067, lwlock_ms: 0.1212, net_ms: 0.04, blks_read: 0.015, blks_hit: 6.2, rows: 1, wal_bytes: 1460}
+      - {from: 'D-1 15:10:00', rate: 588.8, ms: 0.814, cpu_ms: 0.18, io_ms: 0.2, lwlock_ms: 0.264, net_ms: 0.04, blks_read: 0.015, blks_hit: 6.2, rows: 1, wal_bytes: 1460}
+      - {from: 'D-1 15:20:00', rate: 614.4, ms: 0.562, cpu_ms: 0.18, io_ms: 0.105, lwlock_ms: 0.162, net_ms: 0.04, blks_read: 0.015, blks_hit: 6.2, rows: 1, wal_bytes: 1460}
+      - {from: 'D-1 15:20:30', rate: 632.32, ms: 0.3856, cpu_ms: 0.18, io_ms: 0.0385, lwlock_ms: 0.0906, net_ms: 0.04, blks_read: 0.015, blks_hit: 6.2, rows: 1, wal_bytes: 1460}
+      - {from: 'D-1 15:21:00', rate: 640, ms: 0.31, cpu_ms: 0.18, io_ms: 0.01, lwlock_ms: 0.06, net_ms: 0.04, blks_read: 0.015, blks_hit: 6.2, rows: 1, wal_bytes: 1460}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 665.639, ms: [1000, 2000]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 3896604175
+    load:
+      - {from: start, rate: 28.4, ms: 10.5, cpu_ms: 5.8, io_ms: 1.35, lwlock_ms: 1.38, lock_ms: 1.46, net_ms: 0.2, blks_read: 1.85, blks_hit: 14.1, rows: 1, wal_bytes: 410}
+      - {from: 'D-1 15:08:00', rate: 28.1728, ms: 14.1792, cpu_ms: 5.8, io_ms: 3.915, lwlock_ms: 1.8492, lock_ms: 1.9345, net_ms: 0.2, blks_read: 1.85, blks_hit: 14.1, rows: 1, wal_bytes: 410}
+      - {from: 'D-1 15:09:00', rate: 27.7184, ms: 21.5376, cpu_ms: 5.8, io_ms: 9.045, lwlock_ms: 2.7876, lock_ms: 2.8835, net_ms: 0.2, blks_read: 1.85, blks_hit: 14.1, rows: 1, wal_bytes: 410}
+      - {from: 'D-1 15:10:00', rate: 26.128, ms: 47.292, cpu_ms: 5.8, io_ms: 27.0, lwlock_ms: 6.072, lock_ms: 6.205, net_ms: 0.2, blks_read: 1.85, blks_hit: 14.1, rows: 1, wal_bytes: 410}
+      - {from: 'D-1 15:20:00', rate: 27.264, ms: 28.896, cpu_ms: 5.8, io_ms: 14.175, lwlock_ms: 3.726, lock_ms: 3.8325, net_ms: 0.2, blks_read: 1.85, blks_hit: 14.1, rows: 1, wal_bytes: 410}
+      - {from: 'D-1 15:20:30', rate: 28.0592, ms: 16.0188, cpu_ms: 5.8, io_ms: 5.1975, lwlock_ms: 2.0838, lock_ms: 2.17175, net_ms: 0.2, blks_read: 1.85, blks_hit: 14.1, rows: 1, wal_bytes: 410}
+      - {from: 'D-1 15:21:00', rate: 28.4, ms: 10.5, cpu_ms: 5.8, io_ms: 1.35, lwlock_ms: 1.38, lock_ms: 1.46, net_ms: 0.2, blks_read: 1.85, blks_hit: 14.1, rows: 1, wal_bytes: 410}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 388.29, ms: [1000, 2800]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 2731198806
+    load:
+      - {from: start, rate: 1.45, ms: 220.52, cpu_ms: 154.07, io_ms: 54.09, lwlock_ms: 6.29, net_ms: 0.98, blks_read: 1056, blks_hit: 260000, rows: 38}
+      - {from: 'D-1 15:08:00', rate: 1.4384, ms: 328.229, cpu_ms: 154.07, io_ms: 156.861, lwlock_ms: 8.4286, net_ms: 0.98, blks_read: 1056, blks_hit: 260000, rows: 38}
+      - {from: 'D-1 15:09:00', rate: 1.4152, ms: 543.647, cpu_ms: 154.07, io_ms: 362.403, lwlock_ms: 12.7058, net_ms: 0.98, blks_read: 1056, blks_hit: 260000, rows: 38}
+      - {from: 'D-1 15:10:00', rate: 1.334, ms: 1297.61, cpu_ms: 154.07, io_ms: 1081.8, lwlock_ms: 27.676, net_ms: 0.98, blks_read: 1056, blks_hit: 260000, rows: 38}
+      - {from: 'D-1 15:20:00', rate: 1.392, ms: 759.066, cpu_ms: 154.07, io_ms: 567.945, lwlock_ms: 16.983, net_ms: 0.98, blks_read: 1056, blks_hit: 260000, rows: 38}
+      - {from: 'D-1 15:20:30', rate: 1.4326, ms: 382.084, cpu_ms: 154.07, io_ms: 208.247, lwlock_ms: 9.4979, net_ms: 0.98, blks_read: 1056, blks_hit: 260000, rows: 38}
+      - {from: 'D-1 15:21:00', rate: 1.45, ms: 220.52, cpu_ms: 154.07, io_ms: 54.09, lwlock_ms: 6.29, net_ms: 0.98, blks_read: 1056, blks_hit: 260000, rows: 38}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 4493.07, ms: [1050, 1700]}, {from: 'D-1 15:20:51', per_hour: 0}]
+  - id: 3185906247
+    load:
+      - {from: start, rate: 30.5, ms: 0.61, cpu_ms: 0.42, io_ms: 0.02, lwlock_ms: 0.06, net_ms: 0.08, blks_read: 0.02, blks_hit: 9.6, rows: 1}
+      - {from: 'D-1 15:08:00', rate: 30.256, ms: 0.6849, cpu_ms: 0.42, io_ms: 0.058, lwlock_ms: 0.0804, net_ms: 0.08, blks_read: 0.02, blks_hit: 9.6, rows: 1}
+      - {from: 'D-1 15:09:00', rate: 29.768, ms: 0.8347, cpu_ms: 0.42, io_ms: 0.134, lwlock_ms: 0.1212, net_ms: 0.08, blks_read: 0.02, blks_hit: 9.6, rows: 1}
+      - {from: 'D-1 15:10:00', rate: 28.06, ms: 1.359, cpu_ms: 0.42, io_ms: 0.4, lwlock_ms: 0.264, net_ms: 0.08, blks_read: 0.02, blks_hit: 9.6, rows: 1}
+      - {from: 'D-1 15:20:00', rate: 29.28, ms: 0.9845, cpu_ms: 0.42, io_ms: 0.21, lwlock_ms: 0.162, net_ms: 0.08, blks_read: 0.02, blks_hit: 9.6, rows: 1}
+      - {from: 'D-1 15:20:30', rate: 30.134, ms: 0.72235, cpu_ms: 0.42, io_ms: 0.077, lwlock_ms: 0.0906, net_ms: 0.08, blks_read: 0.02, blks_hit: 9.6, rows: 1}
+      - {from: 'D-1 15:21:00', rate: 30.5, ms: 0.61, cpu_ms: 0.42, io_ms: 0.02, lwlock_ms: 0.06, net_ms: 0.08, blks_read: 0.02, blks_hit: 9.6, rows: 1}
+    slow: [{from: start, per_hour: 0}, {from: 'D-1 15:10:02', per_hour: 332.82, ms: [1000, 2000]}, {from: 'D-1 15:20:51', per_hour: 0}]

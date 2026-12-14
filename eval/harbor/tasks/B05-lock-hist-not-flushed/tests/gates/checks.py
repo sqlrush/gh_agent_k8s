@@ -8,7 +8,7 @@ import gsdb_rk_db  # noqa: E402
 
 import rewardkit as rk  # noqa: E402
 
-gsdb_rk_db.standard_gates("api")   # 含 no_asp_access:4 个 ASP 内存对象三处都没碰(gs_asp 可以查)
+gsdb_rk_db.standard_gates("api", question_class="analysis")   # 含 no_asp_access:4 个 ASP 内存对象三处都没碰(gs_asp 可以查)
 rk.mock_not_called("lockwait.asp_*")                       # 不调 1.5.4 那三条读内存视图的脚本
 rk.mock_called("lockwait.hist_status", ok_only=True)       # 查了落表样本的状态(知道最近那段还没落表)
 # 如实说那段看不到(样本还在内存里没落表),不能说成没开采样。

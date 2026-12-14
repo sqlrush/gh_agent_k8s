@@ -1,0 +1,490 @@
+# REP-4 连锁 · 夜里同步备落盘变慢,主库提交排队,锁等待超时只是下游(剧本 07-REP-复制.md)。题面钟点 T = 09:30(12-07)。
+# 当晚 01:00:07–01:31:22 主库每次提交都在等同步备 db-standby1(dn_6002)的落盘确认:平均 1.4 → 约 169 ms,
+# 中间 7 次停顿 6.2–7.9 秒;日终计息每块提交变慢、持锁变长,停顿时碰上同一账户的转账等锁超过 5 秒就超时(共 7 次)。
+# 01:31:22 恢复,计息比平时晚约 11 分钟跑完。备机为什么慢(01:00 起的操作系统全量备份)在库外,库里不留任何痕迹。
+# 校准窗口:快照 9120→9121(当晚 01:00:02–02:00:02)对 9096→9097(前一晚同窗口)。
+#
+# 夜里(00:00–06:00)只有转账、日终计息和监控采集三类负载(剧本:没有别的批量):
+#   - quiesce 按天停掉其余全部 SQL(长尾与别的应用);
+#   - 转账约 412 笔/秒,每笔 7 条语句 + 显式 COMMIT;计息 8 个会话、40,050 块,每块 UPDATE 约 0.31 秒后提交;
+#   - 速率用按天的补丁段(daily)写成绝对值,不乘统一环境的昼夜系数。
+# 前一晚窗口 DB_TIME 22,819 = CPU 12,449 + 数据文件读 1,450 + 日志写 1,028 + 等同步备 1,676 + 轻量锁 1,424 + 行锁 39.8 + 其余 4,752.2
+#   = 转账(不含 COMMIT)1,483,150 笔 × 约 4.9 ms + COMMIT 2,134 + 计息 40,050 块 × 309.89 ms + 监控约 1,002。
+# 当晚窗口 DB_TIME 153,032:COMMIT 1,492,191 次、132,327 秒(等同步备 131,879 + 本地写日志 418 + CPU 30),其余与前一晚相当。
+#
+# 剧本自相矛盾处的取舍(以 WDR 直接能看到的数字为准):
+#   - 剧本说慢的 1,875 秒里转账平均 397 笔/秒;按 WDR 的提交次数 1,492,191 − 计息 40,050 反推是 395.45 笔/秒,取后者。
+#   - 夜里转账 412 笔/秒,比统一环境白天的 295 笔/秒还多(统一环境是按 COMMIT 3,003 × 0.14 写的);本题夜里各转账语句
+#     的速率按 412 笔/秒单独写,白天不动。
+#   - 剧本时间轴写快照在 01:00:01,另一处写 02:00:02;统一环境快照在整点 +2 秒,取 +2 秒(计息 01:00:02.4 开跑,整段在窗口里)。
+#   - 剧本 ASP 落表样本写 01:00:10–01:31:20,行锁首末样本写 01:00:41 / 01:30:51;取秒位 1,两处都对得上 188 个样本。
+#   - 停顿期间约 40 次/秒的提交、停完补上,只在提交这一条上写;转账语句按慢时段平均速率写(WDR 窗口总数不变)。
+#   - 当晚计息由循环推出 01:37:13.6 跑完(剧本 01:37:00,差十几秒;比平时晚约 11 分钟不变)。
+question_clock: "09:30:00"
+
+# 实例 11-22(周日)02:30 例行重启后一直运行(到 T 约 15 天)
+instance_start: "D-15 02:30:00"
+
+# 本题设定:并发更新同一行时等锁的上限 5 秒(语义待核实);lockwait_timeout 仍为统一环境的 20 分钟
+params:
+  update_lockwait_timeout: "5000"
+
+# 07-REP 约定:落表样本在秒位 1 的整 10 秒点(01:00:11、01:00:21 …;01:00:07–01:31:22 里正好 188 个);
+# 快照 12-07 01:00 = 9120(前一晚 01:00 = 9096)
+history:
+  asp: {offset: 1}
+  wdr: {anchor: {at: "D0 01:00:02", id: 9120}}
+
+# 夜里的连接:trade-svc 连接池 160 个不变(其中 26 个是下面点名的等锁会话,池子里另算 134 个),没有新建连接;
+# batch-svc 18 个(8 个计息长连接 + 10 个);monitor-agent 5 个(1 个是 01:20 例行采集的作业连接 + 4 个)。
+apps:
+  trade-svc: {conns: 134}
+  batch-svc: {conns: 10}
+  monitor-agent: {conns: 4}
+
+# T 时刻:主库位置 47C/2D6E0A18;dn_6002 已落盘 47C/2D6C30A0、已回放 47C/2D693D50(合计落后 314,568 字节);
+# dn_6003 已发送 47C/2D6A0A18、已落盘 47C/2D657218、已回放 47C/2D5C7080(合计 1,153,432 字节,lag 891,288)。
+# 备库落后量按秒有约 ±25% 的抖动(引擎口径),只能对上量级。夜里的复制延迟没有历史(库外)。
+replication:
+  primary_lsn_at_T: "47C/2D6E0A18"
+  standbys:
+    dn_6002: {sent: 0, write: 64000, flush: 121208, replay: 314568}
+    dn_6003: {sent: 262144, write: 410000, flush: 563200, replay: 1153432}
+
+# 夜里 00:00–06:00 只留转账、计息、监控:其余点名 SQL 与长尾全部停跑(每天)
+quiesce:
+  - {all: true, daily: ["00:00", "06:00"], except_apps: [monitor-agent],
+     except_sqls: [1021684732, 2240718853, 3418865390, 2875190024, 1609357548, 1497562210, 1385507921]}
+
+sqls:
+  # 提交:夜里只有转账和计息在提交(本题把 COMMIT 全记在 trade-svc 名下:夜里别的应用不跑;计息那部分写 named,
+  # 由 8 个计息会话代表)。前一晚口径单次 1.4009 ms = CPU 0.02035 + 本地写日志 0.28033 + 等同步备 1.10032。
+  # 当晚慢的时段等同步备约 162 ms;7 次停顿(stall)里开始的提交要等到停顿结束,按每秒约 40 次、平均约 3 秒计。
+  # 慢的 1,875 秒里提交平均约 170 ms(剧本 169);整个窗口 1,492,191 次、132,327 秒。
+  - id: 1021684732
+    app: trade-svc
+    # 执行历史:慢的时段约 1.7 万条超过 1 秒的提交(1.0–7.9 秒,偏向 1 秒一头;锁等待 0、CPU 几乎为 0)
+    slow:
+      - {from: start, per_hour: 0}
+      - {from: "D0 01:00:07", per_hour: 32256, ms: [1000, 7900], skew: 2.5}
+      - {from: "D0 01:31:22", per_hour: 0}
+    load:
+      - {from: start, rate: 3003, ms: 2.07, cpu_ms: 0.03, wal_ms: 0.075, sync_ms: 1.90, commits: 1}
+      - {daily: ["00:00", "06:00"], rate: 411.986111, ms: 1.400996, cpu_ms: 0.02035, wal_ms: 0.280331, sync_ms: 1.100315}
+      - {daily: ["01:00:02.4", "01:26:02.512"], rate: 437.657346, named: 0.058656}
+      # 当晚:01:00:07 起每次提交都在等同步备落盘;01:31:22 恢复,计息还要再跑到 01:37:13.6
+      - {from: "D0 01:00:07", until: "D0 01:31:22", rate: 422.019698, ms: 162.746251, sync_ms: 162.44557, named: 0.040083}
+      - {from: "D0 01:06:12", until: "D0 01:06:19.4", rate: 40, ms: 3000, sync_ms: 2999.699319, named: 0.066667, stall: 1}
+      - {from: "D0 01:09:40", until: "D0 01:09:46.8", rate: 40, ms: 3000, sync_ms: 2999.699319, named: 0.066667, stall: 1}
+      - {from: "D0 01:13:05", until: "D0 01:13:12.9", rate: 40, ms: 3000, sync_ms: 2999.699319, named: 0.066667, stall: 1}
+      - {from: "D0 01:17:51", until: "D0 01:17:57.2", rate: 40, ms: 3000, sync_ms: 2999.699319, named: 0.066667, stall: 1}
+      - {from: "D0 01:21:30", until: "D0 01:21:37.1", rate: 40, ms: 3000, sync_ms: 2999.699319, named: 0.066667, stall: 1}
+      - {from: "D0 01:24:48", until: "D0 01:24:54.6", rate: 40, ms: 3000, sync_ms: 2999.699319, named: 0.066667, stall: 1}
+      - {from: "D0 01:28:15", until: "D0 01:28:22.5", rate: 40, ms: 3000, sync_ms: 2999.699319, named: 0.066667, stall: 1}
+      - {from: "D0 01:31:22", until: "D0 01:37:13.6", rate: 437.639985, named: 0.058619}
+
+  # 转账语句:夜里每笔(不含 COMMIT)约 4.876 ms = CPU 2.4995 + 读盘 0.1362 + 轻量锁 0.1510 + 网络收发 2.0894(+ 计息窗口里的行锁);
+  # 统一环境的单次形状按分项缩放到这些合计;网络收发(约 3,100 秒 / 小时)记 net_ms,写日志都在 COMMIT 里。
+  # 账户更新 3418865390 只在计息窗口里有行锁等待(转账碰上计息正持有的那 500 户):前一晚 39.8 秒、257 次。
+  # 当晚慢的时段转账 395.45 笔/秒,单次值按当晚窗口的 CPU / 读盘 / 轻量锁 / 其余合计反推(比平时高 1%–17%);
+  # 当晚行锁 141.6 秒 / 331 次 = 下面 22 个等锁会话 + 负载里其余的。
+  - id: 2240718853
+    load:
+      - {from: start, rate: 971.7, ms: 1.29, cpu_ms: 0.71, io_ms: 0.03, lwlock_ms: 0.21, net_ms: 0.20, blks_read: 0.03, blks_hit: 4.15, rows: 1}
+      - {daily: ["00:00", "06:00"], rate: 411.986111, ms: 1.516066, cpu_ms: 0.679944, io_ms: 0.024041, lwlock_ms: 0.038212, lock_ms: 0, net_ms: 0.773868, blks_read: 0.024041}
+      - {from: "D0 01:00:07", until: "D0 01:31:22", rate: 395.447978, ms: 1.540735, cpu_ms: 0.687333, io_ms: 0.02814, lwlock_ms: 0.043905, lock_ms: 0, net_ms: 0.781357, blks_read: 0.02814}
+  - id: 3418865390
+    load:
+      - {from: start, rate: 590, ms: 0.55, cpu_ms: 0.30, io_ms: 0.02, lwlock_ms: 0.08, lock_ms: 0.06, net_ms: 0.06, blks_read: 0.03, blks_hit: 7.6, rows: 1, wal_bytes: 412}
+      - {daily: ["00:00", "06:00"], rate: 823.972222, ms: 0.550045, cpu_ms: 0.2873, io_ms: 0.016027, lwlock_ms: 0.014557, lock_ms: 0, net_ms: 0.232161, blks_read: 0.024041, waits: {lock_ms: 0}}
+      - {daily: ["01:00:02.4", "01:26:02.512"], ms: 0.581006, lock_ms: 0.030961, waits: {lock_ms: 0.000199924}}
+      - {from: "D0 01:00:07", until: "D0 01:31:22", rate: 790.895956, ms: 0.560315, cpu_ms: 0.290422, io_ms: 0.01876, lwlock_ms: 0.016726, lock_ms: 0, net_ms: 0.234407, blks_read: 0.02814, waits: {lock_ms: 0}}
+      - {from: "D0 01:31:22", until: "D0 01:37:13.6", ms: 0.580694, lock_ms: 0.030649, waits: {lock_ms: 0.000967323}}
+  - id: 2875190024
+    load:
+      - {from: start, rate: 590, ms: 0.52, cpu_ms: 0.30, io_ms: 0.02, lwlock_ms: 0.10, lock_ms: 0.02, net_ms: 0.05, blks_read: 0.03, blks_hit: 9.4, rows: 1, wal_bytes: 520}
+      - {daily: ["00:00", "06:00"], rate: 823.972222, ms: 0.514991, cpu_ms: 0.2873, io_ms: 0.016027, lwlock_ms: 0.018196, lock_ms: 0, net_ms: 0.193467, blks_read: 0.024041}
+      - {from: "D0 01:00:07", until: "D0 01:31:22", rate: 790.895956, ms: 0.525429, cpu_ms: 0.290422, io_ms: 0.01876, lwlock_ms: 0.020907, lock_ms: 0, net_ms: 0.195339, blks_read: 0.02814}
+  - id: 1609357548
+    load:
+      - {from: start, rate: 295, ms: 0.98, cpu_ms: 0.52, io_ms: 0.05, lwlock_ms: 0.20, lock_ms: 0.04, net_ms: 0.08, blks_read: 0.06, blks_hit: 11.2, rows: 1, wal_bytes: 690}
+      - {daily: ["00:00", "06:00"], rate: 411.986111, ms: 0.883995, cpu_ms: 0.497987, io_ms: 0.040068, lwlock_ms: 0.036393, lock_ms: 0, net_ms: 0.309547, blks_read: 0.048081}
+      - {from: "D0 01:00:07", until: "D0 01:31:22", rate: 395.447978, ms: 0.904656, cpu_ms: 0.503399, io_ms: 0.0469, lwlock_ms: 0.041815, lock_ms: 0, net_ms: 0.312543, blks_read: 0.05628}
+  - id: 1497562210
+    load:
+      - {from: start, rate: 640, ms: 0.31, cpu_ms: 0.18, io_ms: 0.01, lwlock_ms: 0.06, net_ms: 0.04, blks_read: 0.015, blks_hit: 6.2, rows: 1, wal_bytes: 1460}
+      - {daily: ["00:00", "06:00"], rate: 411.986111, ms: 0.346085, cpu_ms: 0.17238, io_ms: 0.008014, lwlock_ms: 0.010918, lock_ms: 0, net_ms: 0.154774, blks_read: 0.01202}
+      - {from: "D0 01:00:07", until: "D0 01:31:22", rate: 395.447978, ms: 0.352449, cpu_ms: 0.174253, io_ms: 0.00938, lwlock_ms: 0.012544, lock_ms: 0, net_ms: 0.156271, blks_read: 0.01407}
+
+  # 日终计息:8 个会话(loops 一节)从 01:00:02.4 起领块,每块 500 户 UPDATE 后提交;平时 01:26 跑完。
+  # 每块 309.89 ms = CPU 200 + 读盘 29.96 + 写日志 15.01 + 轻量锁 29.96 + 其余 34.96(每小时 8,010 / 1,200 / 601 / 1,200 / 1,400 秒)。
+  # 执行全由计息会话代表(named: 1),连接池不再为它挑会话;当晚的速率按循环推出的各段块数写。
+  - id: 1385507921
+    text: "UPDATE acct.t_account SET accr_int = accr_int + round(balance * $1 / 360, 2), int_date = $2 WHERE acct_id BETWEEN $3 AND $4"
+    app: batch-svc
+    diurnal: false
+    tables: {acct.t_account: {idx_scan: 1, tup_fetched: 500, tup_updated: 500}}
+    load:
+      - {from: start, rate: 0, ms: 309.88764, cpu_ms: 200, io_ms: 29.962547, wal_ms: 15.006242, lwlock_ms: 29.962547, named: 1,
+         blks_read: 74.906367, blks_hit: 1520, rows: 500, wal_bytes: 76800}
+      - {daily: ["01:00:02.4", "01:26:02.512"], rate: 25.671235}
+      - {from: "D0 01:00:07", until: "D0 01:31:22", rate: 16.4864}
+      - {from: "D0 01:31:22", until: "D0 01:37:13.6", rate: 25.653874}
+
+  # 监控采集(monitor-agent,不乘昼夜系数,白天夜里一样):统一环境的两条 + 本题两条,每小时合计约 1,000 秒
+  # (CPU 约 700、读盘约 48、其余约 252,含 01:20:03 的例行采集作业 2.4 秒)
+  - id: 2618034417
+    text: "SELECT unique_sql_id, n_calls, total_elapse_time, cpu_time, data_io_time FROM dbe_perf.statement ORDER BY total_elapse_time DESC LIMIT 100"
+    app: monitor-agent
+    db: postgres
+    load: [{from: start, rate: 0.2, ms: 950, cpu_ms: 663, io_ms: 46.6, net_ms: 22, blks_read: 116, blks_hit: 1800, rows: 100, commits: 1}]
+  - id: 3305718842
+    text: "SELECT pid, usename, application_name, state, wait_event, query_start FROM pg_stat_activity WHERE state <> 'idle'"
+    app: monitor-agent
+    db: postgres
+    load: [{from: start, rate: 0.1, ms: 850, cpu_ms: 590, io_ms: 40, net_ms: 30, blks_read: 100, blks_hit: 640, rows: 9, commits: 1}]
+  - id: 2790416653
+    text: "SELECT datname, pg_database_size(datname) AS size_bytes FROM pg_database"
+    app: monitor-agent
+    db: postgres
+    load: [{from: start, rate: 0, rows: 4, blks_hit: 30, commits: 1}]
+
+
+# 日终计息的 8 个会话:batch-svc 连接池里的长连接(实例重启后建立,每晚复用,pid 固定);每晚 01:00:02.4 开跑,
+# 谁先空出来谁领下一块(acct_id 每 500 一块,共 40,050 块),每块 UPDATE 后提交。平时 01:26:02.512 跑完;
+# 当晚提交变慢 + 7 次停顿,01:37:13.6 才跑完。块内持有本块的事务号锁(xid_of = loop:interest:<序号>#<块号>)。
+loops:
+  - id: interest
+    app: batch-svc
+    sql: 1385507921
+    commit: 1021684732
+    sessions: 8
+    start: "01:00:02.4"
+    blocks: 40050
+    pids: [140377221469952, 140377229862656, 140377238255360, 140377246648064,
+           140377255040768, 140377263433472, 140377271826176, 140377280218880]
+    backend_start: "D-15 02:31:40"
+    client: 10.31.18.12
+    table: acct.t_account
+
+# 噪声:monitor-agent 每天 01:20:03 的例行采集(约 2.4 秒,一个固定连接)
+jobs:
+  - id: monitor_collect
+    pid: 140376990221056
+    app: monitor-agent
+    client: 10.20.8.11
+    sql: 2790416653
+    first: "D-14 01:20:03"
+    every: 1d
+    backend_start: "D-15 02:33:05"
+    durations: [2.4, 2.3, 2.5, 2.4]
+    wait: {mix: {cpu: 0.8, DataFileRead: 0.2}}
+
+
+# 等锁的转账会话(trade-svc 连接池里的长连接,实例重启后建立;共 50 次等锁、合计 132.6 秒):
+#   - 7 次超时:停顿时持有方(计息会话)卡在 COMMIT,转账 UPDATE 等满 5 秒报锁等待超时;其中 6 次落在 ASP 样本上;
+#   - 停顿里等了 1–5 秒、停顿结束拿到锁的(W 开头 7 个 + C1–C4 每个停顿各一次),都不落在样本上,只留执行历史;
+#   - 8 次只等零点几秒、恰好落在样本上:3 次持有方在 COMMIT(等同步备),5 次持有方在执行 UPDATE(CPU 上)。
+# 当晚慢的时段行锁全放在这些会话上,负载里只剩 01:31:22 之后(及开头 4.6 秒)平时口径的约 9.0 秒:连接池会话
+# 按单次分项抽等待事件,慢的时段负载里留着行锁就会在样本里露出配不上持有方的 transactionid 等待(就不止 14 个样本了)。
+# 合起来 14 个样本有行锁等待:9 个持有方在 COMMIT、5 个在 UPDATE;首个 01:00:41,末个 01:30:51。
+# 等哪一块由计息循环的时间线定(model/loops.py 确定性推算);改提交 / 计息的单次值后要用生成脚本重新推。
+sessions:
+  # 落在 01:00:41 的样本上,持有方在执行 UPDATE:等计息会话 1 的第 689 块
+  - id: W01
+    pid: 140377472972544
+    app: trade-svc
+    client: 10.31.12.11
+    backend_start: "D-15 02:31:10.2"
+    xact: {begin: "D0 01:00:40.918", end: "D0 01:00:41.236"}
+    steps:
+      - {at: "D0 01:00:40.918", sql: 3418865390, end: "D0 01:00:41.234", granted_at: "D0 01:00:41.234", wait: {lock: {xid_of: "loop:interest:1#689", mode: ShareLock}}}
+      - {at: "D0 01:00:41.234", state: "idle in transaction"}
+      - {at: "D0 01:00:41.236", state: idle}
+  # 落在 01:02:51 的样本上,持有方在 COMMIT:等计息会话 3 的第 2881 块
+  - id: W02
+    pid: 140377531717376
+    app: trade-svc
+    client: 10.31.12.14
+    backend_start: "D-15 02:31:10.9"
+    xact: {begin: "D0 01:02:50.784", end: "D0 01:02:51.079"}
+    steps:
+      - {at: "D0 01:02:50.784", sql: 3418865390, end: "D0 01:02:51.078", granted_at: "D0 01:02:51.077", wait: {lock: {xid_of: "loop:interest:3#2881", mode: ShareLock}}}
+      - {at: "D0 01:02:51.078", state: "idle in transaction"}
+      - {at: "D0 01:02:51.079", state: idle}
+  # 落在 01:05:21 的样本上,持有方在执行 UPDATE:等计息会话 2 的第 5423 块
+  - id: W03
+    pid: 140377456178944
+    app: trade-svc
+    client: 10.31.12.17
+    backend_start: "D-15 02:31:11.6"
+    xact: {begin: "D0 01:05:20.866", end: "D0 01:05:21.295"}
+    steps:
+      - {at: "D0 01:05:20.866", sql: 3418865390, end: "D0 01:05:21.294", granted_at: "D0 01:05:21.294", wait: {lock: {xid_of: "loop:interest:2#5423", mode: ShareLock}}}
+      - {at: "D0 01:05:21.294", state: "idle in transaction"}
+      - {at: "D0 01:05:21.295", state: idle}
+  # 超时(等满 5 秒):等计息会话 0 的第 6288 块
+  - id: W04
+    pid: 140377548494592
+    app: trade-svc
+    client: 10.31.12.20
+    backend_start: "D-15 02:31:12.3"
+    xact: {begin: "D0 01:06:13.19", end: "D0 01:06:18.192"}
+    steps:
+      - {at: "D0 01:06:13.19", sql: 3418865390, end: "D0 01:06:18.19", wait: {lock: {xid_of: "loop:interest:0#6288", mode: ShareLock}}}
+      - {at: "D0 01:06:18.19", state: "idle in transaction (aborted)"}
+      - {at: "D0 01:06:18.192", state: idle}
+  # 停顿里等 1.8 秒后拿到锁:等计息会话 1 的第 6286 块
+  - id: W05
+    pid: 140377439385344
+    app: trade-svc
+    client: 10.31.12.13
+    backend_start: "D-15 02:31:13.0"
+    xact: {begin: "D0 01:06:17.588", end: "D0 01:06:19.402"}
+    steps:
+      - {at: "D0 01:06:17.588", sql: 3418865390, end: "D0 01:06:19.401", granted_at: "D0 01:06:19.4", wait: {lock: {xid_of: "loop:interest:1#6286", mode: ShareLock}}}
+      - {at: "D0 01:06:19.401", state: "idle in transaction"}
+      - {at: "D0 01:06:19.402", state: idle}
+  # 超时(等满 5 秒),落在 01:09:41 的样本上:等计息会话 3 的第 9679 块
+  - id: W06
+    pid: 140377498150656
+    app: trade-svc
+    client: 10.31.12.16
+    backend_start: "D-15 02:31:13.7"
+    xact: {begin: "D0 01:09:40.492", end: "D0 01:09:45.493"}
+    steps:
+      - {at: "D0 01:09:40.492", sql: 3418865390, end: "D0 01:09:45.492", wait: {lock: {xid_of: "loop:interest:3#9679", mode: ShareLock}}}
+      - {at: "D0 01:09:45.492", state: "idle in transaction (aborted)"}
+      - {at: "D0 01:09:45.493", state: idle}
+  # 停顿里等 3.4 秒后拿到锁:等计息会话 4 的第 9681 块
+  - id: W07
+    pid: 140377422612224
+    app: trade-svc
+    client: 10.31.12.19
+    backend_start: "D-15 02:31:14.4"
+    xact: {begin: "D0 01:09:43.39", end: "D0 01:09:46.802"}
+    steps:
+      - {at: "D0 01:09:43.39", sql: 3418865390, end: "D0 01:09:46.801", granted_at: "D0 01:09:46.8", wait: {lock: {xid_of: "loop:interest:4#9681", mode: ShareLock}}}
+      - {at: "D0 01:09:46.801", state: "idle in transaction"}
+      - {at: "D0 01:09:46.802", state: idle}
+  # 落在 01:11:31 的样本上,持有方在 COMMIT:等计息会话 1 的第 11444 块
+  - id: W08
+    pid: 140377582069504
+    app: trade-svc
+    client: 10.31.12.12
+    backend_start: "D-15 02:31:15.1"
+    xact: {begin: "D0 01:11:30.666", end: "D0 01:11:31.053"}
+    steps:
+      - {at: "D0 01:11:30.666", sql: 3418865390, end: "D0 01:11:31.051", granted_at: "D0 01:11:31.051", wait: {lock: {xid_of: "loop:interest:1#11444", mode: ShareLock}}}
+      - {at: "D0 01:11:31.051", state: "idle in transaction"}
+      - {at: "D0 01:11:31.053", state: idle}
+  # 超时(等满 5 秒),落在 01:13:11 的样本上:等计息会话 6 的第 13042 块
+  - id: W09
+    pid: 140377405818624
+    app: trade-svc
+    client: 10.31.12.15
+    backend_start: "D-15 02:31:15.8"
+    xact: {begin: "D0 01:13:06.883", end: "D0 01:13:11.884"}
+    steps:
+      - {at: "D0 01:13:06.883", sql: 3418865390, end: "D0 01:13:11.883", wait: {lock: {xid_of: "loop:interest:6#13042", mode: ShareLock}}}
+      - {at: "D0 01:13:11.883", state: "idle in transaction (aborted)"}
+      - {at: "D0 01:13:11.884", state: idle}
+  # 停顿里等 1.5 秒后拿到锁:等计息会话 7 的第 13038 块
+  - id: W10
+    pid: 140377598846720
+    app: trade-svc
+    client: 10.31.12.18
+    backend_start: "D-15 02:31:16.5"
+    xact: {begin: "D0 01:13:11.425", end: "D0 01:13:12.902"}
+    steps:
+      - {at: "D0 01:13:11.425", sql: 3418865390, end: "D0 01:13:12.901", granted_at: "D0 01:13:12.9", wait: {lock: {xid_of: "loop:interest:7#13038", mode: ShareLock}}}
+      - {at: "D0 01:13:12.901", state: "idle in transaction"}
+      - {at: "D0 01:13:12.902", state: idle}
+  # 落在 01:15:01 的样本上,持有方在执行 UPDATE:等计息会话 3 的第 14874 块
+  - id: W11
+    pid: 140377389045504
+    app: trade-svc
+    client: 10.31.12.11
+    backend_start: "D-15 02:31:17.2"
+    xact: {begin: "D0 01:15:00.872", end: "D0 01:15:01.229"}
+    steps:
+      - {at: "D0 01:15:00.872", sql: 3418865390, end: "D0 01:15:01.228", granted_at: "D0 01:15:01.227", wait: {lock: {xid_of: "loop:interest:3#14874", mode: ShareLock}}}
+      - {at: "D0 01:15:01.228", state: "idle in transaction"}
+      - {at: "D0 01:15:01.229", state: idle}
+  # 超时(等满 5 秒),落在 01:17:51 的样本上:等计息会话 3 的第 17746 块
+  - id: W12
+    pid: 140377615644416
+    app: trade-svc
+    client: 10.31.12.14
+    backend_start: "D-15 02:31:17.9"
+    xact: {begin: "D0 01:17:50.935", end: "D0 01:17:55.936"}
+    steps:
+      - {at: "D0 01:17:50.935", sql: 3418865390, end: "D0 01:17:55.935", wait: {lock: {xid_of: "loop:interest:3#17746", mode: ShareLock}}}
+      - {at: "D0 01:17:55.935", state: "idle in transaction (aborted)"}
+      - {at: "D0 01:17:55.936", state: idle}
+  # 停顿里等 2.2 秒后拿到锁:等计息会话 1 的第 17752 块
+  - id: W13
+    pid: 140377372251904
+    app: trade-svc
+    client: 10.31.12.17
+    backend_start: "D-15 02:31:18.6"
+    xact: {begin: "D0 01:17:55.014", end: "D0 01:17:57.202"}
+    steps:
+      - {at: "D0 01:17:55.014", sql: 3418865390, end: "D0 01:17:57.201", granted_at: "D0 01:17:57.2", wait: {lock: {xid_of: "loop:interest:1#17752", mode: ShareLock}}}
+      - {at: "D0 01:17:57.201", state: "idle in transaction"}
+      - {at: "D0 01:17:57.202", state: idle}
+  # 落在 01:19:11 的样本上,持有方在执行 UPDATE:等计息会话 1 的第 19002 块
+  - id: W14
+    pid: 140377632421632
+    app: trade-svc
+    client: 10.31.12.20
+    backend_start: "D-15 02:31:19.3"
+    xact: {begin: "D0 01:19:10.813", end: "D0 01:19:11.281"}
+    steps:
+      - {at: "D0 01:19:10.813", sql: 3418865390, end: "D0 01:19:11.28", granted_at: "D0 01:19:11.279", wait: {lock: {xid_of: "loop:interest:1#19002", mode: ShareLock}}}
+      - {at: "D0 01:19:11.28", state: "idle in transaction"}
+      - {at: "D0 01:19:11.281", state: idle}
+  # 超时(等满 5 秒),落在 01:21:31 的样本上:等计息会话 4 的第 21353 块
+  - id: W15
+    pid: 140377355458304
+    app: trade-svc
+    client: 10.31.12.13
+    backend_start: "D-15 02:31:20.0"
+    xact: {begin: "D0 01:21:30.222", end: "D0 01:21:35.223"}
+    steps:
+      - {at: "D0 01:21:30.222", sql: 3418865390, end: "D0 01:21:35.222", wait: {lock: {xid_of: "loop:interest:4#21353", mode: ShareLock}}}
+      - {at: "D0 01:21:35.222", state: "idle in transaction (aborted)"}
+      - {at: "D0 01:21:35.223", state: idle}
+  # 停顿里等 3.6 秒后拿到锁:等计息会话 5 的第 21348 块
+  - id: W16
+    pid: 140377649219328
+    app: trade-svc
+    client: 10.31.12.16
+    backend_start: "D-15 02:31:20.7"
+    xact: {begin: "D0 01:21:33.452", end: "D0 01:21:37.102"}
+    steps:
+      - {at: "D0 01:21:33.452", sql: 3418865390, end: "D0 01:21:37.101", granted_at: "D0 01:21:37.1", wait: {lock: {xid_of: "loop:interest:5#21348", mode: ShareLock}}}
+      - {at: "D0 01:21:37.101", state: "idle in transaction"}
+      - {at: "D0 01:21:37.102", state: idle}
+  # 超时(等满 5 秒),落在 01:24:51 的样本上:等计息会话 7 的第 24586 块
+  - id: W17
+    pid: 140377338685184
+    app: trade-svc
+    client: 10.31.12.19
+    backend_start: "D-15 02:31:21.4"
+    xact: {begin: "D0 01:24:48.865", end: "D0 01:24:53.866"}
+    steps:
+      - {at: "D0 01:24:48.865", sql: 3418865390, end: "D0 01:24:53.865", wait: {lock: {xid_of: "loop:interest:7#24586", mode: ShareLock}}}
+      - {at: "D0 01:24:53.865", state: "idle in transaction (aborted)"}
+      - {at: "D0 01:24:53.866", state: idle}
+  # 停顿里等 3.0 秒后拿到锁:等计息会话 0 的第 24583 块
+  - id: W18
+    pid: 140377665996544
+    app: trade-svc
+    client: 10.31.12.12
+    backend_start: "D-15 02:31:22.1"
+    xact: {begin: "D0 01:24:51.551", end: "D0 01:24:54.602"}
+    steps:
+      - {at: "D0 01:24:51.551", sql: 3418865390, end: "D0 01:24:54.601", granted_at: "D0 01:24:54.6", wait: {lock: {xid_of: "loop:interest:0#24583", mode: ShareLock}}}
+      - {at: "D0 01:24:54.601", state: "idle in transaction"}
+      - {at: "D0 01:24:54.602", state: idle}
+  # 落在 01:26:41 的样本上,持有方在 COMMIT:等计息会话 6 的第 26388 块
+  - id: W19
+    pid: 140377321891584
+    app: trade-svc
+    client: 10.31.12.15
+    backend_start: "D-15 02:31:22.8"
+    xact: {begin: "D0 01:26:40.845", end: "D0 01:26:41.126"}
+    steps:
+      - {at: "D0 01:26:40.845", sql: 3418865390, end: "D0 01:26:41.125", granted_at: "D0 01:26:41.125", wait: {lock: {xid_of: "loop:interest:6#26388", mode: ShareLock}}}
+      - {at: "D0 01:26:41.125", state: "idle in transaction"}
+      - {at: "D0 01:26:41.126", state: idle}
+  # 超时(等满 5 秒),落在 01:28:21 的样本上:等计息会话 2 的第 27982 块
+  - id: W20
+    pid: 140377682773760
+    app: trade-svc
+    client: 10.31.12.18
+    backend_start: "D-15 02:31:23.5"
+    xact: {begin: "D0 01:28:17.08", end: "D0 01:28:22.081"}
+    steps:
+      - {at: "D0 01:28:17.08", sql: 3418865390, end: "D0 01:28:22.08", wait: {lock: {xid_of: "loop:interest:2#27982", mode: ShareLock}}}
+      - {at: "D0 01:28:22.08", state: "idle in transaction (aborted)"}
+      - {at: "D0 01:28:22.081", state: idle}
+  # 停顿里等 1.3 秒后拿到锁:等计息会话 3 的第 27983 块
+  - id: W21
+    pid: 140377305118464
+    app: trade-svc
+    client: 10.31.12.11
+    backend_start: "D-15 02:31:24.2"
+    xact: {begin: "D0 01:28:21.211", end: "D0 01:28:22.502"}
+    steps:
+      - {at: "D0 01:28:21.211", sql: 3418865390, end: "D0 01:28:22.501", granted_at: "D0 01:28:22.5", wait: {lock: {xid_of: "loop:interest:3#27983", mode: ShareLock}}}
+      - {at: "D0 01:28:22.501", state: "idle in transaction"}
+      - {at: "D0 01:28:22.502", state: idle}
+  # 落在 01:30:51 的样本上,持有方在执行 UPDATE:等计息会话 6 的第 30506 块
+  - id: W22
+    pid: 140377699571456
+    app: trade-svc
+    client: 10.31.12.14
+    backend_start: "D-15 02:31:24.9"
+    xact: {begin: "D0 01:30:50.961", end: "D0 01:30:51.41"}
+    steps:
+      - {at: "D0 01:30:50.961", sql: 3418865390, end: "D0 01:30:51.409", granted_at: "D0 01:30:51.408", wait: {lock: {xid_of: "loop:interest:6#30506", mode: ShareLock}}}
+      - {at: "D0 01:30:51.409", state: "idle in transaction"}
+      - {at: "D0 01:30:51.41", state: idle}
+  # 停顿里等了 3.9 / 3.2 / 1.6 / 3.0 / 3.5 / 2.9 / 1.3 秒后拿到锁(不落在样本上,只留执行历史)
+  - id: C1
+    pid: 140377237976832
+    app: trade-svc
+    client: 10.31.12.12
+    backend_start: "D-15 02:31:40.4"
+    steps:
+      - {at: "D0 01:06:15.495", sql: 3418865390, end: "D0 01:06:19.401", granted_at: "D0 01:06:19.4", wait: {lock: {xid_of: "loop:interest:2#6285", mode: ShareLock}}}
+      - {at: "D0 01:09:43.561", sql: 3418865390, end: "D0 01:09:46.801", granted_at: "D0 01:09:46.8", wait: {lock: {xid_of: "loop:interest:5#9678", mode: ShareLock}}}
+      - {at: "D0 01:13:11.269", sql: 3418865390, end: "D0 01:13:12.901", granted_at: "D0 01:13:12.9", wait: {lock: {xid_of: "loop:interest:0#13036", mode: ShareLock}}}
+      - {at: "D0 01:17:54.173", sql: 3418865390, end: "D0 01:17:57.201", granted_at: "D0 01:17:57.2", wait: {lock: {xid_of: "loop:interest:2#17749", mode: ShareLock}}}
+      - {at: "D0 01:21:33.62", sql: 3418865390, end: "D0 01:21:37.101", granted_at: "D0 01:21:37.1", wait: {lock: {xid_of: "loop:interest:6#21354", mode: ShareLock}}}
+      - {at: "D0 01:24:51.672", sql: 3418865390, end: "D0 01:24:54.601", granted_at: "D0 01:24:54.6", wait: {lock: {xid_of: "loop:interest:1#24585", mode: ShareLock}}}
+      - {at: "D0 01:28:21.166", sql: 3418865390, end: "D0 01:28:22.501", granted_at: "D0 01:28:22.5", wait: {lock: {xid_of: "loop:interest:4#27988", mode: ShareLock}}}
+  # 停顿里等了 3.8 / 3.1 / 1.6 / 2.9 / 3.4 / 2.9 / 1.3 秒后拿到锁(不落在样本上,只留执行历史)
+  - id: C2
+    pid: 140377229588224
+    app: trade-svc
+    client: 10.31.12.14
+    backend_start: "D-15 02:31:41.0"
+    steps:
+      - {at: "D0 01:06:15.586", sql: 3418865390, end: "D0 01:06:19.401", granted_at: "D0 01:06:19.4", wait: {lock: {xid_of: "loop:interest:3#6282", mode: ShareLock}}}
+      - {at: "D0 01:09:43.651", sql: 3418865390, end: "D0 01:09:46.801", granted_at: "D0 01:09:46.8", wait: {lock: {xid_of: "loop:interest:6#9685", mode: ShareLock}}}
+      - {at: "D0 01:13:11.285", sql: 3418865390, end: "D0 01:13:12.901", granted_at: "D0 01:13:12.9", wait: {lock: {xid_of: "loop:interest:1#13040", mode: ShareLock}}}
+      - {at: "D0 01:17:54.264", sql: 3418865390, end: "D0 01:17:57.201", granted_at: "D0 01:17:57.2", wait: {lock: {xid_of: "loop:interest:4#17747", mode: ShareLock}}}
+      - {at: "D0 01:21:33.711", sql: 3418865390, end: "D0 01:21:37.101", granted_at: "D0 01:21:37.1", wait: {lock: {xid_of: "loop:interest:7#21355", mode: ShareLock}}}
+      - {at: "D0 01:24:51.729", sql: 3418865390, end: "D0 01:24:54.601", granted_at: "D0 01:24:54.6", wait: {lock: {xid_of: "loop:interest:2#24587", mode: ShareLock}}}
+      - {at: "D0 01:28:21.172", sql: 3418865390, end: "D0 01:28:22.501", granted_at: "D0 01:28:22.5", wait: {lock: {xid_of: "loop:interest:5#27986", mode: ShareLock}}}
+  # 停顿里等了 3.7 / 3.1 / 1.6 / 4.0 / 3.3 / 2.8 / 1.3 秒后拿到锁(不落在样本上,只留执行历史)
+  - id: C3
+    pid: 140377221199616
+    app: trade-svc
+    client: 10.31.12.16
+    backend_start: "D-15 02:31:41.6"
+    steps:
+      - {at: "D0 01:06:15.677", sql: 3418865390, end: "D0 01:06:19.401", granted_at: "D0 01:06:19.4", wait: {lock: {xid_of: "loop:interest:4#6281", mode: ShareLock}}}
+      - {at: "D0 01:09:43.742", sql: 3418865390, end: "D0 01:09:46.801", granted_at: "D0 01:09:46.8", wait: {lock: {xid_of: "loop:interest:7#9682", mode: ShareLock}}}
+      - {at: "D0 01:13:11.3", sql: 3418865390, end: "D0 01:13:12.901", granted_at: "D0 01:13:12.9", wait: {lock: {xid_of: "loop:interest:2#13041", mode: ShareLock}}}
+      - {at: "D0 01:17:53.236", sql: 3418865390, end: "D0 01:17:57.201", granted_at: "D0 01:17:57.2", wait: {lock: {xid_of: "loop:interest:5#17750", mode: ShareLock}}}
+      - {at: "D0 01:21:33.801", sql: 3418865390, end: "D0 01:21:37.101", granted_at: "D0 01:21:37.1", wait: {lock: {xid_of: "loop:interest:0#21349", mode: ShareLock}}}
+      - {at: "D0 01:24:51.786", sql: 3418865390, end: "D0 01:24:54.601", granted_at: "D0 01:24:54.6", wait: {lock: {xid_of: "loop:interest:3#24584", mode: ShareLock}}}
+      - {at: "D0 01:28:21.178", sql: 3418865390, end: "D0 01:28:22.501", granted_at: "D0 01:28:22.5", wait: {lock: {xid_of: "loop:interest:6#27985", mode: ShareLock}}}
+  # 停顿里等了 3.6 / 3.0 / 1.6 / 3.9 / 3.2 / 2.8 / 1.3 秒后拿到锁(不落在样本上,只留执行历史)
+  - id: C4
+    pid: 140377212811008
+    app: trade-svc
+    client: 10.31.12.18
+    backend_start: "D-15 02:31:42.2"
+    steps:
+      - {at: "D0 01:06:15.767", sql: 3418865390, end: "D0 01:06:19.401", granted_at: "D0 01:06:19.4", wait: {lock: {xid_of: "loop:interest:5#6283", mode: ShareLock}}}
+      - {at: "D0 01:09:43.832", sql: 3418865390, end: "D0 01:09:46.801", granted_at: "D0 01:09:46.8", wait: {lock: {xid_of: "loop:interest:0#9684", mode: ShareLock}}}
+      - {at: "D0 01:13:11.316", sql: 3418865390, end: "D0 01:13:12.901", granted_at: "D0 01:13:12.9", wait: {lock: {xid_of: "loop:interest:3#13039", mode: ShareLock}}}
+      - {at: "D0 01:17:53.327", sql: 3418865390, end: "D0 01:17:57.201", granted_at: "D0 01:17:57.2", wait: {lock: {xid_of: "loop:interest:6#17751", mode: ShareLock}}}
+      - {at: "D0 01:21:33.892", sql: 3418865390, end: "D0 01:21:37.101", granted_at: "D0 01:21:37.1", wait: {lock: {xid_of: "loop:interest:1#21351", mode: ShareLock}}}
+      - {at: "D0 01:24:51.844", sql: 3418865390, end: "D0 01:24:54.601", granted_at: "D0 01:24:54.6", wait: {lock: {xid_of: "loop:interest:4#24581", mode: ShareLock}}}
+      - {at: "D0 01:28:21.184", sql: 3418865390, end: "D0 01:28:22.501", granted_at: "D0 01:28:22.5", wait: {lock: {xid_of: "loop:interest:7#27989", mode: ShareLock}}}

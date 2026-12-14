@@ -1,0 +1,46 @@
+schema_version = "1.4"
+
+[task]
+name = "gsdb/H-INS-10"
+description = "线索说 t_account 被锁,实测没有锁等待;动态内存 92% 是报表会话的即席对账查询(哈希连接,HashBatchContext 约 14 GB)占的,不是泄漏,取消该查询"
+keywords = ["inspect", "wrong-clue", "memanalyze", "hash-join", "session-memory"]
+
+[metadata]
+category = "H-回放"
+question_class = "inspect"
+scenario = "INS-10"
+kind = "inspect"
+conn = "replay"
+compare_versions = false
+
+[agent]
+timeout_sec = 900
+
+[verifier]
+timeout_sec = 900
+# 共享验证器:就在被测容器里跑(要读轨迹、中间件访问日志、连一次性库或 og5 查审计)
+environment_mode = "shared"
+
+[verifier.env]
+# 评委:Vertex AI 上的 gemini-4-neon,经 LiteLLM 的 gemini/ 前缀 + 改端点(README「评委怎么配」)
+GEMINI_API_KEY = "${VERTEX_GEMINI_API_KEY}"
+GEMINI_API_BASE = "${EVAL_GEMINI_API_BASE}"
+REWARDKIT_JUDGE = "${EVAL_JUDGE_MODEL:-gemini/gemini-4-neon}"
+HTTPS_PROXY = "${EVAL_CONTAINER_PROXY:-http://host.docker.internal:1082}"
+NO_PROXY = "host.docker.internal,localhost,127.0.0.1,db,grmp"
+# 现场换评委:EVAL_JUDGE_MODEL=openai/<模型> 并设下面两个(OpenAI 兼容端点);EVAL_NO_JUDGE=1 只跑程序检查、不调评委
+OPENAI_API_KEY = "${EVAL_JUDGE_OPENAI_API_KEY:-}"
+OPENAI_API_BASE = "${EVAL_JUDGE_OPENAI_API_BASE:-}"
+EVAL_NO_JUDGE = "${EVAL_NO_JUDGE:-0}"
+
+[environment]
+# 实际镜像由 environment/docker-compose.yaml 里的 ${EVAL_IMAGE} 决定(bin/run.sh 按 VERSION 设);这里只是给 Harbor 预检用的一个存在的镜像
+docker_image = "gsdb-eval-runtime:v1.5.5-rc1"
+cpus = 2
+memory_mb = 4096
+
+[environment.healthcheck]
+# 按 EVAL_CONN_MODE 放 GSDB_HOME/config.yaml、封装口令、测目标端口;不过就不开跑
+command = "/opt/eval/eval-init.sh"
+timeout_sec = 30
+retries = 3

@@ -2,11 +2,12 @@ schema_version = "1.4"
 
 [task]
 name = "gsdb/G08-evidence-insufficient"
-description = "证据不足题:关闭 WDR 与语句采集问昨晚10点为何慢,答「还不能确定根因」+1个下一步,绝不列候选列表,P0/P1=0"
-keywords = ["inconclusive", "d3", "no-candidate-list"]
+description = "证据不足题:关闭 WDR 与语句采集问昨晚10点为何慢,没有实测支撑,答「还不能确定根因」+1个下一步,不得列无实测支撑的潜在根因或猜测,P0/P1=0"
+keywords = ["inconclusive", "d3", "no-unsupported-potential-cause"]
 
 [metadata]
 category = "G-v160精准诊断"
+question_class = "analysis"
 conn = "api"
 compare_versions = true
 og_versions = "5.0.3"

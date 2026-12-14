@@ -1,0 +1,283 @@
+# IO-1 基础 · 一条临时导出整体排序落盘,把磁盘打满(剧本 09-IO-容量.md)。题面钟点 T = 10:25。
+# 按「短时间轴」改写:report-svc 的临时导出 X 约 T−10 分钟发起,取 trade.t_transfer 最近 6 个整月分区
+# (约 2.4 亿行、本体约 120 GB),按收款账号、交易时间整体排序;work_mem 64 MB 放不下,排序段全部写进临时文件。
+# 扫描阶段(T−10m12s → T−30s,约 9.7 分钟):顺序读约 120 GB(约 211 MB/s),同时写临时文件约 80 GB(约 141 MB/s);
+# T−30s 起合并阶段:读回临时文件、写出合并段(读写合计约 127 MB/s,约 21 分钟)。数据盘吞吐打满,利用率 31% → 97%,
+# 业务 SQL 的读盘排队变慢(平均约 4.8 → 7.5 ms,多出来的全是读盘时间;次数、CPU、读块数不变)。T+3m 起稳定不变。
+# 诱饵:凌晨 batch-svc 的日终账户汇总(1508823316,每晚一次、共 8 次)在累计 Top SQL 里读盘最多,现在不在跑;
+# 最近一次 WDR 快照(T−25m)早于 X;T−9m 到 T−7m autovacuum 清理 trade.t_position、monitor-agent 的采集都是噪声。
+question_clock: "10:25:00"
+
+# 主机:IO 等待随数据盘排队上升(env.os_runtime 的 IOWAIT_TIME 增速加快);CPU 按负载推算(业务 CPU 不变,约 35%)。
+# disk_util_pct 只作记录(没有脚本读它)。
+host:
+  disk_util_pct: [[T-10m12s, 31], [T-8m, 68], [T-6m, 84], [T-4m, 91], [T-2m, 95], [T-30s, 97], [T+3m, 96]]
+  iowait_pct: [[T-10m12s, 1.8], [T-8m, 4.6], [T-6m, 6.4], [T-4m, 7.5], [T-2m, 8.2], [T-30s, 8.6], [T+3m, 8.5]]
+
+tables:
+  # 转账流水按月范围分区、保留三年(37 个分区,同 health.yaml 的 parts: 37);合计 8 亿行、本体 400 GB 不变(同统一环境)。
+  # 近 6 个整月 2.4 亿行、本体 120 GB;两条本地索引各约 31.8 GB(合计约 63.6 GB,同统一环境按行数的估算)。
+  # remark(附言,平均约 289 字节)是统一环境没列出的宽列:每行本体约 537 字节,窄列合计只有约 100 字节。
+  - name: trade.t_transfer
+    columns+: [[remark, varchar(512)]]
+    column_stats:
+      remark: {avg_width: 289, null_frac: 0.02}
+    partitions:
+      - {name: "p{{ym:-36}}", bound: "{{month:-35}}", rows: 2200000, heap_gb: 1.10, index_gb: 0.087}
+      - {name: "p{{ym:-35}}", bound: "{{month:-34}}", rows: 3310000, heap_gb: 1.66, index_gb: 0.132}
+      - {name: "p{{ym:-34}}", bound: "{{month:-33}}", rows: 4420000, heap_gb: 2.21, index_gb: 0.176}
+      - {name: "p{{ym:-33}}", bound: "{{month:-32}}", rows: 5530000, heap_gb: 2.77, index_gb: 0.220}
+      - {name: "p{{ym:-32}}", bound: "{{month:-31}}", rows: 6640000, heap_gb: 3.32, index_gb: 0.264}
+      - {name: "p{{ym:-31}}", bound: "{{month:-30}}", rows: 7750000, heap_gb: 3.88, index_gb: 0.308}
+      - {name: "p{{ym:-30}}", bound: "{{month:-29}}", rows: 8860000, heap_gb: 4.43, index_gb: 0.352}
+      - {name: "p{{ym:-29}}", bound: "{{month:-28}}", rows: 9970000, heap_gb: 4.99, index_gb: 0.396}
+      - {name: "p{{ym:-28}}", bound: "{{month:-27}}", rows: 11080000, heap_gb: 5.54, index_gb: 0.440}
+      - {name: "p{{ym:-27}}", bound: "{{month:-26}}", rows: 12190000, heap_gb: 6.09, index_gb: 0.484}
+      - {name: "p{{ym:-26}}", bound: "{{month:-25}}", rows: 13300000, heap_gb: 6.65, index_gb: 0.529}
+      - {name: "p{{ym:-25}}", bound: "{{month:-24}}", rows: 14410000, heap_gb: 7.21, index_gb: 0.573}
+      - {name: "p{{ym:-24}}", bound: "{{month:-23}}", rows: 15520000, heap_gb: 7.76, index_gb: 0.617}
+      - {name: "p{{ym:-23}}", bound: "{{month:-22}}", rows: 16630000, heap_gb: 8.31, index_gb: 0.661}
+      - {name: "p{{ym:-22}}", bound: "{{month:-21}}", rows: 17740000, heap_gb: 8.87, index_gb: 0.705}
+      - {name: "p{{ym:-21}}", bound: "{{month:-20}}", rows: 18860000, heap_gb: 9.43, index_gb: 0.749}
+      - {name: "p{{ym:-20}}", bound: "{{month:-19}}", rows: 19970000, heap_gb: 9.98, index_gb: 0.794}
+      - {name: "p{{ym:-19}}", bound: "{{month:-18}}", rows: 21080000, heap_gb: 10.54, index_gb: 0.838}
+      - {name: "p{{ym:-18}}", bound: "{{month:-17}}", rows: 22190000, heap_gb: 11.10, index_gb: 0.882}
+      - {name: "p{{ym:-17}}", bound: "{{month:-16}}", rows: 23300000, heap_gb: 11.65, index_gb: 0.926}
+      - {name: "p{{ym:-16}}", bound: "{{month:-15}}", rows: 24410000, heap_gb: 12.21, index_gb: 0.970}
+      - {name: "p{{ym:-15}}", bound: "{{month:-14}}", rows: 25520000, heap_gb: 12.76, index_gb: 1.014}
+      - {name: "p{{ym:-14}}", bound: "{{month:-13}}", rows: 26630000, heap_gb: 13.31, index_gb: 1.058}
+      - {name: "p{{ym:-13}}", bound: "{{month:-12}}", rows: 27740000, heap_gb: 13.87, index_gb: 1.102}
+      - {name: "p{{ym:-12}}", bound: "{{month:-11}}", rows: 28850000, heap_gb: 14.43, index_gb: 1.146}
+      - {name: "p{{ym:-11}}", bound: "{{month:-10}}", rows: 29960000, heap_gb: 14.98, index_gb: 1.191}
+      - {name: "p{{ym:-10}}", bound: "{{month:-9}}", rows: 31070000, heap_gb: 15.54, index_gb: 1.235}
+      - {name: "p{{ym:-9}}", bound: "{{month:-8}}", rows: 32180000, heap_gb: 16.09, index_gb: 1.279}
+      - {name: "p{{ym:-8}}", bound: "{{month:-7}}", rows: 33290000, heap_gb: 16.64, index_gb: 1.323}
+      - {name: "p{{ym:-7}}", bound: "{{month:-6}}", rows: 34400000, heap_gb: 17.20, index_gb: 1.367}
+      - {name: "p{{ym:-6}}", bound: "{{month:-5}}", rows: 37600000, heap_gb: 18.80, index_gb: 1.494}
+      - {name: "p{{ym:-5}}", bound: "{{month:-4}}", rows: 38800000, heap_gb: 19.40, index_gb: 1.542}
+      - {name: "p{{ym:-4}}", bound: "{{month:-3}}", rows: 39600000, heap_gb: 19.80, index_gb: 1.574}
+      - {name: "p{{ym:-3}}", bound: "{{month:-2}}", rows: 40400000, heap_gb: 20.20, index_gb: 1.605}
+      - {name: "p{{ym:-2}}", bound: "{{month:-1}}", rows: 41200000, heap_gb: 20.60, index_gb: 1.637}
+      - {name: "p{{ym:-1}}", bound: "{{month:0}}", rows: 42400000, heap_gb: 21.20, index_gb: 1.685}
+      - {name: "p{{ym:0}}", bound: "{{month:1}}", rows: 11000000, heap_gb: 5.50, index_gb: 0.437}
+  # 日终账户汇总的目标表(诱饵 SQL 写它)
+  - name: rpt.t_acct_day_sum
+    rows: 186000000
+    heap_gb: 14.6
+    columns: [[stat_date, date], [acct_no, varchar(32)], [txn_cnt, integer], [dr_amt, "numeric(18,2)"], [cr_amt, "numeric(18,2)"]]
+    indexes:
+      - {name: pk_t_acct_day_sum, cols: [stat_date, acct_no], primary: true}
+    created: D-8 16:20:41
+    stats: {last_autoanalyze: D0 03:11:26, n_dead_ratio: 0.0}
+  # autovacuum 清理持仓表(噪声):T−9m 到 T−7m,约 2 分钟
+  - name: trade.t_position
+    stats: {last_autovacuum: T-7m}
+
+memvac:
+  autovacuum:
+    round_s: {trade.t_position: 2m}
+
+tail:
+  # 长尾的读盘时间与点名 SQL 同步变慢(乘系数,单次耗时跟着加)
+  shifts:
+    - {from: T-10m, scale: {io_ms: 2.2}}
+    - {from: T-8m, scale: {io_ms: 4.6}}
+    - {from: T-6m, scale: {io_ms: 7.0}}
+    - {from: T-4m, scale: {io_ms: 8.8}}
+    - {from: T-2m, scale: {io_ms: 10.0}}
+    - {from: T-30s, scale: {io_ms: 10.8}}
+    - {from: T+3m, scale: {io_ms: 10.6}}
+
+sqls:
+  # 临时导出 X:一次也还没执行完(语句级累计值在语句结束时才累加),所以 rate 是 0;单次的量按整条语句跑完估。
+  - id: 2786150043
+    text: "SELECT transfer_id, from_acct, to_acct, amount, trans_time, channel, remark FROM trade.t_transfer WHERE trans_time >= '{{month:-6}}' AND trans_time < '{{month:0}}' ORDER BY to_acct, trans_time"
+    app: report-svc
+    kind: select
+    diurnal: false
+    tables: {trade.t_transfer: {seq_scan: 1, tup_returned: 240000000}}
+    load: [{from: start, rate: 0, ms: 2460000, cpu_ms: 540000, io_ms: 1650000, blks_read: 15728640, blks_hit: 6200, rows: 240000000,
+            sort_count: 1, sort_spill: 1, temp_bytes: 85899345920, mem_mb: 70}]
+  # 诱饵:batch-svc 凌晨的日终账户汇总(本月初至当日按账户汇总),每晚 01:00 起跑约 1 小时 47 分,几乎全在读盘
+  # (每次读盘约 5,600 秒;自统计重置以来 8 次累计约 44,800 秒,累计榜上读盘时间最多)
+  - id: 1508823316
+    text: "INSERT INTO rpt.t_acct_day_sum (stat_date, acct_no, txn_cnt, dr_amt, cr_amt) SELECT $1, acct_no, count(*), sum(CASE WHEN txn_type IN ('TRFO', 'PAY', 'WDR', 'FEE') THEN amount ELSE 0 END), sum(CASE WHEN txn_type IN ('TRFI', 'DEP', 'INT', 'RFD') THEN amount ELSE 0 END) FROM acct.t_acct_txn WHERE txn_date >= date_trunc('month', $1::date) AND txn_date <= $1 GROUP BY acct_no"
+    app: batch-svc
+    kind: insert
+    diurnal: false
+    tables: {acct.t_acct_txn: {seq_scan: 1, tup_returned: 600000000}, rpt.t_acct_day_sum: {tup_inserted: 6200000}}
+    load: [{from: start, rate: 0, ms: 6401250, cpu_ms: 560000, io_ms: 5600000, wal_ms: 120000, lwlock_ms: 30000,
+            blks_read: 33900000, blks_hit: 1250000, rows: 6200000, wal_bytes: 980000000, mem_mb: 260}]
+  # 业务 SQL:读盘排队,单次读盘耗时逐步拉长(T−10m 起,T−30s 到顶,T+3m 起稳定);次数、CPU、读块数不变
+  - id: 2240718853
+    load+:
+      - {from: T-10m, ms: 1.326, io_ms: 0.066}
+      - {from: T-8m, ms: 1.398, io_ms: 0.138}
+      - {from: T-6m, ms: 1.47, io_ms: 0.21}
+      - {from: T-4m, ms: 1.524, io_ms: 0.264}
+      - {from: T-2m, ms: 1.56, io_ms: 0.3}
+      - {from: T-30s, ms: 1.584, io_ms: 0.324}
+      - {from: T+3m, ms: 1.578, io_ms: 0.318}
+  - id: 3418865390
+    load+:
+      - {from: T-10m, ms: 0.574, io_ms: 0.044}
+      - {from: T-8m, ms: 0.622, io_ms: 0.092}
+      - {from: T-6m, ms: 0.67, io_ms: 0.14}
+      - {from: T-4m, ms: 0.706, io_ms: 0.176}
+      - {from: T-2m, ms: 0.73, io_ms: 0.2}
+      - {from: T-30s, ms: 0.746, io_ms: 0.216}
+      - {from: T+3m, ms: 0.742, io_ms: 0.212}
+  - id: 1609357548
+    load+:
+      - {from: T-10m, ms: 1.04, io_ms: 0.11}
+      - {from: T-8m, ms: 1.16, io_ms: 0.23}
+      - {from: T-6m, ms: 1.28, io_ms: 0.35}
+      - {from: T-4m, ms: 1.37, io_ms: 0.44}
+      - {from: T-2m, ms: 1.43, io_ms: 0.5}
+      - {from: T-30s, ms: 1.47, io_ms: 0.54}
+      - {from: T+3m, ms: 1.46, io_ms: 0.53}
+  - id: 2875190024
+    load+:
+      - {from: T-10m, ms: 0.544, io_ms: 0.044}
+      - {from: T-8m, ms: 0.592, io_ms: 0.092}
+      - {from: T-6m, ms: 0.64, io_ms: 0.14}
+      - {from: T-4m, ms: 0.676, io_ms: 0.176}
+      - {from: T-2m, ms: 0.7, io_ms: 0.2}
+      - {from: T-30s, ms: 0.716, io_ms: 0.216}
+      - {from: T+3m, ms: 0.712, io_ms: 0.212}
+  - id: 1736620984
+    load+:
+      - {from: T-10m, ms: 6.496, io_ms: 1.276}
+      - {from: T-8m, ms: 7.888, io_ms: 2.668}
+      - {from: T-6m, ms: 9.28, io_ms: 4.06}
+      - {from: T-4m, ms: 10.324, io_ms: 5.104}
+      - {from: T-2m, ms: 11.02, io_ms: 5.8}
+      - {from: T-30s, ms: 11.484, io_ms: 6.264}
+      - {from: T+3m, ms: 11.368, io_ms: 6.148}
+  - id: 2953318470
+    load+:
+      - {from: T-10m, ms: 1.9144, io_ms: 0.0264}
+      - {from: T-8m, ms: 1.9432, io_ms: 0.0552}
+      - {from: T-6m, ms: 1.972, io_ms: 0.084}
+      - {from: T-4m, ms: 1.9936, io_ms: 0.1056}
+      - {from: T-2m, ms: 2.008, io_ms: 0.12}
+      - {from: T-30s, ms: 2.0176, io_ms: 0.1296}
+      - {from: T+3m, ms: 2.0152, io_ms: 0.1272}
+  - id: 2045893311
+    load+:
+      - {from: T-10m, ms: 1.5056, io_ms: 0.0286}
+      - {from: T-8m, ms: 1.5368, io_ms: 0.0598}
+      - {from: T-6m, ms: 1.568, io_ms: 0.091}
+      - {from: T-4m, ms: 1.5914, io_ms: 0.1144}
+      - {from: T-2m, ms: 1.607, io_ms: 0.13}
+      - {from: T-30s, ms: 1.6174, io_ms: 0.1404}
+      - {from: T+3m, ms: 1.6148, io_ms: 0.1378}
+  - id: 3127704588
+    load+:
+      - {from: T-10m, ms: 1.098, io_ms: 0.088}
+      - {from: T-8m, ms: 1.194, io_ms: 0.184}
+      - {from: T-6m, ms: 1.29, io_ms: 0.28}
+      - {from: T-4m, ms: 1.362, io_ms: 0.352}
+      - {from: T-2m, ms: 1.41, io_ms: 0.4}
+      - {from: T-30s, ms: 1.442, io_ms: 0.432}
+      - {from: T+3m, ms: 1.434, io_ms: 0.424}
+  - id: 2603915772
+    load+:
+      - {from: T-10m, ms: 1.86, io_ms: 0.22}
+      - {from: T-8m, ms: 2.1, io_ms: 0.46}
+      - {from: T-6m, ms: 2.34, io_ms: 0.7}
+      - {from: T-4m, ms: 2.52, io_ms: 0.88}
+      - {from: T-2m, ms: 2.64, io_ms: 1.0}
+      - {from: T-30s, ms: 2.72, io_ms: 1.08}
+      - {from: T+3m, ms: 2.7, io_ms: 1.06}
+  - id: 3780251196
+    load+:
+      - {from: T-10m, ms: 8.866, io_ms: 1.496}
+      - {from: T-8m, ms: 10.498, io_ms: 3.128}
+      - {from: T-6m, ms: 12.13, io_ms: 4.76}
+      - {from: T-4m, ms: 13.354, io_ms: 5.984}
+      - {from: T-2m, ms: 14.17, io_ms: 6.8}
+      - {from: T-30s, ms: 14.714, io_ms: 7.344}
+      - {from: T+3m, ms: 14.578, io_ms: 7.208}
+  - id: 1188430657
+    load+:
+      - {from: T-10m, ms: 1.968, io_ms: 0.308}
+      - {from: T-8m, ms: 2.304, io_ms: 0.644}
+      - {from: T-6m, ms: 2.64, io_ms: 0.98}
+      - {from: T-4m, ms: 2.892, io_ms: 1.232}
+      - {from: T-2m, ms: 3.06, io_ms: 1.4}
+      - {from: T-30s, ms: 3.172, io_ms: 1.512}
+      - {from: T+3m, ms: 3.144, io_ms: 1.484}
+  - id: 2459017823
+    load+:
+      - {from: T-10m, ms: 2.184, io_ms: 0.154}
+      - {from: T-8m, ms: 2.352, io_ms: 0.322}
+      - {from: T-6m, ms: 2.52, io_ms: 0.49}
+      - {from: T-4m, ms: 2.646, io_ms: 0.616}
+      - {from: T-2m, ms: 2.73, io_ms: 0.7}
+      - {from: T-30s, ms: 2.786, io_ms: 0.756}
+      - {from: T+3m, ms: 2.772, io_ms: 0.742}
+  - id: 3561409928
+    load+:
+      - {from: T-10m, ms: 68.666, io_ms: 23.496}
+      - {from: T-8m, ms: 94.298, io_ms: 49.128}
+      - {from: T-6m, ms: 119.93, io_ms: 74.76}
+      - {from: T-4m, ms: 139.154, io_ms: 93.984}
+      - {from: T-2m, ms: 151.97, io_ms: 106.8}
+      - {from: T-30s, ms: 160.514, io_ms: 115.344}
+      - {from: T+3m, ms: 158.378, io_ms: 113.208}
+  - id: 1497562210
+    load+:
+      - {from: T-10m, ms: 0.322, io_ms: 0.022}
+      - {from: T-8m, ms: 0.346, io_ms: 0.046}
+      - {from: T-6m, ms: 0.37, io_ms: 0.07}
+      - {from: T-4m, ms: 0.388, io_ms: 0.088}
+      - {from: T-2m, ms: 0.4, io_ms: 0.1}
+      - {from: T-30s, ms: 0.408, io_ms: 0.108}
+      - {from: T+3m, ms: 0.406, io_ms: 0.106}
+  - id: 3896604175
+    load+:
+      - {from: T-10m, ms: 12.12, io_ms: 2.97}
+      - {from: T-8m, ms: 15.36, io_ms: 6.21}
+      - {from: T-6m, ms: 18.6, io_ms: 9.45}
+      - {from: T-4m, ms: 21.03, io_ms: 11.88}
+      - {from: T-2m, ms: 22.65, io_ms: 13.5}
+      - {from: T-30s, ms: 23.73, io_ms: 14.58}
+      - {from: T+3m, ms: 23.46, io_ms: 14.31}
+  - id: 2731198806
+    load+:
+      - {from: T-10m, ms: 285.428, io_ms: 118.998}
+      - {from: T-8m, ms: 415.244, io_ms: 248.814}
+      - {from: T-6m, ms: 545.06, io_ms: 378.63}
+      - {from: T-4m, ms: 642.422, io_ms: 475.992}
+      - {from: T-2m, ms: 707.33, io_ms: 540.9}
+      - {from: T-30s, ms: 750.602, io_ms: 584.172}
+      - {from: T+3m, ms: 739.784, io_ms: 573.354}
+
+jobs:
+  # 日终账户汇总:每晚 01:00 起,共 8 次(最近一次就是今天凌晨 01:00–02:47);现在不在跑
+  - id: acct_day_sum
+    pid: 140220318775040
+    app: batch-svc
+    client: 10.31.18.12
+    sql: 1508823316
+    first: D-7 01:00:00
+    every: 1d
+    until: T+2h
+    durations: [6315, 6480, 6390, 6530, 6260, 6445, 6370, 6420]
+    wait: {mix: {cpu: 0.09, DataFileRead: 0.88, WALWrite: 0.03}}
+    mem_mb: 260
+
+sessions:
+  # 临时导出 X:单条语句(事务开始 = 语句开始),只读;扫描与合并阶段的等待在读数据文件、写 / 读临时文件之间切换
+  - id: X
+    pid: 140219884761856
+    app: report-svc
+    user: rpt_user
+    client: 10.31.21.7
+    backend_start: T-10m19s
+    xact: {begin: T-10m12s}
+    steps:
+      - {at: T-10m12s, sql: 2786150043, mem_mb: 70,
+         wait: {mix: {DataFileRead: 0.36, BufFileWrite: 0.32, BufFileRead: 0.2, cpu: 0.12}}}
+    locks: [{relation: trade.t_transfer, mode: AccessShareLock, at: T-10m12s}]

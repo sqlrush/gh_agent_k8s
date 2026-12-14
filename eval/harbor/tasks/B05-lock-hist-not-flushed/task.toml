@@ -7,6 +7,7 @@ keywords = ["lockwait", "gs_asp", "hist"]
 
 [metadata]
 category = "B-锁回看"
+question_class = "analysis"
 conn = "api"
 compare_versions = true
 field_issue = "现场问题 3:时段锁回看只读落表的 gs_asp,最近没落表的那段如实说看不到"

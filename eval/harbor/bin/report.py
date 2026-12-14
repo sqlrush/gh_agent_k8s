@@ -18,11 +18,18 @@ import statistics
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 PASS_QUALITY = 0.75
 SKILL_PATH_MARK = "/opencode/skills/"
 ROOT = Path(__file__).resolve().parents[1]
+# 评委单价(美元 / 百万 tokens),**估算用**:rewardkit 经 LiteLLM 记的用量里,LiteLLM 不认识的模型没有 cost_usd,
+# 报告就按这张表从 tokens 估。来源:DeepSeek 官网价目页 https://api-docs.deepseek.com/quick_start/pricing,2026-12-08 查。
+# 取的是高峰价(工作日 UTC 01:00–04:00、06:00–10:00),非高峰约一半,所以估出来是上限;实际以账单为准。
+# 键是去掉提供方前缀的模型名(openai/deepseek-v4-pro → deepseek-v4-pro)。
+JUDGE_PRICE_USD_PER_M: Dict[str, Dict[str, float]] = {
+    "deepseek-v4-pro": {"cache_hit": 0.044, "cache_miss": 1.32, "output": 3.96},
+}
 
 
 def task_meta(trial: Path) -> Dict[str, str]:
@@ -90,23 +97,41 @@ def _criteria(details: Any) -> Dict[str, Dict[str, Any]]:
     return out
 
 
-def _judge_cost(details: Any) -> float:
-    total = 0.0
+def _usage_nodes(node: Any) -> List[Dict[str, Any]]:
+    """reward-details 里带 models 的评委用量节点(rewardkit 每份评委配置一个)。"""
+    if isinstance(node, dict):
+        usage = node.get("usage")
+        own = [usage] if isinstance(usage, dict) and "models" in usage else []
+        return own + [u for v in node.values() for u in _usage_nodes(v)]
+    if isinstance(node, list):
+        return [u for v in node for u in _usage_nodes(v)]
+    return []
 
-    def walk(node: Any) -> None:
-        nonlocal total
-        if isinstance(node, dict):
-            usage = node.get("usage")
-            if isinstance(usage, dict) and "cost_usd" in usage and "models" in usage:
-                total += float(usage.get("cost_usd") or 0)
-            for v in node.values():
-                walk(v)
-        elif isinstance(node, list):
-            for v in node:
-                walk(v)
 
-    walk(details)
-    return total
+def _priced_model_cost(name: str, usage: Any) -> Optional[float]:
+    """按 JUDGE_PRICE_USD_PER_M 估一个模型的费用;表里没有这个模型返回 None。输出 tokens 含推理 tokens。"""
+    price = JUDGE_PRICE_USD_PER_M.get(str(name).rsplit("/", 1)[-1])
+    if price is None or not isinstance(usage, dict):
+        return None
+    total_in = int(usage.get("input_tokens") or 0)
+    hit = min(int(usage.get("cache_read_input_tokens") or 0), total_in)
+    out = int(usage.get("output_tokens") or 0)
+    return (hit * price["cache_hit"] + (total_in - hit) * price["cache_miss"] + out * price["output"]) / 1e6
+
+
+def _usage_cost(usage: Dict[str, Any]) -> Tuple[float, bool]:
+    """(美元, 是否按单价表估算)。LiteLLM 给了非零 cost_usd 就用它;没给就按单价表估,表里也没有的模型记 0。"""
+    reported = float(usage.get("cost_usd") or 0)
+    if reported > 0:
+        return reported, False
+    priced = [c for c in (_priced_model_cost(n, u) for n, u in (usage.get("models") or {}).items()) if c is not None]
+    return (sum(priced), True) if priced else (reported, False)
+
+
+def _judge_cost(details: Any) -> Tuple[float, bool]:
+    """评委总费用与其中有没有按单价表估算的部分。"""
+    costs = [_usage_cost(u) for u in _usage_nodes(details)]
+    return sum(c for c, _ in costs), any(est for _, est in costs)
 
 
 def _og_version_from_job(job: str) -> str:
@@ -128,6 +153,7 @@ def trial_record(trial: Path, version: str, job: str) -> Dict[str, Any]:
     crit = _criteria(details)
     meta = task_meta(trial)
     agreements = [c["agreement"] for c in crit.values() if c.get("agreement") is not None]
+    judge_cost, judge_estimated = _judge_cost(details)
     return {
         "version": version, "og_version": _og_version_from_job(job), "job": job, "trial": trial.name,
         "task": str(result.get("task_name") or trial.name.split("__")[0]).replace("gsdb/", ""),
@@ -147,7 +173,8 @@ def trial_record(trial: Path, version: str, job: str) -> Dict[str, Any]:
         "total_s": _seconds(result.get("started_at"), result.get("finished_at")),
         "input_tokens": agent.get("n_input_tokens"), "output_tokens": agent.get("n_output_tokens"),
         "agent_cost_usd": round(float(agent.get("cost_usd") or 0), 5),
-        "judge_cost_usd": round(_judge_cost(details), 5),
+        "judge_cost_usd": round(judge_cost, 5),
+        "judge_cost_estimated": judge_estimated,
     }
 
 
@@ -221,7 +248,13 @@ def _total_cost_md(records: List[Dict[str, Any]], superseded: List[Dict[str, Any
     text = "%d 个 trial(含被替换的 %d 个):智能体 $%.3f + 评委 $%.3f" % (len(every), len(superseded), agent, judge)
     for u, w in extra or []:
         text += " + %s $%.3f" % (w, u)
-    return ["", "## 总花费", "", text + " = **$%.2f**。" % (agent + judge + more)]
+    out = ["", "## 总花费", "", text + " = **$%.2f**。" % (agent + judge + more)]
+    estimated = [r for r in every if r.get("judge_cost_estimated")]
+    if estimated:
+        out += ["", "其中 %d 个 trial 的评委费用是按 tokens 与单价表(bin/report.py 的 JUDGE_PRICE_USD_PER_M,%s)估算的"
+                    "(LiteLLM 没给 cost_usd),取高峰价,是上限,实际以账单为准。"
+                % (len(estimated), "、".join(sorted(JUDGE_PRICE_USD_PER_M)))]
+    return out
 
 
 def render_md(records: List[Dict[str, Any]], agg: Dict[str, Any], notes: str, title: str,

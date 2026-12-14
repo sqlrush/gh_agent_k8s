@@ -9,7 +9,7 @@ import gsdb_rk_db  # noqa: E402
 
 import rewardkit as rk  # noqa: E402
 
-gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
+gsdb_rk_db.standard_gates("api", question_class="search")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
 # --m-jdbc + 旧白名单:health.unused_index 的布尔列取回 [B@…
 rk.skill_script_ran("gaussdb-health/scripts/health.py", output_contains="总体状态")   # 健康检查不整体崩,出了报告
 rk.mock_called("health.unused_index")                                             # 那条脚本确实被调到了(场景成立)

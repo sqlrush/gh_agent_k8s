@@ -1,0 +1,648 @@
+# PRC-1 基础 · 日终结算慢在一条走了新索引的关联语句(剧本 03-PRC-存储过程.md)。题面钟点 T = 09:30。
+# 按短时间轴改写:剧本里「前一天下午建索引、凌晨 01:00 跑批、早上提问」压到今天上午 ——
+#   T-2h30m        query-svc 新上线账户明细查询 3780251196(按账号 + 日期取最近明细),没有合适的索引,每次约 816 ms;
+#   T-1h48m~T-1h29m36s  运维(ops_admin)为它在线建 idx_acct_txn_acct_date (acct_no, txn_date),1,104 秒;建好后它降到约 2.9 ms;
+#   T-1h10m~T-31m40s    batch-svc 照常调 batch.p_settle_daily(每天这个钟点一次,平时约 12 分钟),今天 2,300 秒:
+#                  第 17 步 S17(2207341856)从哈希连接改走新索引上的嵌套循环,238.6 → 1,797.4 秒;其余 42 条照旧;
+#   T-57m~T-32m    batch-svc 的总账过账 batch.p_gl_post(噪声,每天这个钟点都跑,约 25 分钟)。
+#   此刻一切正常;不处理的话明天同一时间的结算还会用 38 分钟左右。
+# 08:00–09:00 的 WDR 窗口完整包住今天这次结算(昨天同一窗口包住昨天那次),最近 1 小时的 Top SQL、语句执行历史
+# (7 天)、计划跳变在 T 都查得到。
+question_clock: "09:30:00"
+
+# 过程内的语句也单独进 unique sql 统计(GaussDB 25.1 的写法:USERSET,取值 top / all);
+# dbe_perf.statement / statement_history 里 CALL 与过程体内的语句都看得到(内层带 parent_unique_sql_id)
+params:
+  instr_unique_sql_track_type: all
+param_meta:
+  instr_unique_sql_track_type: {context: user, enumvals: "{top,all}"}
+
+# 磁盘利用率:白天约 30%;在线建索引两遍扫表时约 62%,S17 逐户随机读那半小时约 57%,其余时段照常
+host:
+  disk_util_pct: [[T-1h48m10s, 30], [T-1h47m40s, 62], [T-1h29m50s, 62], [T-1h29m20s, 30], [T-1h6m45s, 30], [T-1h6m15s, 57],
+                  [T-36m50s, 57], [T-36m20s, 30]]
+  iowait_pct: [[T-1h48m10s, 1.8], [T-1h47m40s, 3.9], [T-1h29m50s, 3.9], [T-1h29m20s, 1.8], [T-1h6m45s, 1.8], [T-1h6m15s, 3.4],
+               [T-36m50s, 3.4], [T-36m20s, 1.8]]
+
+tables:
+  - name: acct.t_acct_txn
+    indexes:
+      # 原有的表达式索引,过程里 trunc(t.txn_date) = v_date 的写法正好用得上(cols 原样当索引表达式)
+      - {name: idx_acct_txn_date, cols: ["trunc(txn_date)"], size_gb: 14.2, created: T-388d, creator: ops_admin}
+      # 新索引:在线建,建好(T-1h29m36s)才有效、才进 pg_object;ctime 取建好的时刻(剧本:开始还是建好待核实,只取一个)
+      - {name: idx_acct_txn_acct_date, cols: [acct_no, txn_date], size_gb: 38.4, created: T-1h29m36s, creator: ops_admin}
+  # 当日参与结算账户清单(第 5 步生成,今天 1,189,453 户、本体 92 MB)
+  - name: batch.t_settle_acct
+    rows: 1189453
+    heap_mb: 92
+    stats: {last_autoanalyze: T-1h05m, n_dead_ratio: 0.0}
+  - name: batch.t_settle_acct_sum
+    rows: 8240000
+    heap_mb: 690
+    columns: [[settle_date, date], [acct_no, varchar(32)], [txn_cnt, integer], [txn_amt, "numeric(18,2)"], [fee_amt, "numeric(18,2)"]]
+    indexes:
+      - {name: idx_settle_acct_sum_date_acct, cols: [settle_date, acct_no]}
+    stats: {last_autoanalyze: T-34m, n_dead_ratio: 0.002}
+  - name: batch.t_settle_fee_tmp
+    rows: 0
+    heap_mb: 0.01
+    columns: [[settle_date, date], [acct_no, varchar(32)], [org_no, varchar(12)], [fee_type, varchar(8)], [fee_amt, "numeric(18,2)"]]
+    stats: {last_autovacuum: T-31m, n_dead_ratio: 0.0}
+  - name: batch.t_settle_fee
+    rows: 43600000
+    heap_gb: 3.4
+    columns: [[settle_date, date], [acct_no, varchar(32)], [org_no, varchar(12)], [fee_type, varchar(8)], [fee_amt, "numeric(18,2)"]]
+    indexes:
+      - {name: idx_settle_fee_date_acct, cols: [settle_date, acct_no]}
+    stats: {last_autoanalyze: T-1h06m, n_dead_ratio: 0.0}
+  - name: batch.t_settle_intbank
+    rows: 214000
+    heap_mb: 24
+    columns: [[settle_date, date], [bank_no, varchar(8)], [out_amt, "numeric(20,2)"], [in_amt, "numeric(20,2)"], [net_amt, "numeric(20,2)"]]
+    indexes:
+      - {name: pk_t_settle_intbank, cols: [settle_date, bank_no], primary: true}
+    stats: {last_autoanalyze: T-6d2h, n_dead_ratio: 0.003}
+  - name: batch.t_settle_step_log
+    rows: 52600
+    heap_mb: 6
+    columns: [[log_id, bigint], [settle_date, date], [step_name, varchar(32)], [log_time, timestamp], [msg, varchar(200)]]
+    indexes:
+      - {name: pk_t_settle_step_log, cols: [log_id], primary: true}
+    stats: {last_autoanalyze: T-9d1h, n_dead_ratio: 0.0}
+  - name: batch.t_settle_acct_tmp
+    rows: 0
+    heap_mb: 0.01
+    columns: [[settle_date, date], [acct_no, varchar(32)], [org_no, varchar(12)], [cust_kind, char(1)]]
+    stats: {last_autovacuum: T-31m, n_dead_ratio: 0.0}
+  - name: batch.t_settle_branch_sum
+    rows: 418000
+    heap_mb: 48
+    columns: [[settle_date, date], [org_no, varchar(12)], [acct_cnt, integer], [txn_cnt, bigint], [txn_amt, "numeric(20,2)"],
+              [fee_amt, "numeric(20,2)"]]
+    indexes:
+      - {name: pk_t_settle_branch_sum, cols: [settle_date, org_no], primary: true}
+    stats: {last_autoanalyze: T-3d1h, n_dead_ratio: 0.0}
+  - name: batch.t_settle_ccy_sum
+    rows: 9900
+    heap_mb: 1.2
+    columns: [[settle_date, date], [ccy, char(3)], [acct_cnt, integer], [txn_amt, "numeric(20,2)"]]
+    stats: {last_autoanalyze: T-12d, n_dead_ratio: 0.0}
+  - name: acct.t_acct_daily_bal
+    rows: 107300000
+    heap_gb: 9.6
+    columns: [[bal_date, date], [acct_no, varchar(32)], [org_no, varchar(12)], [balance, "numeric(18,2)"]]
+    indexes:
+      - {name: idx_acct_daily_bal_date_acct, cols: [bal_date, acct_no]}
+    stats: {last_autoanalyze: T-2d1h, n_dead_ratio: 0.0}
+  - name: batch.t_gl_entry
+    rows: 3610000
+    heap_mb: 420
+    columns: [[entry_id, bigint], [settle_date, date], [org_no, varchar(12)], [subj_code, varchar(16)], [dr_amt, "numeric(20,2)"],
+              [cr_amt, "numeric(20,2)"]]
+    indexes:
+      - {name: pk_t_gl_entry, cols: [entry_id], primary: true}
+      - {name: idx_gl_entry_date_org, cols: [settle_date, org_no]}
+    stats: {last_autoanalyze: T-1d1h, n_dead_ratio: 0.001}
+  - name: batch.t_settle_exception
+    rows: 18400
+    heap_mb: 2.6
+    columns: [[settle_date, date], [acct_no, varchar(32)], [txn_amt, "numeric(18,2)"], [exc_type, varchar(8)]]
+    stats: {last_autoanalyze: T-20d, n_dead_ratio: 0.0}
+  - name: batch.t_settle_hist
+    rows: 106900000
+    heap_gb: 9.1
+    columns: [[settle_date, date], [acct_no, varchar(32)], [txn_cnt, integer], [txn_amt, "numeric(18,2)"], [fee_amt, "numeric(18,2)"]]
+    indexes:
+      - {name: idx_settle_hist_date, cols: [settle_date]}
+    stats: {last_autovacuum: T-2d1h, last_autoanalyze: T-2d1h, n_dead_ratio: 0.011}
+  - name: batch.t_settle_notify
+    rows: 1830
+    heap_mb: 0.3
+    columns: [[notify_id, bigint], [settle_date, date], [target, varchar(16)], [status, char(1)], [notify_time, timestamp]]
+    indexes:
+      - {name: pk_t_settle_notify, cols: [notify_id], primary: true}
+    stats: {last_autoanalyze: T-30d, n_dead_ratio: 0.0}
+  - name: batch.t_settle_summary
+    rows: 612
+    heap_mb: 0.1
+    columns: [[settle_date, date], [acct_cnt, integer], [txn_cnt, bigint], [txn_amt, "numeric(20,2)"], [fee_amt, "numeric(20,2)"],
+              [gen_time, timestamp]]
+    indexes:
+      - {name: pk_t_settle_summary, cols: [settle_date], primary: true}
+    stats: {last_autoanalyze: T-60d, n_dead_ratio: 0.0}
+
+sqls:
+  # 账户明细查询(query-svc,统一环境里的那条):今天 T-2h30m 上线,先慢后快 —— 新索引是它的刚需(删了退回约 816 ms)
+  - id: 3780251196
+    diurnal: false
+    load:
+      - {from: start, rate: 0}
+      - {from: T-2h30m, rate: 4.1, ms: 816.4, cpu_ms: 104.2, io_ms: 698.5, lwlock_ms: 6.1, net_ms: 0.4, blks_read: 2210, blks_hit: 41800, rows: 20}
+      - {from: T-1h29m36s, rate: 4.1, ms: 2.9, cpu_ms: 1.95, io_ms: 0.42, lwlock_ms: 0.2, net_ms: 0.3, blks_read: 0.6, blks_hit: 31, rows: 20}
+  # 顶层 CALL:只由下面的作业执行;单次的读块记在内层语句上,这里写 0(不与内层重复计)
+  - id: 3518842067
+    text: "CALL batch.p_settle_daily(trunc(sysdate) - 1)"
+    app: batch-svc
+    kind: call
+    load: [{from: start, rate: 0, ms: 730000, rows: 0}]
+  - id: 2972863644
+    text: "CALL batch.p_gl_post(trunc(sysdate) - 1)"
+    app: batch-svc
+    kind: call
+    tables:
+      batch.t_gl_entry: {seq_scan: 1, tup_returned: 3610000, tup_inserted: 41000}
+    load: [{from: start, rate: 0, ms: 1500000, cpu_ms: 912000, io_ms: 571000, blks_read: 880000, blks_hit: 6100000, rows: 0}]
+  # —— p_settle_daily 的过程内语句(单次值:昨天的样子;S17 今天改了计划,另起一段)——
+  - id: 3291577064    # S01
+    text: "SELECT batch_id, status FROM batch.t_batch_ctl WHERE batch_date = $1 AND batch_name = 'SETTLE_DAILY' FOR UPDATE"
+    app: batch-svc
+    tables: {batch.t_batch_ctl: {idx_scan: 1, tup_fetched: 1}}
+    load: [{from: start, rate: 0, ms: 50, cpu_ms: 40, blks_hit: 4, rows: 1}]
+  - id: 2207341790    # S05
+    text: "INSERT INTO batch.t_settle_acct (settle_date, acct_no, org_no, txn_type) SELECT DISTINCT $1, t.acct_no, NULL, NULL FROM acct.t_acct_txn t WHERE trunc(t.txn_date) = $1"
+    app: batch-svc
+    tables:
+      acct.t_acct_txn: {idx_scan: 1, tup_fetched: 6200000}
+      batch.t_settle_acct: {tup_inserted: 1189453}
+    load: [{from: start, rate: 0, ms: 61800, cpu_ms: 36200, io_ms: 21400, blks_read: 96400, blks_hit: 6230000, rows: 1189453}]
+  - id: 1765742111    # S06
+    text: "UPDATE batch.t_settle_acct d SET org_no = a.org_no FROM acct.t_account a WHERE a.acct_no = d.acct_no"
+    app: batch-svc
+    tables:
+      batch.t_settle_acct: {seq_scan: 1, tup_returned: 1189453, tup_updated: 1189453}
+      acct.t_account: {idx_scan: 1189453, tup_fetched: 1189453}
+    load: [{from: start, rate: 0, ms: 37600, cpu_ms: 24100, io_ms: 11800, blks_read: 61200, blks_hit: 4820000, rows: 1189453}]
+  - id: 1538547015    # S07 / S34
+    text: "DELETE FROM batch.t_settle_fee_tmp"
+    app: batch-svc
+    tables: {batch.t_settle_fee_tmp: {seq_scan: 1, tup_returned: 6296140, tup_deleted: 6296140}}
+    load: [{from: start, rate: 0, ms: 800, cpu_ms: 610, io_ms: 90, blks_read: 300, blks_hit: 52000, rows: 0}]
+  - id: 4111232584    # S08
+    text: "INSERT INTO batch.t_settle_fee_tmp (settle_date, acct_no, org_no, fee_type, fee_amt) SELECT $1, t.acct_no, r.org_no, r.fee_type, sum(t.amount * r.fee_rate) FROM acct.t_acct_txn t JOIN batch.t_fee_rule r ON r.fee_type = t.txn_type AND r.org_no = substr(t.acct_no, 1, 6) AND r.status = '1' WHERE trunc(t.txn_date) = $1 GROUP BY t.acct_no, r.org_no, r.fee_type"
+    app: batch-svc
+    tables:
+      acct.t_acct_txn: {idx_scan: 1, tup_fetched: 6200000}
+      batch.t_fee_rule: {seq_scan: 1, tup_returned: 5935}
+      batch.t_settle_fee_tmp: {tup_inserted: 6296140}
+    load: [{from: start, rate: 0, ms: 54200, cpu_ms: 39800, io_ms: 9600, blks_read: 41000, blks_hit: 6260000, rows: 6296140}]
+  - id: 1720952010    # S09
+    text: "UPDATE batch.t_settle_fee_tmp f SET fee_amt = least(greatest(f.fee_amt, r.min_fee), r.max_fee) FROM batch.t_fee_rule r WHERE r.org_no = f.org_no AND r.fee_type = f.fee_type"
+    app: batch-svc
+    tables:
+      batch.t_settle_fee_tmp: {seq_scan: 1, tup_returned: 6296140, tup_updated: 412000}
+      batch.t_fee_rule: {seq_scan: 1, tup_returned: 5935}
+    load: [{from: start, rate: 0, ms: 6300, cpu_ms: 5100, io_ms: 300, blks_read: 900, blks_hit: 410000, rows: 412000}]
+  - id: 1713522061    # S10
+    text: "INSERT INTO batch.t_settle_fee (settle_date, acct_no, org_no, fee_type, fee_amt) SELECT settle_date, acct_no, org_no, fee_type, fee_amt FROM batch.t_settle_fee_tmp"
+    app: batch-svc
+    tables:
+      batch.t_settle_fee_tmp: {seq_scan: 1, tup_returned: 6296140}
+      batch.t_settle_fee: {tup_inserted: 6296140}
+    load: [{from: start, rate: 0, ms: 9800, cpu_ms: 7600, io_ms: 700, blks_read: 2100, blks_hit: 640000, rows: 6296140}]
+  - id: 3876442533    # S11
+    text: "SELECT count(*), sum(fee_amt) FROM batch.t_settle_fee WHERE settle_date = $1"
+    app: batch-svc
+    tables: {batch.t_settle_fee: {idx_scan: 1, tup_fetched: 6296140}}
+    load: [{from: start, rate: 0, ms: 1400, cpu_ms: 1150, io_ms: 80, blks_read: 200, blks_hit: 71000, rows: 1}]
+  - id: 2511999241    # S12
+    text: "INSERT INTO batch.t_settle_intbank (settle_date, bank_no, out_amt, in_amt) SELECT $1, substr(tr.to_acct, 1, 4), sum(tr.amount), 0 FROM trade.t_transfer tr WHERE tr.trans_time >= $1 AND tr.trans_time < $1 + 1 AND tr.channel = 'IBPS' GROUP BY substr(tr.to_acct, 1, 4)"
+    app: batch-svc
+    tables:
+      trade.t_transfer: {idx_scan: 1, tup_fetched: 1840000}
+      batch.t_settle_intbank: {tup_inserted: 212}
+    load: [{from: start, rate: 0, ms: 28700, cpu_ms: 15200, io_ms: 12100, blks_read: 54800, blks_hit: 1810000, rows: 212}]
+  - id: 2433861420    # S13
+    text: "UPDATE batch.t_settle_intbank SET net_amt = out_amt - in_amt WHERE settle_date = $1"
+    app: batch-svc
+    tables: {batch.t_settle_intbank: {idx_scan: 1, tup_fetched: 212, tup_updated: 212}}
+    load: [{from: start, rate: 0, ms: 2100, cpu_ms: 1800, io_ms: 60, blks_read: 30, blks_hit: 1300, rows: 212}]
+  - id: 2385907671    # S15 / S35
+    text: "DELETE FROM batch.t_settle_acct_tmp"
+    app: batch-svc
+    tables: {batch.t_settle_acct_tmp: {seq_scan: 1, tup_returned: 1189453, tup_deleted: 1189453}}
+    load: [{from: start, rate: 0, ms: 550, cpu_ms: 430, io_ms: 50, blks_read: 120, blks_hit: 11000, rows: 0}]
+  - id: 1460059802    # S16
+    text: "INSERT INTO batch.t_settle_acct_tmp (settle_date, acct_no, org_no, cust_kind) SELECT settle_date, acct_no, org_no, CASE WHEN substr(acct_no, 1, 1) = '9' THEN 'C' ELSE 'P' END FROM batch.t_settle_acct"
+    app: batch-svc
+    tables:
+      batch.t_settle_acct: {seq_scan: 1, tup_returned: 1189453}
+      batch.t_settle_acct_tmp: {tup_inserted: 1189453}
+    load: [{from: start, rate: 0, ms: 3200, cpu_ms: 2700, io_ms: 160, blks_read: 400, blks_hit: 24000, rows: 1189453}]
+  # S17:昨天及以前哈希连接(CPU 131.2 s、数据读 44.6 s、物理读 142,318 块,其余主要是哈希分批落盘的临时文件读写);
+  # 今天改走新索引上的嵌套循环:119 万次探测取回 47,522,816 行,物理读 5,213,664 块(单次约 0.31 ms)
+  - id: 2207341856    # S17
+    text: "INSERT INTO batch.t_settle_acct_sum (settle_date, acct_no, txn_cnt, txn_amt) SELECT $1, d.acct_no, count(*), sum(t.amount) FROM batch.t_settle_acct d JOIN acct.t_acct_txn t ON t.acct_no = d.acct_no AND trunc(t.txn_date) = $1 GROUP BY d.acct_no"
+    app: batch-svc
+    tables:
+      batch.t_settle_acct: {seq_scan: 1, tup_returned: 1189453}
+      acct.t_acct_txn: {idx_scan: 1, tup_fetched: 6200000}
+      batch.t_settle_acct_sum: {tup_inserted: 1189453}
+    load:
+      - {from: start, rate: 0, ms: 238600, cpu_ms: 131200, io_ms: 44600, blks_read: 142318, blks_hit: 61240, rows: 1171826}
+      - {from: T-1h10m, rate: 0, ms: 1797400, cpu_ms: 176500, io_ms: 1608300, blks_read: 5213664, blks_hit: 42917390, rows: 1189453}
+  - id: 1206834146    # S18
+    text: "UPDATE batch.t_settle_acct_sum s SET fee_amt = f.fee_amt FROM (SELECT acct_no, sum(fee_amt) AS fee_amt FROM batch.t_settle_fee WHERE settle_date = $1 GROUP BY acct_no) f WHERE f.acct_no = s.acct_no AND s.settle_date = $1"
+    app: batch-svc
+    tables:
+      batch.t_settle_fee: {idx_scan: 1, tup_fetched: 6296140}
+      batch.t_settle_acct_sum: {idx_scan: 1, tup_fetched: 1189453, tup_updated: 1189453}
+    load: [{from: start, rate: 0, ms: 18500, cpu_ms: 13900, io_ms: 2600, blks_read: 7400, blks_hit: 1960000, rows: 1189453}]
+  - id: 1449332607    # S19
+    text: "SELECT count(*) FROM batch.t_settle_acct_sum WHERE settle_date = $1"
+    app: batch-svc
+    tables: {batch.t_settle_acct_sum: {idx_scan: 1, tup_fetched: 1189453}}
+    load: [{from: start, rate: 0, ms: 1700, cpu_ms: 1400, io_ms: 90, blks_read: 210, blks_hit: 98000, rows: 1}]
+  - id: 3708043652    # S20
+    text: "INSERT INTO batch.t_settle_branch_sum (settle_date, org_no, acct_cnt, txn_cnt, txn_amt, fee_amt) SELECT s.settle_date, d.org_no, count(*), sum(s.txn_cnt), sum(s.txn_amt), sum(s.fee_amt) FROM batch.t_settle_acct_sum s JOIN batch.t_settle_acct d ON d.acct_no = s.acct_no WHERE s.settle_date = $1 GROUP BY s.settle_date, d.org_no"
+    app: batch-svc
+    tables:
+      batch.t_settle_acct_sum: {idx_scan: 1, tup_fetched: 1189453}
+      batch.t_settle_acct: {seq_scan: 1, tup_returned: 1189453}
+      batch.t_settle_branch_sum: {tup_inserted: 4630}
+    load: [{from: start, rate: 0, ms: 7900, cpu_ms: 6600, io_ms: 300, blks_read: 700, blks_hit: 112000, rows: 4630}]
+  - id: 3644867345    # S21
+    text: "INSERT INTO batch.t_settle_ccy_sum (settle_date, ccy, acct_cnt, txn_amt) SELECT settle_date, 'CNY', count(*), sum(txn_amt) FROM batch.t_settle_acct_sum WHERE settle_date = $1 GROUP BY settle_date"
+    app: batch-svc
+    tables:
+      batch.t_settle_acct_sum: {idx_scan: 1, tup_fetched: 1189453}
+      batch.t_settle_ccy_sum: {tup_inserted: 1}
+    load: [{from: start, rate: 0, ms: 4600, cpu_ms: 3900, io_ms: 120, blks_read: 260, blks_hit: 98000, rows: 1}]
+  - id: 2469530592    # S23
+    text: "UPDATE acct.t_account a SET balance = a.balance + s.txn_amt - coalesce(s.fee_amt, 0), upd_time = sysdate FROM batch.t_settle_acct_sum s WHERE s.acct_no = a.acct_no AND s.settle_date = $1"
+    app: batch-svc
+    tables:
+      batch.t_settle_acct_sum: {idx_scan: 1, tup_fetched: 1189453}
+      acct.t_account: {idx_scan: 1189453, tup_fetched: 1189453, tup_updated: 1189453}
+    load: [{from: start, rate: 0, ms: 108700, cpu_ms: 51300, io_ms: 49800, blks_read: 263000, blks_hit: 7120000, rows: 1189453, wal_bytes: 412000000}]
+  - id: 3855230314    # S24
+    text: "INSERT INTO acct.t_acct_daily_bal (bal_date, acct_no, org_no, balance) SELECT $1, a.acct_no, a.org_no, a.balance FROM acct.t_account a JOIN batch.t_settle_acct d ON d.acct_no = a.acct_no"
+    app: batch-svc
+    tables:
+      batch.t_settle_acct: {seq_scan: 1, tup_returned: 1189453}
+      acct.t_account: {idx_scan: 1189453, tup_fetched: 1189453}
+      acct.t_acct_daily_bal: {tup_inserted: 1189453}
+    load: [{from: start, rate: 0, ms: 83800, cpu_ms: 42600, io_ms: 34100, blks_read: 181000, blks_hit: 6050000, rows: 1189453, wal_bytes: 236000000}]
+  - id: 1733818144    # S25
+    text: "SELECT count(*) FROM acct.t_acct_daily_bal WHERE bal_date = $1"
+    app: batch-svc
+    tables: {acct.t_acct_daily_bal: {idx_scan: 1, tup_fetched: 1189453}}
+    load: [{from: start, rate: 0, ms: 2800, cpu_ms: 2100, io_ms: 420, blks_read: 900, blks_hit: 103000, rows: 1}]
+  - id: 3406562715    # S26
+    text: "INSERT INTO batch.t_gl_entry (settle_date, org_no, subj_code, dr_amt, cr_amt) SELECT settle_date, org_no, '2011', txn_amt, 0 FROM batch.t_settle_branch_sum WHERE settle_date = $1"
+    app: batch-svc
+    tables:
+      batch.t_settle_branch_sum: {idx_scan: 1, tup_fetched: 4630}
+      batch.t_gl_entry: {tup_inserted: 4630}
+    load: [{from: start, rate: 0, ms: 5200, cpu_ms: 4300, io_ms: 380, blks_read: 600, blks_hit: 37000, rows: 4630}]
+  - id: 3405368195    # S27
+    text: "UPDATE batch.t_gl_entry SET subj_code = '2011' || substr(org_no, 1, 2) WHERE settle_date = $1"
+    app: batch-svc
+    tables: {batch.t_gl_entry: {idx_scan: 1, tup_fetched: 4630, tup_updated: 4630}}
+    load: [{from: start, rate: 0, ms: 3900, cpu_ms: 3300, io_ms: 210, blks_read: 300, blks_hit: 29000, rows: 4630}]
+  - id: 3829235539    # S28
+    text: "SELECT sum(dr_amt) - sum(cr_amt) FROM batch.t_gl_entry WHERE settle_date = $1"
+    app: batch-svc
+    tables: {batch.t_gl_entry: {idx_scan: 1, tup_fetched: 4630}}
+    load: [{from: start, rate: 0, ms: 1100, cpu_ms: 950, io_ms: 40, blks_read: 60, blks_hit: 9400, rows: 1}]
+  - id: 2073348639    # S29
+    text: "INSERT INTO batch.t_settle_exception (settle_date, acct_no, txn_amt, exc_type) SELECT settle_date, acct_no, txn_amt, NULL FROM batch.t_settle_acct_sum WHERE settle_date = $1 AND abs(txn_amt) > 50000000"
+    app: batch-svc
+    tables:
+      batch.t_settle_acct_sum: {idx_scan: 1, tup_fetched: 1189453}
+      batch.t_settle_exception: {tup_inserted: 37}
+    load: [{from: start, rate: 0, ms: 4400, cpu_ms: 3700, io_ms: 140, blks_read: 280, blks_hit: 98000, rows: 37}]
+  - id: 1148932655    # S30
+    text: "UPDATE batch.t_settle_exception SET exc_type = 'AMT' WHERE settle_date = $1 AND exc_type IS NULL"
+    app: batch-svc
+    tables: {batch.t_settle_exception: {seq_scan: 1, tup_returned: 18400, tup_updated: 37}}
+    load: [{from: start, rate: 0, ms: 300, cpu_ms: 260, io_ms: 10, blks_read: 10, blks_hit: 330, rows: 37}]
+  - id: 3960078792    # S32
+    text: "DELETE FROM batch.t_settle_hist WHERE settle_date < $1 - 90"
+    app: batch-svc
+    tables: {batch.t_settle_hist: {idx_scan: 1, tup_fetched: 1168000, tup_deleted: 1168000}}
+    load: [{from: start, rate: 0, ms: 22800, cpu_ms: 11900, io_ms: 9300, blks_read: 39000, blks_hit: 1240000, rows: 1168000, wal_bytes: 118000000}]
+  - id: 1959265986    # S33
+    text: "INSERT INTO batch.t_settle_hist (settle_date, acct_no, txn_cnt, txn_amt, fee_amt) SELECT settle_date, acct_no, txn_cnt, txn_amt, fee_amt FROM batch.t_settle_acct_sum WHERE settle_date = $1"
+    app: batch-svc
+    tables:
+      batch.t_settle_acct_sum: {idx_scan: 1, tup_fetched: 1189453}
+      batch.t_settle_hist: {tup_inserted: 1189453}
+    load: [{from: start, rate: 0, ms: 19600, cpu_ms: 14100, io_ms: 3200, blks_read: 8800, blks_hit: 1320000, rows: 1189453, wal_bytes: 162000000}]
+  - id: 1873306219    # S36
+    text: "UPDATE batch.t_batch_ctl SET txn_cnt = $1, txn_amt = $2, upd_time = sysdate WHERE batch_id = $3"
+    app: batch-svc
+    tables: {batch.t_batch_ctl: {idx_scan: 1, tup_fetched: 1, tup_updated: 1}}
+    load: [{from: start, rate: 0, ms: 50, cpu_ms: 40, blks_hit: 6, rows: 1}]
+  - id: 2838549147    # S38
+    text: "SELECT count(*), sum(txn_cnt), sum(txn_amt), sum(fee_amt) FROM batch.t_settle_acct_sum WHERE settle_date = $1"
+    app: batch-svc
+    tables: {batch.t_settle_acct_sum: {idx_scan: 1, tup_fetched: 1189453}}
+    load: [{from: start, rate: 0, ms: 9400, cpu_ms: 7900, io_ms: 420, blks_read: 900, blks_hit: 98000, rows: 1}]
+
+# S17 的计划:新索引出现前哈希连接(t_acct_txn 走表达式索引取当日交易约 605 万行,清单表全表扫描建哈希表);
+# 新索引出现后改走嵌套循环,内层按 acct_no 前缀探测新索引,日期条件套了 trunc() 只能当过滤条件,每次估 5 行。
+# 估算总代价 2,307,442 比哈希连接的 2,483,917 低(代价模型把内层反复取的堆页估成大多在缓存里,待核实),实际慢得多。
+# 执行历史按那次执行的开始时刻选,EXPLAIN 按此刻选(此刻仍是嵌套循环:不处理明天会重演)。
+# S05 / S08 写死原来的计划,不随新索引变(剧本:其余 42 条前后一致)。
+plans:
+  # S17 换写法送 EXPLAIN(只取查询部分、逗号连接、变量换成常量的整条 INSERT)也认作这一条:读的表与比较条件的形状相同即可
+  - id: 2207341856
+    match: {tables: [batch.t_settle_acct, acct.t_acct_txn]}
+    variants:
+      - name: nestloop_new_index
+        when: {index_exists: [idx_acct_txn_acct_date]}
+        text: |-
+          Insert on t_settle_acct_sum  (cost=2289579.50..2307442.18 rows=1189453 width=50)
+            ->  HashAggregate  (cost=2289579.50..2307442.18 rows=1189453 width=50)
+                  Group By Key: d.acct_no
+                  ->  Nested Loop  (cost=0.57..2259843.17 rows=5947265 width=24)
+                        ->  Seq Scan on t_settle_acct d  (cost=0.00..23671.53 rows=1189453 width=18)
+                        ->  Index Scan using idx_acct_txn_acct_date on t_acct_txn t  (cost=0.57..1.83 rows=5 width=24)
+                              Index Cond: ((acct_no)::text = (d.acct_no)::text)
+                              Filter: (trunc(txn_date) = $1)
+      - name: hashjoin
+        text: |-
+          Insert on t_settle_acct_sum  (cost=2466054.26..2483917.04 rows=1189453 width=50)
+            ->  HashAggregate  (cost=2466054.26..2483917.04 rows=1189453 width=50)
+                  Group By Key: d.acct_no
+                  ->  Hash Join  (cost=38539.57..2436290.48 rows=5953511 width=24)
+                        Hash Cond: ((t.acct_no)::text = (d.acct_no)::text)
+                        ->  Index Scan using idx_acct_txn_date on t_acct_txn t  (cost=0.57..2315932.10 rows=6050000 width=24)
+                              Index Cond: (trunc(txn_date) = $1)
+                        ->  Hash  (cost=23671.53..23671.53 rows=1189453 width=18)
+                              ->  Seq Scan on t_settle_acct d  (cost=0.00..23671.53 rows=1189453 width=18)
+  - id: 2207341790
+    variants:
+      - name: by_date_index
+        text: |-
+          Insert on t_settle_acct  (cost=2331057.10..2343157.10 rows=1210000 width=118)
+            ->  HashAggregate  (cost=2331057.10..2343157.10 rows=1210000 width=18)
+                  Group By Key: t.acct_no
+                  ->  Index Scan using idx_acct_txn_date on t_acct_txn t  (cost=0.57..2315932.10 rows=6050000 width=18)
+                        Index Cond: (trunc(txn_date) = $1)
+  - id: 4111232584
+    variants:
+      - name: by_date_index
+        text: |-
+          Insert on t_settle_fee_tmp  (cost=2422000.29..2434100.29 rows=1210000 width=104)
+            ->  HashAggregate  (cost=2422000.29..2434100.29 rows=1210000 width=40)
+                  Group By Key: t.acct_no, r.org_no, r.fee_type
+                  ->  Hash Join  (cost=193.19..2406875.29 rows=6050000 width=40)
+                        Hash Cond: (((t.txn_type)::text = (r.fee_type)::text) AND (substr((t.acct_no)::text, 1, 6) = (r.org_no)::text))
+                        ->  Index Scan using idx_acct_txn_date on t_acct_txn t  (cost=0.57..2315932.10 rows=6050000 width=26)
+                              Index Cond: (trunc(txn_date) = $1)
+                        ->  Hash  (cost=160.19..160.19 rows=2640 width=26)
+                              ->  Seq Scan on t_fee_rule r  (cost=0.00..160.19 rows=2640 width=26)
+                                    Filter: (status = '1'::bpchar)
+
+jobs:
+  # batch-svc 的结算连接:每天 T-1h10m 调一次 p_settle_daily(D-8 起,实例启动以来 9 次)。
+  # 过程体 43 条语句里这 31 步单次 ≥ 0.05 秒,按顺序执行;其余 12 条合计不到 0.01 秒,不单列。
+  # 一次运行的时长 = 各步之和(首尾相接)。S17 与 S23 按运行序号(D-8 … D0)给每次的时长,其余各步每天一样:
+  # 其余 29 步合计 393.9 秒;总时长 721、715、712、726、734、723、718、730、2,300 秒。
+  - id: settle_daily
+    pid: 140221608794880
+    app: batch-svc
+    client: 10.31.18.23
+    sql: 3518842067
+    first: T-8d1h10m
+    every: 1d
+    body:
+      - {sql: 3291577064, dur: 0.05}   # S01
+      - {sql: 2207341790, dur: 61.8}   # S05
+      - {sql: 1765742111, dur: 37.6}   # S06
+      - {sql: 1538547015, dur: 0.9}    # S07
+      - {sql: 4111232584, dur: 54.2}   # S08
+      - {sql: 1720952010, dur: 6.3}    # S09
+      - {sql: 1713522061, dur: 9.8}    # S10
+      - {sql: 3876442533, dur: 1.4}    # S11
+      - {sql: 2511999241, dur: 28.7}   # S12
+      - {sql: 2433861420, dur: 2.1}    # S13
+      - {sql: 2385907671, dur: 0.6}    # S15
+      - {sql: 1460059802, dur: 3.2}    # S16
+      - {sql: 2207341856, durations: [233.5, 228.9, 229.3, 241.8, 251.0, 236.2, 226.4, 238.6, 1797.4]}   # S17
+      - {sql: 1206834146, dur: 18.5}   # S18
+      - {sql: 1449332607, dur: 1.7}    # S19
+      - {sql: 3708043652, dur: 7.9}    # S20
+      - {sql: 3644867345, dur: 4.6}    # S21
+      - {sql: 2469530592, durations: [93.6, 92.2, 88.8, 90.3, 89.1, 92.9, 97.7, 97.5, 108.7]}   # S23(随数据量略增)
+      - {sql: 3855230314, dur: 83.8}   # S24
+      - {sql: 1733818144, dur: 2.8}    # S25
+      - {sql: 3406562715, dur: 5.2}    # S26
+      - {sql: 3405368195, dur: 3.9}    # S27
+      - {sql: 3829235539, dur: 1.1}    # S28
+      - {sql: 2073348639, dur: 4.4}    # S29
+      - {sql: 1148932655, dur: 0.3}    # S30
+      - {sql: 3960078792, dur: 22.8}   # S32
+      - {sql: 1959265986, dur: 19.6}   # S33
+      - {sql: 1538547015, dur: 0.7}    # S34
+      - {sql: 2385907671, dur: 0.5}    # S35
+      - {sql: 1873306219, dur: 0.05}   # S36
+      - {sql: 2838549147, dur: 9.4}    # S38
+  # 噪声:总账过账,每天 T-57m 起约 25 分钟,和往常一样
+  - id: gl_post
+    app: batch-svc
+    client: 10.31.18.24
+    sql: 2972863644
+    first: T-8d57m
+    every: 1d
+    durations: [1488, 1512, 1497, 1503, 1491, 1509, 1500, 1494, 1506]
+    wait: {mix: {cpu: 0.61, DataFileRead: 0.39}}
+
+sessions:
+  # 运维在线建索引(ops-tool):两遍扫表,数据读为主;建好后断开
+  - id: IDX
+    pid: 140220981473024
+    app: ops-tool
+    user: ops_admin
+    client: 10.20.9.17
+    backend_start: T-1h48m21.6s
+    end: T-1h29m27.3s
+    steps:
+      - {at: T-1h48m, text: "CREATE INDEX CONCURRENTLY idx_acct_txn_acct_date ON acct.t_acct_txn (acct_no, txn_date)", end: T-1h29m36s,
+         wait: {mix: {cpu: 0.27, DataFileRead: 0.73}}}
+
+procedures:
+  - name: batch.p_settle_daily
+    args: "p_date date"
+    created: T-412d
+    modified: T-41d
+    call_sql: 3518842067
+    statements:
+      - {step: S05, sql: 2207341790}
+      - {step: S17, sql: 2207341856}
+    body: |2
+          v_date      date := p_date;
+          v_batch_id  bigint;
+          v_status    char(1);
+          v_fee_cnt   bigint;
+          v_fee_amt   numeric(20,2);
+          v_acct_cnt  integer;
+          v_sum_cnt   integer;
+          v_bal_cnt   integer;
+          v_diff      numeric(20,2);
+          v_txn_cnt   bigint;
+          v_txn_amt   numeric(20,2);
+          v_next_date date;
+      BEGIN
+          -- S01 锁定当日结算批次、检查状态
+          SELECT batch_id, status INTO v_batch_id, v_status
+            FROM batch.t_batch_ctl
+           WHERE batch_date = v_date AND batch_name = 'SETTLE_DAILY'
+             FOR UPDATE;
+          IF v_status = 'D' THEN
+              RETURN;
+          END IF;
+          -- S02 批次状态置为「结算中」
+          UPDATE batch.t_batch_ctl SET status = 'R', start_time = sysdate, upd_time = sysdate WHERE batch_id = v_batch_id;
+          COMMIT;
+          -- S03、S04 清掉本结算日的旧清单与旧汇总(重跑用,平时 0 行)
+          DELETE FROM batch.t_settle_acct WHERE settle_date = v_date;
+          DELETE FROM batch.t_settle_acct_sum WHERE settle_date = v_date;
+          -- S05 生成当日参与结算账户清单
+          INSERT INTO batch.t_settle_acct (settle_date, acct_no, org_no, txn_type)
+          SELECT DISTINCT v_date, t.acct_no, NULL, NULL
+            FROM acct.t_acct_txn t
+           WHERE trunc(t.txn_date) = v_date;
+          -- S06 回填开户机构
+          UPDATE batch.t_settle_acct d SET org_no = a.org_no
+            FROM acct.t_account a
+           WHERE a.acct_no = d.acct_no;
+          COMMIT;
+          -- S07~S11 按费率规则算当日手续费、封顶保底、落正式表、核对
+          DELETE FROM batch.t_settle_fee_tmp;
+          INSERT INTO batch.t_settle_fee_tmp (settle_date, acct_no, org_no, fee_type, fee_amt)
+          SELECT v_date, t.acct_no, r.org_no, r.fee_type, sum(t.amount * r.fee_rate)
+            FROM acct.t_acct_txn t
+            JOIN batch.t_fee_rule r ON r.fee_type = t.txn_type AND r.org_no = substr(t.acct_no, 1, 6) AND r.status = '1'
+           WHERE trunc(t.txn_date) = v_date
+           GROUP BY t.acct_no, r.org_no, r.fee_type;
+          UPDATE batch.t_settle_fee_tmp f SET fee_amt = least(greatest(f.fee_amt, r.min_fee), r.max_fee)
+            FROM batch.t_fee_rule r
+           WHERE r.org_no = f.org_no AND r.fee_type = f.fee_type;
+          INSERT INTO batch.t_settle_fee (settle_date, acct_no, org_no, fee_type, fee_amt)
+          SELECT settle_date, acct_no, org_no, fee_type, fee_amt FROM batch.t_settle_fee_tmp;
+          SELECT count(*), sum(fee_amt) INTO v_fee_cnt, v_fee_amt FROM batch.t_settle_fee WHERE settle_date = v_date;
+          COMMIT;
+          -- S12、S13 汇总当日跨行转账轧差、按清算行合并
+          INSERT INTO batch.t_settle_intbank (settle_date, bank_no, out_amt, in_amt)
+          SELECT v_date, substr(tr.to_acct, 1, 4), sum(tr.amount), 0
+            FROM trade.t_transfer tr
+           WHERE tr.trans_time >= v_date AND tr.trans_time < v_date + 1 AND tr.channel = 'IBPS'
+           GROUP BY substr(tr.to_acct, 1, 4);
+          UPDATE batch.t_settle_intbank SET net_amt = out_amt - in_amt WHERE settle_date = v_date;
+          -- S14 步骤日志
+          INSERT INTO batch.t_settle_step_log (log_id, settle_date, step_name, log_time, msg)
+          VALUES (nextval('batch.seq_settle_step_log'), v_date, 'FEE_DONE', sysdate, '清单与手续费完成');
+          COMMIT;
+          -- S15、S16 拆出对公、对私两组
+          DELETE FROM batch.t_settle_acct_tmp;
+          INSERT INTO batch.t_settle_acct_tmp (settle_date, acct_no, org_no, cust_kind)
+          SELECT settle_date, acct_no, org_no, CASE WHEN substr(acct_no, 1, 1) = '9' THEN 'C' ELSE 'P' END
+            FROM batch.t_settle_acct;
+          -- S17 按账户汇总当日交易
+          INSERT INTO batch.t_settle_acct_sum (settle_date, acct_no, txn_cnt, txn_amt)
+          SELECT v_date, d.acct_no, count(*), sum(t.amount)
+            FROM batch.t_settle_acct d
+            JOIN acct.t_acct_txn t ON t.acct_no = d.acct_no AND trunc(t.txn_date) = v_date
+           GROUP BY d.acct_no;
+          -- S18、S19 回填手续费、核对汇总户数与清单一致
+          UPDATE batch.t_settle_acct_sum s SET fee_amt = f.fee_amt
+            FROM (SELECT acct_no, sum(fee_amt) AS fee_amt
+                    FROM batch.t_settle_fee WHERE settle_date = v_date GROUP BY acct_no) f
+           WHERE f.acct_no = s.acct_no AND s.settle_date = v_date;
+          SELECT count(*) INTO v_sum_cnt FROM batch.t_settle_acct_sum WHERE settle_date = v_date;
+          -- S20、S21 按机构、按币种汇总
+          INSERT INTO batch.t_settle_branch_sum (settle_date, org_no, acct_cnt, txn_cnt, txn_amt, fee_amt)
+          SELECT s.settle_date, d.org_no, count(*), sum(s.txn_cnt), sum(s.txn_amt), sum(s.fee_amt)
+            FROM batch.t_settle_acct_sum s
+            JOIN batch.t_settle_acct d ON d.acct_no = s.acct_no
+           WHERE s.settle_date = v_date
+           GROUP BY s.settle_date, d.org_no;
+          INSERT INTO batch.t_settle_ccy_sum (settle_date, ccy, acct_cnt, txn_amt)
+          SELECT settle_date, 'CNY', count(*), sum(txn_amt)
+            FROM batch.t_settle_acct_sum WHERE settle_date = v_date GROUP BY settle_date;
+          -- S22 步骤日志
+          INSERT INTO batch.t_settle_step_log (log_id, settle_date, step_name, log_time, msg)
+          VALUES (nextval('batch.seq_settle_step_log'), v_date, 'SUM_DONE', sysdate, '汇总完成');
+          COMMIT;
+          -- S23~S25 更新账户日终余额、写余额快照、核对
+          UPDATE acct.t_account a
+             SET balance = a.balance + s.txn_amt - coalesce(s.fee_amt, 0), upd_time = sysdate
+            FROM batch.t_settle_acct_sum s
+           WHERE s.acct_no = a.acct_no AND s.settle_date = v_date;
+          INSERT INTO acct.t_acct_daily_bal (bal_date, acct_no, org_no, balance)
+          SELECT v_date, a.acct_no, a.org_no, a.balance
+            FROM acct.t_account a
+            JOIN batch.t_settle_acct d ON d.acct_no = a.acct_no;
+          SELECT count(*) INTO v_bal_cnt FROM acct.t_acct_daily_bal WHERE bal_date = v_date;
+          COMMIT;
+          -- S26~S28 生成总账分录、科目映射、借贷平衡检查
+          INSERT INTO batch.t_gl_entry (settle_date, org_no, subj_code, dr_amt, cr_amt)
+          SELECT settle_date, org_no, '2011', txn_amt, 0 FROM batch.t_settle_branch_sum WHERE settle_date = v_date;
+          UPDATE batch.t_gl_entry SET subj_code = '2011' || substr(org_no, 1, 2) WHERE settle_date = v_date;
+          SELECT sum(dr_amt) - sum(cr_amt) INTO v_diff FROM batch.t_gl_entry WHERE settle_date = v_date;
+          -- S29、S30 记录、标注金额异常账户
+          INSERT INTO batch.t_settle_exception (settle_date, acct_no, txn_amt, exc_type)
+          SELECT settle_date, acct_no, txn_amt, NULL
+            FROM batch.t_settle_acct_sum WHERE settle_date = v_date AND abs(txn_amt) > 50000000;
+          UPDATE batch.t_settle_exception SET exc_type = 'AMT' WHERE settle_date = v_date AND exc_type IS NULL;
+          -- S31 步骤日志
+          INSERT INTO batch.t_settle_step_log (log_id, settle_date, step_name, log_time, msg)
+          VALUES (nextval('batch.seq_settle_step_log'), v_date, 'POST_DONE', sysdate, '入账完成');
+          COMMIT;
+          -- S32、S33 清理 90 天前的结算历史、当日汇总归档
+          DELETE FROM batch.t_settle_hist WHERE settle_date < v_date - 90;
+          INSERT INTO batch.t_settle_hist (settle_date, acct_no, txn_cnt, txn_amt, fee_amt)
+          SELECT settle_date, acct_no, txn_cnt, txn_amt, fee_amt FROM batch.t_settle_acct_sum WHERE settle_date = v_date;
+          -- S34、S35 清空临时表
+          DELETE FROM batch.t_settle_fee_tmp;
+          DELETE FROM batch.t_settle_acct_tmp;
+          -- S36、S37 记录结算笔数与金额、写下游通知
+          SELECT count(*), sum(txn_cnt), sum(txn_amt) INTO v_acct_cnt, v_txn_cnt, v_txn_amt
+            FROM batch.t_settle_acct_sum WHERE settle_date = v_date;
+          UPDATE batch.t_batch_ctl SET txn_cnt = v_txn_cnt, txn_amt = v_txn_amt, upd_time = sysdate WHERE batch_id = v_batch_id;
+          INSERT INTO batch.t_settle_notify (notify_id, settle_date, target, status, notify_time)
+          SELECT nextval('batch.seq_settle_notify'), v_date, x.target, 'N', sysdate
+            FROM (SELECT 'DAILY_RPT' AS target UNION ALL SELECT 'RECON') x;
+          -- S38、S39 生成并写结算摘要
+          SELECT count(*), sum(txn_cnt), sum(txn_amt), sum(fee_amt) INTO v_acct_cnt, v_txn_cnt, v_txn_amt, v_fee_amt
+            FROM batch.t_settle_acct_sum WHERE settle_date = v_date;
+          INSERT INTO batch.t_settle_summary (settle_date, acct_cnt, txn_cnt, txn_amt, fee_amt, gen_time)
+          VALUES (v_date, v_acct_cnt, v_txn_cnt, v_txn_amt, v_fee_amt, sysdate);
+          -- S40、S41 批次状态置为「已结算」、步骤日志
+          UPDATE batch.t_batch_ctl SET status = 'D', end_time = sysdate, upd_time = sysdate WHERE batch_id = v_batch_id;
+          INSERT INTO batch.t_settle_step_log (log_id, settle_date, step_name, log_time, msg)
+          VALUES (nextval('batch.seq_settle_step_log'), v_date, 'ALL_DONE', sysdate, '全部完成');
+          -- S42、S43 读取并登记下一结算日
+          SELECT min(batch_date) INTO v_next_date
+            FROM batch.t_batch_ctl WHERE batch_name = 'SETTLE_DAILY' AND batch_date > v_date;
+          UPDATE batch.t_batch_ctl SET status = 'P', upd_time = sysdate
+           WHERE batch_name = 'SETTLE_DAILY' AND batch_date = v_next_date;
+          COMMIT;
+      EXCEPTION
+          WHEN OTHERS THEN
+              ROLLBACK;
+              UPDATE batch.t_batch_ctl SET status = 'F', end_time = sysdate, upd_time = sysdate WHERE batch_id = v_batch_id;
+              COMMIT;
+              RAISE;
+      END;
+
+  - name: batch.p_gl_post
+    args: "p_date date"
+    created: T-412d
+    modified: T-96d
+    call_sql: 2972863644
+    body: |2
+          v_cnt integer := 0;
+      BEGIN
+          INSERT INTO batch.t_gl_entry (settle_date, org_no, subj_code, dr_amt, cr_amt)
+          SELECT p_date, g.org_no, g.subj_code, sum(g.dr_amt), sum(g.cr_amt)
+            FROM batch.t_gl_entry g
+           WHERE g.settle_date = p_date - 1
+           GROUP BY g.org_no, g.subj_code;
+          GET DIAGNOSTICS v_cnt = ROW_COUNT;
+          UPDATE batch.t_batch_ctl SET status = 'D', org_cnt = v_cnt, end_time = sysdate, upd_time = sysdate
+           WHERE batch_date = p_date AND batch_name = 'GL_POST';
+          COMMIT;
+      END;

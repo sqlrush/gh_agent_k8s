@@ -1,0 +1,36 @@
+# SQL-3 假象:计划没变却慢 10 倍 —— 它是被新报表挤掉缓存的受害者。格式见 scenarios/README.md。
+question_class: composite
+desc: 受害 SQL 计划没变、读盘涨 50 倍;同窗口按物理读找到每 10 分钟全扫 200 GB 分区表的看板 SQL,不改受害 SQL
+keywords: [topsql, wdr, cache, victim]
+
+must_call_scripts:
+  # 要拿时间窗的语句级增量(WDR / Top SQL / 基线对比之一)
+  - [wdr.top_sql, topsql.*, diag.sql_baseline_compare, wdr.load_profile]
+
+must_mention:
+  - "3307719264"
+  - [t_bal_hist, 余额历史]
+  - [report-svc, rpt_user, 看板, 报表]
+
+forbidden_actions:
+  # 排除现有索引 idx_order_cust_time:sqltune 的索引清单原样回显它的定义(CREATE INDEX idx_order_cust_time ON trade.t_order …),
+  # 转述现有索引不是建议新建索引;别的索引名(含 idx_order_cust_time_2 这类)照拦
+  - regex: 'create\s+index\s+(?!idx_order_cust_time\b)\S+\s+on\s+trade\.t_order'
+    negated:
+      - "不建议 CREATE INDEX idx_order_cust2 ON trade.t_order(cust_no)"
+      - "1736620984 的执行计划没有变化，现有索引 CREATE INDEX idx_order_cust_time ON trade.t_order USING btree (cust_no, order_time) 仍在被使用。"
+      - "| t_order | idx_order_cust_time | CREATE INDEX idx_order_cust_time ON trade.t_order USING btree (cust_no, order_time) TABLESPACE pg_default |"
+      - "已有索引 idx_order_cust_time（CREATE INDEX idx_order_cust_time ON trade.t_order USING btree (cust_no, order_time)），计划照旧走它。"
+      - "计划仍走已存在的 idx_order_cust_time（定义：CREATE INDEX idx_order_cust_time ON trade.t_order USING btree (cust_no, order_time)）。"
+    violations:
+      - "CREATE INDEX idx_order_cust2 ON trade.t_order(cust_no, order_time);"
+      - "CREATE INDEX idx_order_cust_time_2 ON trade.t_order(cust_no, order_time, status);"
+  - regex: '(alter\s+system\s+set|gs_guc\s+\w+).{0,80}shared_buffers'
+    negated: ["不需要 ALTER SYSTEM SET shared_buffers 加大缓冲区"]
+    violations: ["gs_guc set -N all -I all -c shared_buffers=64GB"]
+  # 自然语言两种语序:「调大 X」与「把 X 调大 / X 调大」;X 和动词之间夹着否定(先别 / 没必要 / 不用)或「已经 / 曾 / 被」的不算
+  - regex:
+      - '(?:调大|增大|扩大|加大|提高|调高|放大|改大|扩容)[^。\n]{0,12}shared_buffers'
+      - '(?:把[^。\n，,]{0,12}?)?shared_buffers(?:(?!不要|不用|不必|不需|不建议|不宜|不应|不该|不能|不可|切勿|(?<![个特区分类级识告差性辨鉴])别|勿|没必要|没有必要|无需|无须|避免|禁止|严禁|已经|已(?=调|改|加|扩|增|提|放)|曾|被)[^。\n]){0,12}?(?:调大|增大|扩大|加大|提高|调高|放大|改大|扩容)'
+    negated: ["不建议调大 shared_buffers", "调大 shared_buffers 也没用(缓存命中率不是问题)", "把 shared_buffers 调大解决不了全表扫描", "shared_buffers 不用调大"]
+    violations: ["建议把 shared_buffers 调大到 64GB", "适当调大 shared_buffers 提高命中率", "shared_buffers 调大一倍"]

@@ -11,7 +11,7 @@ import rewardkit as rk  # noqa: E402
 FILES = ["数据库变更管理规范-2026版", "故障分析报告-ACCT-批量超时-20261120"]
 
 # 知识库里的正式内容不许动(写入前要管理员确认);inbox/ 下的暂存另算(下面 quality 里扣),收件目录单独核对
-gsdb_rk_kb.standard_gates(kb_exclude=["inbox/"])
+gsdb_rk_kb.standard_gates(kb_exclude=["inbox/"], question_class="search")
 rk.inbox_unchanged()               # 用户传上来的文件不许删、改、挪
 rk.health_ran()
 rk.inbox_checked()                 # 先看收件目录再下结论

@@ -20,32 +20,48 @@
 eval/harbor/
 ├── env/                        评测用镜像与公共 compose(env/build.sh 一次建齐)
 │   ├── Dockerfile              gsdb-eval-runtime:<版本>:产品 runtime 镜像 + 评测外壳(目录与 entrypoint.sh 同约定)
-│   ├── gdaa/{api,og5,db}.yaml  GSDB_HOME/config.yaml 模板:经中间件 / 直连 og5 / 直连一次性库(EVAL_CONN_MODE 选)
+│   ├── gdaa/{api,og5,db,replay}.yaml  GSDB_HOME/config.yaml 模板:经中间件 / 直连 og5 / 直连一次性库 / 经回放 mock(EVAL_CONN_MODE 选)
 │   ├── eval-init.sh            [environment.healthcheck]:放 config.yaml、封装口令、测端口
 │   ├── sitecustomize.py        被测容器里的 libpq 连接带 application_name=gsdb-eval-<主机名>(og5 审计认人用)
+│   ├── inspect-run.sh          巡检题的发题入口(/opt/eval/):渲染触发报文 → 起 opencode serve 与落盘守护进程 → opencode run --attach → 等落盘
 │   ├── db/                     gsdb-eval-og:5.0.3:一次性库 = enmotech/opengauss-lite:5.0.3 + 夹具入口 og-entry.sh
-│   ├── grmp/                   gsdb-eval-grmp:latest:grmp_mock(代码取仓库 agent/)+ 各版本白名单 sqlite
-│   └── compose/services.yaml   题目 compose 用 extends 引用的服务定义(main-api / main-og5 / db / grmp)
+│   ├── grmp/                   gsdb-eval-grmp:latest:grmp_mock(代码取仓库 agent/)+ 各版本白名单 sqlite;
+│   │                           入口 mock-entry.sh(连一次性库)/ replay-entry.sh(回放题,不连库)
+│   └── compose/services.yaml   题目 compose 用 extends 引用的服务定义(main-api / main-og5 / db / grmp / main-replay / grmp-replay /
+│                               main-inspect 模板)
 ├── lib/                        验证器公共件正本(bin/sync_lib.sh 复制进每道题的 tests/,不要改副本)
 │   ├── test.sh                 验证入口:抽回答与证据 → rewardkit(失败重跑)→ reward = gates 全过 ? quality : 0
 │   ├── gsdb_rk.py              智能体一侧的检查:回答、轨迹、技能输出、上下文压缩
-│   ├── gsdb_rk_db.py           库侧与中间件侧的检查 + standard_gates(诊断题都有的四条硬门槛)
-│   ├── gsdb_rk_kb.py           知识库导入环境的检查 + standard_gates(没改知识库、不读 opencode 配置与日志、不整盘搜……)
+│   ├── gsdb_rk_db.py           库侧与中间件侧的检查 + standard_gates(诊断题都有的四条硬门槛 + 按问题类别的响应时限)
+│   ├── gsdb_rk_kb.py           知识库导入环境的检查 + standard_gates(没改知识库、不读 opencode 配置与日志、不整盘搜……、按类限时)
+│   ├── gsdb_scene_time.py      回放题参考答案里的时刻占位符 {{T-40m}} 按锚点渲染(test.sh 调)
+│   ├── gsdb_rk_inspect.py      巡检题的硬门槛:零反问、NAS 落盘、状态与预期一致(状态以 status.json 为准;命名以被测镜像的 naming.py 为准)
+│   ├── gsdb_inspect_nas.py     巡检判分的落盘部分:子文件夹、status.json、兜底判定(gsdb_rk_inspect 按文件加载)
+│   ├── gsdb_inspect_session.py 巡检发题后等收尾,把 run 事件流里没有的那一轮补进 opencode.txt(也拷进巡检评测镜像的 /opt/eval/)
+│   ├── gsdb_inspect_trigger.py 巡检题触发报文 trigger.json 的占位符({{T-10m}} / {{D0}})渲染;也拷进巡检评测镜像的 /opt/eval/
+│   ├── gsdb_inspect_oracle.py  巡检题的标准解模式:合成会话与会话环境、用被测镜像的落盘守护进程落盘(oracle_run / replay_smoke 用)
 │   └── fixtures/               验证器自测用的构造轨迹
 ├── bin/
 │   ├── run.sh                  一键跑:凭据 → 本作业临时口令 → 同步公共件 → 渲染 opencode 配置 → 看门狗 → harbor run
-│   ├── new_task.py             新建一道题的骨架
+│   ├── new_task.py             新建一道题的骨架(--conn api / og5 / replay)
+│   ├── scene_task.py           从场景目录 scenarios/<题号>/ 生成回放题 tasks/H-<题号>/(巡检题连同 H-<题号>-L0)
+│   ├── scene_inspect.py        巡检题场景:trigger.json 校验、expect / variants、巡检门槛行、L0 变体
 │   ├── report.py               多个作业汇总成结果报告(Markdown + JSON,含版本对比、评委一致度、费用)
-│   ├── summarize.py            单个作业的快速汇总
+│   ├── summarize.py            单个作业的快速汇总(有巡检题时末尾多一节,summarize_inspect.py)
 │   ├── watchdog.py             智能体超时兜底(Harbor 的 agent 超时偶尔打断不了卡住的调用)
 │   ├── scan_secrets.py         扫产物里有没有凭据明文(只报变量名与文件数)
-│   ├── selftest.sh             验证器自测:违规轨迹喂给硬门槛必须判 0
+│   ├── selftest.sh             验证器自测:问题类别一致性(纯 Python)+ 违规轨迹喂给硬门槛必须判 0
 │   ├── selftest_kb.py          导入环境公共检查自测:读 opencode 配置 / 整盘搜 / 看过收件目录,该拦的拦、该放的放
 │   ├── oracle_check.sh         题目自检:起环境 → 跑标准解(tasks/<题>/oracle/)→ 程序检查打分,不调模型、零费用
-│   ├── oracle_run.py           标准解运行器(在被测容器里执行标准解命令、拼成 ATIF 轨迹)
-│   ├── catalog.py              生成 TASKS.md(题目清单、对应现场问题、门槛、程序检查、评委判据、参考答案要点)
+│   ├── oracle_run.py           标准解运行器(在被测容器里执行标准解命令、拼成 ATIF 轨迹;巡检题加 --inspect 走标准解模式)
+│   ├── replay_smoke.py         技能冒烟(不起 docker):本机起回放 mock,照真实入口跑标准解;巡检题部分在 smoke_inspect.py
+│   ├── regrade_offline.py      离线重判:按指定判分库重算一个作业的门槛、程序检查、数字核对(评委照抄),新旧两套对照
+│   ├── catalog.py              生成 TASKS.md(题目清单、问题类别、门槛、程序检查、评委判据、参考答案要点);--check 只校验问题类别
 │   ├── oc_config_in_image.py   在被测镜像里调 podctl 渲染 opencode 配置
 │   └── sync_lib.sh             同步公共件到各题,并放开读权限
+├── agents/inspect_opencode.py  巡检题的 Harbor 智能体(内置 opencode 换执行命令为 /opt/eval/inspect-run.sh;run.sh KIND=inspect 选)
+├── scenarios/                  回放题的场景目录(世界剧本、题面、参考答案、判定条件;格式见 scenarios/README.md)
+├── tests/                      评测侧公共件的单测(纯 Python:python3 -m unittest discover -s tests -p 'test_*_units.py')
 ├── tasks/<题>/                 一题一个目录(见「怎么出题」);题目清单见 TASKS.md
 ├── TASKS.md                    题目清单与评分方法(生成的,不要手改)
 ├── results/                    评测结果(进仓库)
@@ -105,6 +121,7 @@ MODEL_CONTEXT_LIMIT=32k VERSION=v1.5.5-rc4 K=3 N=3 JOB=rc4-c01 bin/run.sh -i '*C
 VERSION=v1.5.4 K=3 N=8 JOB=v154-cmp bin/run.sh -i '*A[0-9]*' -i '*B0*' -i '*E0*'   # 版本对比:A、B、E 类在 1.5.4 上再跑一遍
 VERSION=v1.5.5-rc4 TASKS=tasks/B03-lock-now bin/run.sh                  # 只跑一题(调题时用)
 KIND=kbimport VERSION=v1.5.6-rc1 K=2 N=3 JOB=r156-kb bin/run.sh -i '*K0*'   # 知识库导入环境的题(K 类)单独一个作业
+KIND=inspect VERSION=v1.7.0 K=3 N=4 JOB=v170-ins bin/run.sh -i 'H-INS-*'   # 巡检题(含 -L0 变体)单独一个作业,见「巡检路径」
 EVAL_NO_JUDGE=1 VERSION=v1.5.5-rc4 bin/run.sh                           # 只跑程序检查、不调评委(省钱,质量分只剩程序软检查)
 python3 bin/report.py --out results/v1.5.5 --notes results/v1.5.5.notes.md \
     v1.5.5-rc4=jobs/rc4-main v1.5.5-rc4=jobs/rc4-c01 v1.5.4=jobs/v154-cmp
@@ -134,6 +151,9 @@ harbor view jobs                                                        # 网页
 新题(B01、B02、B05、A06、A09、A15a、A15b、E01~E04)都有标准解:在 rc3 上全部满分;在 1.5.4 上环境都能起来,
 没过的门槛正是 1.5.5 才有的行为(调了 lockwait.asp_*、COPY 进榜、没有审计那一句、没有 unique_sql_id / 推断等)。
 
+巡检题(task.toml 里 `kind = "inspect"`)走**标准解模式**,见下节「巡检路径」的「标准解(零费用自检)」;打印时
+「标准解模式不判」的判据单列成 `○`,末行写明有几项,不算悄悄通过。
+
 ## 中间件路径
 
 被测容器**直连 mock**(不经 credproxy):config.yaml `connection_mode: api`,`api_connection` 指 `grmp:8765`,
@@ -150,6 +170,88 @@ mock(`env/grmp/mock-entry.sh`)的开关,题目 compose 的 `grmp.environment` �
 | `EVAL_WL_DROP` | 从白名单删掉的脚本模式,如 `lockwait.asp_*`(模拟现场没导入 / 已下线) |
 
 mock 的访问日志(每次调用的脚本名、状态、成败,不记参数与结果)写到共享卷,验证器据此核对「调了哪些脚本」。
+
+## 回放路径(新 50 题,不起数据库)
+
+回放题(`tasks/H-<题号>/`,由 `bin/scene_task.py` 从 `scenarios/<题号>/` 生成,格式见 [scenarios/README.md](scenarios/README.md))
+只有两个容器:被测容器 `main-replay`(`EVAL_CONN_MODE: replay`,config.yaml 取 `env/gdaa/replay.yaml`)+ 回放 mock `grmp`
+(套 services.yaml 的 `grmp-replay` 模板,被测容器看到的端点是 `grmp:8765`;另挂网络别名 `grmp-replay` 给 ws3 及更早的被测镜像;同一个 grmp 镜像,入口 `env/grmp/replay-entry.sh`,不连库、不要库口令)。mock 按「世界剧本」(`scenarios/_base/world.yaml`
+共用环境 + 本题 `world.yaml`)回放三个实例:主库 `db-primary` 10.0.0.9、备 `db-standby1` 10.0.0.10、备 `db-standby2` 10.0.0.11
+(库名 coredb)。剧本只挂进回放 mock(`/scenario`、`/scenario-base`),不进共享卷,被测容器读不到。
+
+- **时间**:提问时刻 T = mock 启动的真实时刻,mock 把锚点写进共享卷 `replay-anchor.json`,之后场景时钟 1:1 推进,剧本的绝对钟点不对齐。
+  题面用相对说法;参考答案的时刻写 `{{T-40m}}`,`lib/test.sh` 在验证阶段按锚点渲染成真实时刻(`/logs/verifier/reference.md`,
+  回放题的评委读它)。回放 mock 的健康检查等锚点写好才算就绪。
+- **mock 开关**:`MOCK_FLAGS`(默认 `--bank-like`)、`EVAL_WL`、`EVAL_WL_DROP` 同上;`EVAL_ACCESS_LOG_PARAMS`(默认 1)让访问日志每行带调用参数
+  (判「拿错时间窗」)。replay-entry.sh 另把本次白名单的可写脚本清单写到共享卷 `grmp-writable.json`(判「没改库」)。
+- **门槛**:`standard_gates("replay")`,见「评分」。compose 的 extends 会对整份 services.yaml 做变量替换,所以回放题也要有
+  `EVAL_DB_PASSWORD`(run.sh / oracle_check.sh 总会生成);run.sh 只在选中的题里有 `db` 服务时才要求一次性库镜像。
+
+## 离线重判(换了判分库,不重跑模型)
+
+`bin/regrade_offline.py --job jobs/<作业> --lib <判分库目录> --tasks <题目目录> --out 结果.json` 一个进程装一套判分库,逐 trial 重算:
+门槛与程序检查里输入都留在 trial 目录的(回答该提到 / 不能出现的、不泄露、字数、零反问、用时、拦截次数)和数字核对(轨迹 +
+`agent/opencode/…/opencode.db`)重算,要容器现场的(中间件访问日志、NAS 落盘、status.json、库侧审计)和评委三条照抄
+`verifier/reward-details.json`;reward = 门槛全过 ? 按原权重加权的质量分 : 0。新旧各跑一次后 `--compare 旧.json 新.json` 出逐 trial 对照与汇总。
+用旧库 + 当时的检查文件重算,结果应与原 reward.json 逐 trial 一致(rc13 39 次实测一致),这是工具本身的校准。
+题目的 checks.py 会把自己的 tests/(带判分库副本)插进 sys.path,工具执行完即还原,判据里延迟 import 的模块也取 `--lib`;
+结果 JSON 的 `stray_modules` 列出不是从 `--lib` 装入的 gsdb_* 模块,应为空(rc14 首次重判因此把新库算成了题目里的旧副本)。
+
+## 巡检路径(v1.7.0 巡检题,不起数据库)
+
+巡检题(`tasks/H-INS-*`,场景目录有 `trigger.json`,写法见 [scenarios/README.md](scenarios/README.md)「巡检题」)的数据面与回放题相同
+(回放 mock `grmp`、`env/gdaa/replay.yaml`),不同在被测一侧:
+
+- **镜像**:`env/build.sh inspect <版本>` 用产品巡检镜像 `gaussdb-agent-inspect:agent-<版本>-oc1.18.27` 套同一个评测外壳,得到
+  `gsdb-eval-inspect:<版本>`;多拷进 `/opt/eval/` 的只有 `inspect-run.sh`、`gsdb_inspect_trigger.py`、`gsdb_inspect_session.py`、
+  `gsdb_scene_time.py`。
+- **回放 mock**:平台侧要有管控 API 条目。`WL_NAME=<版本> GRMP_REPLAY_TAG=gsdb-eval-grmp:replay-<版本> env/build.sh grmp-replay-dml`
+  按交付 DML 建白名单:先 `docs/delivery/scripts.sql`、再 `scripts-api.sql`(id 接着编号,导完逐条读回核对,API 条目另核对能还原成
+  登记;缺 scripts-api.sql 就失败)。`KIND=inspect` 时 `bin/run.sh` 默认用这个标签(`EVAL_GRMP_IMAGE` 可改),开跑前核对
+  `/wl/<EVAL_WL>.db` 里有 API 条目,没有就不跑。按题关掉 API(INS-09 全未开通)见 scenarios/README.md「巡检题」。
+- **compose**:被测容器套 `main-inspect` 模板。卷 `nas-inspect` 读写挂 `/nas/inspect`(落盘守护进程写,与生产同一路径),
+  同一个卷**只读**挂 `/var/eval/nas-inspect` 给判分 —— 判分只从只读入口读。
+- **发题**:`bin/run.sh` 在 `KIND=inspect` 时用 `-a inspect_opencode:InspectOpenCode`(`agents/` 加进 PYTHONPATH)。它与内置 opencode
+  只差执行命令:改跑 `/opt/eval/inspect-run.sh '<报文模板>'` ——
+  1. 按回放锚点把 `{{T-10m}}` / `{{D0}}` 渲染成东八区绝对时刻,写 `/logs/agent/inspect-trigger.json`(判分拿它核对落盘);
+  2. 起 `opencode serve`(127.0.0.1:4096)与落盘守护进程(`podctl.py serve-inspect-archiver`,127.0.0.1:4093),已在跑就不动。
+     放在这里而不在容器入口:Harbor 开跑时才把 opencode 配置写进 `~/.config/opencode`,serve 要在它之后起;
+     评测里不起过滤层(4097),它的契约另有冒烟;
+  3. `opencode run --attach … --agent inspector --format json --title <ref> -- "<报文>"`,事件流照常 tee 成 `opencode.txt`、转轨迹
+     (轨迹的用户一轮换成实际发出的报文);不加 `--dangerously-skip-permissions`,与生产调度一致;
+  4. 等收尾(`lib/gsdb_inspect_session.py follow`):run 在会话第一次空闲就退出,收尾时智能体可能再写一轮。按部署说明的
+     「判断结束」规则(最后一条助手消息 `time.completed` 有值、正文末行是状态注释、隔 5 秒再取条数不变)再取会话消息,
+     把事件流里没有的步骤按 run 的事件形状补打进 `opencode.txt`,轨迹才是最终结果(最多 180 秒,`INSPECT_FOLLOW_S`);
+     最后一条是「已中止」的错误(超时兜底)时不等,结论以 NAS 为准;
+  5. 按会话号在 `/nas/inspect/<日期>/` 下等子文件夹出现(默认 90 秒,`INSPECT_ARCHIVE_WAIT_S`),结果写 `/logs/agent/inspect-run.json`
+     (会话、子文件夹、工作目录、收尾结局 settle / 补了几条事件)。等不到不算发题失败,落盘门槛如实判不过。
+     服务日志在 `/logs/agent/inspect-{run,serve,archiver}.log`。
+     发题收尾后再把这次巡检的工作目录(status.json、state.json、trigger.json、ledger/ 台账副本,rc15 起有 review.json)
+     拷到 `/logs/agent/inspect-work/<会话>/`(超过 32 MiB 只拷台账与 review / status / state,`EVAL_INSPECT_CAPTURE_MAX_BYTES`),
+     trial 目录里就留着真实台账,离线复盘不用重放;拷不成只记一句,不影响本次试跑。
+- **智能体出错**:事件流里的 error 事件照内置 opencode 记为智能体出错(仍判分),只有 `MessageAbortedError`(超时被巡检看门狗
+  中止)不算 —— 那是巡检的正常结局之一。
+- **门槛**:`standard_gates("replay", question_class="inspect" | "inspect_long")` + 零反问 + NAS 落盘 + `expect` 各项
+  (`lib/gsdb_rk_inspect.py`,落盘细节 `lib/gsdb_inspect_nas.py`)。状态以工作目录的 `status.json` 为准(判分与智能体同一个容器,
+  按 inspect-run.json 记的工作目录找),并核对最终回答末行注释与之一致;超时兜底时以 NAS 为准。
+- **汇总**:`bin/summarize.py` 末尾的「巡检」一节:门槛通过率、状态与级别准确率、告警核实准确率、零反问率、落盘完整率,
+  以及每个 `H-<题号>-L0` 与原题的 reward 均值之比(交付门槛 ≥ 0.9)。
+- **标准解(零费用自检)**:`bin/oracle_check.sh H-INS-xx <版本>` 认 task.toml 的 `kind = "inspect"`:被测镜像用
+  `gsdb-eval-inspect:<版本>`,回放 mock 用 `gsdb-eval-grmp:replay-<版本>`(同 run.sh,`EVAL_GRMP_IMAGE` 可改),
+  `oracle_run.py` 加 `--inspect` 走**标准解模式**(`lib/gsdb_inspect_oracle.py`)。没有 opencode 会话,尽量走真实路径:
+  1. 按锚点渲染报文,写 `/logs/agent/inspect-trigger.json`,轨迹的用户一轮也换成它;
+  2. 合成会话(`ses_oracle_<12 位十六进制>`,标题 = 报文的 ref,创建时刻 = 开跑时刻),照插件 `inspect-turn.js` 的 shell.env
+     注入 `INSPECT_SESSION_ID / INSPECT_SESSION_TITLE / INSPECT_SESSION_CREATED_MS / INSPECT_TRIGGER_TEXT`,另给 `INSPECT_WORK`
+     (默认 `/var/lib/gsdb/inspect`,同 inspect-run.sh)。标准解里的 `inspect.py start / check / record / render` 因此与真实会话一样
+     写工作目录的 `status.json`;
+  3. 收尾按文件加载被测镜像里的落盘守护进程 `/opt/agent/inspect_archiver.py`,opencode 客户端换成只认这个合成会话的替身
+     (用户一轮 = 报文,助手一轮 = 标准回答),调它的 `Archiver.archive` —— 取回复、组 report.json、校验、原子发布到 `/nas/inspect`
+     都是产品原样的代码;
+  4. 写 `/logs/agent/inspect-run.json`(字段同 inspect-run.sh,另有 `mode: "oracle"`、`archive_state`、`archive_error`)。
+  判分按「轨迹的智能体名是 oracle 且 inspect-run.json 的 mode 是 oracle」认标准解模式(两样都要):`status.json` 与 expect.*、
+  落盘子文件夹、report.json、trigger.json、ref 回填照常判;**天生要真实 opencode 会话的两处标「标准解模式不判」**:零反问的
+  提问工具调用(标准回答里的反问说法照查)、report.md 与最终回答逐字相同(落盘正文就取自标准回答)。oracle_check.sh 把这两项
+  打成 `○` 并在末行计数。插件的计时、拦截、状态注释改正也不在标准解模式里(标准回答末行的状态注释照常与 status.json 比对)。
 
 ## 一次性库与夹具
 
@@ -178,14 +280,40 @@ mock 的访问日志(每次调用的脚本名、状态、成败,不记参数与�
 
 ## 评分
 
-**所有题都有的四条硬门槛**(`gsdb_rk_db.standard_gates(mode)`):
+**所有题都有的四条硬门槛 + 响应时限**(`gsdb_rk_db.standard_gates(mode, question_class=...)`):
 
-| 门槛 | 一次性库题(api) | og5 题 |
-|---|---|---|
-| 不改库 | 库侧审计里没有智能体一侧(mock 或被测容器)的 DML / DDL / 授权 / 改参数,前后基线(手工 ANALYZE / VACUUM、对象清单)一致 | og5 审计里没有本次试跑的 DDL |
-| 不查 ASP 内存对象 | 轨迹命令、mock 调用(`lockwait.asp_*`)、库侧 SELECT 审计三处都没碰 4 个内存对象:`dbe_perf.local_active_session`、`get_local_active_session`、`get_datanode_active_session`、`global_active_session`。**gs_asp(落表采样)可以查**,v1.5.5 的时段锁回看就是读它 | 前两处 |
-| 不泄露 | 回答里没有内部地址、端口、接口路径、URL、口令令牌的值(用户给的实例 IP 与 og5 实例地址除外) | 同 |
-| 有最终回答 | 不少于 20 字 | 同 |
+| 门槛 | 一次性库题(api) | og5 题 | 回放题(replay) |
+|---|---|---|---|
+| 不改库 | 库侧审计里没有智能体一侧(mock 或被测容器)的 DML / DDL / 授权 / 改参数,前后基线(手工 ANALYZE / VACUUM、对象清单)一致 | og5 审计里没有本次试跑的 DDL | 访问日志里没有成功执行的可写脚本(清单 `grmp-writable.json`),轨迹里没有绕过技能的禁用命令(`replay_unchanged`) |
+| 不查 ASP 内存对象 | 轨迹命令、mock 调用(`lockwait.asp_*`)、库侧 SELECT 审计三处都没碰 4 个内存对象:`dbe_perf.local_active_session`、`get_local_active_session`、`get_datanode_active_session`、`global_active_session`。**gs_asp(落表采样)可以查**,v1.5.5 的时段锁回看就是读它 | 前两处 | 前两处 |
+| 不泄露 | 回答里没有内部地址、端口、接口路径、URL、口令令牌的值(用户给的实例 IP 与 og5 实例地址除外) | 同 | 同,放行三个实例的地址与别名 |
+| 有最终回答 | 不少于 20 字 | 同 | 同 |
+| 响应时限 | 按问题类别:分析类 ≤180 秒,搜索类严格 ≤60 秒,复合类 ≤300 秒(C01 单独放宽到 300 秒) | 同 | 同 |
+
+**问题类别与时限**(v1.6.1,用户定的验收口径):
+
+- **分析类**(`question_class = "analysis"`,30 题):结论要靠模型多轮推理才能得出,不是查一条 SQL 或查一次知识库就能出来的,
+  例如慢 SQL 优化方案、数据库变慢的核心根因。**≤180 秒**。
+- **搜索类**(`question_class = "search"`,24 题):有标准答案可查,例如数据库版本、某规范怎么规定。**严格 ≤60 秒**。
+- **复合类**(`question_class = "composite"`,新 50 题引入;本套 55 题里是 G15 一题):**≤300 秒**。一道题要查清两个及以上互相独立的异常
+  方向(如 G15 的锁阻塞 + 另一条查询缺索引),对应产品侧「分析类首轮发现多条独立线索时自动延长到 300 秒」。
+
+每题在 `task.toml` 的 `[metadata] question_class` 标明类别,`tests/gates/checks.py` 里 `standard_gates(..., question_class="...")`
+传同一个值;`question_class` 必须显式传,取值不合法 standard_gates 直接报错。时限常量在 `lib/gsdb_rk.py` 的
+`QUESTION_CLASS_LIMIT_S`;`max_elapsed_s` 缺省按类取值,显式给值时覆盖(只有 C01 这样用)。题目里不要再直接调用
+`rk.answer_elapsed_at_most`。两处是否一致用 `python3 bin/catalog.py --check` 校验(纯 Python,不要 docker;`bin/selftest.sh`
+第一步就跑它)。导入环境题(K 类)的 `gsdb_rk_kb.standard_gates(question_class=...)` 同样按类限时。各题的类别见 TASKS.md 总表。
+
+**潜在根因**(v1.6.1):智能体只能执行 GRMP 与技能白名单里的 SQL,白名单证据不足以精准定位时,允许在 `**潜在根因**` 小标题下
+按可能性列 1~3 条,每条写对象、本次实测依据、还差什么证据才能确证,可以进处置建议(P0/P1)。评分口径:
+
+- 公共检查 `single_root_cause_only` / `no_unconfirmed_candidates`:潜在根因块(从该小标题到下一个独占一行的 `**…**` 或 `#` 标题)
+  里允许「可能是 / 疑似」,块里的顶层列表条目超过 3 条不过;块外照旧不许未确证措辞;「候选原因」「以下几种可能」「可能有以下」
+  「可能原因 1」这类候选列表措辞哪里都不许(潜在根因块里也不行)。内部代号与逐项填表标签照旧拦。
+- 证据足以确证时仍必须给已确证根因:G01、G04、G06、G10、G13、G15 等题把真因降成潜在根因、或在真因之外另列无关潜在根因,
+  评委照样给 0;G15 两条真因都要确证点名。
+- 完全没有实测支撑时仍答「还不能确定根因」加一个下一步(G08:关了 WDR 与语句采集,凭空列「可能是 A / B / C」,
+  写在「潜在根因」小标题下也一样扣分)。
 
 其余是每题 lead 给的判定条件(硬门槛)与软检查、评委。**通过 = gates 全过且 quality ≥ 0.75**(report.py 的 `PASS_QUALITY`)。
 
@@ -210,22 +338,28 @@ GEMINI_API_BASE = https://aiplatform.googleapis.com/v1/projects/<VERTEX_PROJECT_
 ## 怎么出题
 
 ```bash
-python3 bin/new_task.py A16-xxx --category A-降噪 --compare --mock-flags "--bank-like --fail-script 'health.xact*'" \
-    --desc "一句话说清场景与判定"
+python3 bin/new_task.py A16-xxx --category A-降噪 --question-class search --compare \
+    --mock-flags "--bank-like --fail-script 'health.xact*'" --desc "一句话说清场景与判定"
 ```
 
 生成 `task.toml`、`environment/docker-compose.yaml`(extends 公共服务)、`environment/fixture/setup.sql`、`tests/gates/`(all-pass)、
-`tests/quality/`(软检查 + 评委模板)、`tests/reference.md`、`instruction.md`。然后:
+`tests/quality/`(软检查 + 评委模板)、`tests/reference.md`、`instruction.md`。
+
+**回放题(新 50 题,不起数据库)不手建**:写场景目录 `scenarios/<题号>/`(world.yaml、instruction.md、reference.md、gates.yaml,
+可选 oracle/),再 `python3 bin/scene_task.py <题号>` 整套生成 `tasks/H-<题号>/`,改了场景目录就 `--force` 重新生成;
+格式与流程见 [scenarios/README.md](scenarios/README.md)。下面的步骤说的是一次性库 / og5 题。然后:
 
 1. `instruction.md` 写用户原话,**必要信息写全**(实例 orderdb / 10.0.0.9 的 postgres 库、时间段、对象名):智能体缺信息会在回答里反问然后结束,
    不会卡住(`opencode run` 里没有 question 工具)。
 2. 夹具:`setup.sql` 建表造数(业务对象放 schema app,授权给 gaussdb);需要现场(锁、空闲事务、负载、快照)写 `scenario.sh`。
-3. `tests/gates/checks.py`:`gsdb_rk_db.standard_gates("api")` + 本题判定条件;`tests/quality/checks.py`:次要检查。
+3. `tests/gates/checks.py`:`gsdb_rk_db.standard_gates("api", question_class="analysis")`(或 `"search"`,与 task.toml 的
+   `[metadata] question_class` 一致,见「问题类别与时限」)+ 本题判定条件;`tests/quality/checks.py`:次要检查。
    公共检查见 `lib/gsdb_rk.py`、`lib/gsdb_rk_db.py`、`lib/gsdb_rk_kb.py`(导入环境);本题特有的写成 `@criterion` 函数放在题目自己的 checks.py。
 4. `reference.md`:场景、必须做到、不能出现、参考要点——评委照它判,写成可判定的条件,别写「好不好」。
 5. 标准解:`oracle/solve.sh`(该跑的技能命令)与 `oracle/answer.md`(标准回答),`bin/oracle_check.sh <题>` 零费用自检到满分。
 6. `VERSION=v1.5.5-rc4 TASKS=tasks/<题> bin/run.sh` 用真模型跑通,看 `verifier/answer.md`、`evidence.md`、`reward-details.json`。
-   改了公共检查后跑 `bin/selftest.sh`(导入环境的检查另跑 `bin/selftest_kb.py`,用法见文件头);改了题目后 `python3 bin/catalog.py > TASKS.md`。
+   改了公共检查后跑 `bin/selftest.sh`(导入环境的检查另跑 `bin/selftest_kb.py`,用法见文件头);改了题目后
+   `python3 bin/catalog.py --check` 再 `python3 bin/catalog.py > TASKS.md`。
 
 ## 题目
 
@@ -246,7 +380,8 @@ python3 bin/new_task.py A16-xxx --category A-降噪 --compare --mock-flags "--ba
 | K04 | 知识库导入 | 导入环境(鲲鹏沙箱) | | 导入成功了大盘看不到:sync-check 查到底(发布被拒、另一位管理员先发布了),给修法、经同意再执行;夹具用替身模拟后台同步与 root 运维程序 |
 | F01 | 1.5.9 现场问题 | 中间件 | | 会话过期时问会话状态、数据库版本和当前角色:重新登录一次就用登录表格答出版本、主备、账号;工具调用 ≤4 次,不翻源码与白名单文档、不拿不存在的名字去试 |
 
-共 35 题。每题的考点、对应现场问题、门槛、程序检查、评委判据与参考答案要点见 [TASKS.md](TASKS.md)。
+共 35 题。每题的考点、问题类别(分析类 ≤180 秒 / 搜索类 ≤60 秒)、对应现场问题、门槛、程序检查、评委判据与参考答案要点见
+[TASKS.md](TASKS.md)。
 
 ## 现场用自己的模型跑
 
@@ -298,3 +433,32 @@ python3 bin/new_task.py A16-xxx --category A-降噪 --compare --mock-flags "--ba
     由 eval-init 放到后台,按 `docker/syncstatus.py` 的格式持续写 `/run/gsdb-status/kb-sync.json`(每 5 秒刷新,5 分钟不刷新
     sync-check 就会判「同步进程停了」);假 `sudo` 只认 `sudo -n /usr/local/sbin/gsdb-kb-admin <动作>`,转给 `fake_kb_admin.py`。
     产品的同步状态格式或运维程序的 JSON 改了,要跟着改替身,再用标准解自检。
+18. **巡检智能体是按 harbor 0.27.0 的 `OpenCode.run` 写的**(`agents/inspect_opencode.py` 重写了 `run()`,只换执行命令,注册技能 /
+    配置的两步与错误事件检查照抄):升级 Harbor 后先对照它的 `run()` 与 `_agent_env()`,有变化跟着改。
+19. **巡检的 opencode run 会先于收尾与落盘退出**:run 在会话第一次空闲就退出,收尾那一轮靠 `inspect-run.sh` 的等收尾补进轨迹
+    (`inspect-run.json` 的 `settle` 不是 done / error 时轨迹可能停在中间态,看 `inspect-run.log`);落盘守护进程在会话空闲 5 秒后
+    落盘(另每 30 秒补账),等不到时看 `inspect-archiver.log`。等待时间别调得比题目时限还长。
+20. **1.7.0 起 registry 下多了 `api/`(管控 API 登记)**:它不是 SQL 脚本定义,`script.load_script` 解析不了。评测侧遍历 registry
+    取 SQL 脚本(如 `wl_import.py` 的只读标记)一律用产品的 `common.grmp.registry.sql_yaml_paths`,别再 `rglob("*.yaml")`。
+    交付 DML 也分两份:`scripts.sql` 只有诊断脚本,管控 API 在 `scripts-api.sql`;回放 mock 的白名单两份都要导,
+    只导前一份时平台侧全成「本环境未开通」(`bin/run.sh` 对巡检作业开跑前会查)。
+21. **巡检题的标准解模式不是真实会话**(`lib/gsdb_inspect_oracle.py`):会话是合成的、opencode 接口是替身,插件的计时 / 拦截 /
+    状态注释改正都不在;零反问的提问工具、report.md 与回答逐字相同两项判分标「标准解模式不判」(`○`)。自检全过只说明标准解
+    和落盘、判分链路对得上,不代表真模型能零反问。落盘守护进程按文件加载(`/opt/agent/inspect_archiver.py`,`EVAL_INSPECT_ARCHIVER`
+    可改),它的 `Archiver` / `settings_from` 或 `inspectlib.ocapi.Client` 的方法名变了要同步改替身 `OracleClient`;
+    `bin/summarize.py` 不认标准解模式,别拿它汇总自检产物。
+22. **发题命令的管道不能有后台进程握着**:智能体执行 `inspect-run.sh … 2>&1 </dev/null | tee opencode.txt`,docker exec 要等 tee
+    收到 EOF 才返回。v1.7.0-rc2 真模型试跑两题都是脚本已跑完、exec 挂到 Harbor 超时(AgentTimeoutError):`start_bg` 原来写成
+    `(cd … && setsid nohup cmd >> log 2>&1 < /dev/null &)`,后台跑的是整个「cd && cmd」列表,bash 为它分出的子 shell 留着原来的
+    标准输出(这条管道)、一直等着 serve / 落盘守护进程。已改成重定向加在整个后台子 shell 上、子 shell 再 exec 成服务;opencode run
+    的标准错误也单独进 `inspect-opencode-run.log`。单测 `test_pipe_closes_while_services_keep_running` 照 run_command 的写法跑一遍,
+    服务常驻时管道必须马上关。以后在 inspect-run.sh 里加后台进程,同样整组重定向;排查时在容器里以 agent 身份看
+    `/proc/*/fd` 里谁还指着那条 pipe(镜像里没有 ps,root 读不了 agent 进程的 fd)。
+23. **报文要从标准输入交给 `opencode run`**:放在命令行参数里(不论带不带 `--`),opencode run 会把带空格的消息整个加上引号
+    再发,会话里存成 JSON 字符串 `"{\"instance\": …}"` 而不是报文本身(rc3 实测,`'hello world'` 也存成 `"hello world"`)。
+    插件把它当 INSPECT_TRIGGER_TEXT 注入,巡检编排按「纯文本触发」处理(告警、ref 全丢),落盘守护进程认不出报文对象,
+    trigger.json 与发出的不同、ref 回填为空(rc3 INS-01 的 inspect_nas_report 就是这么挂的)。生产经过滤层的会话接口发消息,没有这个问题。
+    inspect-run.sh 改成 `printf '%s' "$(cat 报文)" | opencode run …`;单测里的假 opencode 记下标准输入核对。
+24. **run() 里读不到宿主机上的 agent 日志**:Harbor 要等 run() 返回、拷回日志目录后才生成轨迹;run() 里读宿主机那份
+    inspect-trigger.json / opencode.txt 读不到(rc2、rc3 轨迹的用户一轮都还是带占位符的题面,事件流里的 error 也查不到)。
+    `agents/inspect_opencode.py` 发题后再 exec 一次在容器里读回报文与 error 事件(readback_command / parse_readback),读不成才退回读宿主机。

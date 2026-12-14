@@ -1,0 +1,33 @@
+# 统一环境的平台侧默认数据(管控平台上看得到、库里推不出来的事)。写法与派生规则见
+# agent/grmp_middleware/grmp_mock/replay/PLATFORM.md。
+#   - 监控曲线、会话、TopSql、慢 SQL、参数历史、可恢复时间段都由库内状态派生,这里不写;
+#   - 每晚 01:30 起按策略自动全量备份(派生,全部成功,保留 7 天);
+#   - 几条早已清除的历史告警(事件型,不挂指标);近几天零星的正常任务与操作日志;一次正常的平台日常巡检;
+#   - 健康世界里没有未清除的告警,也没有失败的任务。
+# 统一环境没有题面钟点,这里只用 T 写法。各题叠加:alarms / tasks 按 name 合并,追加同名项用 `alarms+:`;
+# 其余列表(operations、inspection_records、backups.runs)本题写了就整体替换,要保留这里的用 `operations+:` 追加。
+platform:
+  metrics:
+    disk: {capacity_gb: 4096, other_gb: 62}
+  backups:
+    policy: {start_time: "01:30-02:30", keep_days: 7, period: "1,2,3,4,5,6,7", differential_period: 0}
+    nightly: true
+  alarms:
+    - {name: 主机网络丢包率过高, severity: minor, node: dn_6003, first: T-6d4h12m, cleared: T-6d4h3m,
+       type: system-event, category: 主机网络, description: "业务网卡丢包率 0.8%,9 分钟后恢复"}
+    - {name: CMS心跳超时, severity: major, node: dn_6002, first: T-4d22h41m, cleared: T-4d22h40m40s,
+       type: event, category: 实例状态, description: "CMS 与节点 dn_6002 的心跳超时 12 秒后恢复"}
+    - {name: NTP时钟偏移超过阈值, severity: minor, node: dn_6001, first: T-2d13h5m, cleared: T-2d13h1m,
+       type: system-event, category: 主机时钟, description: "与时钟源偏移 0.6 秒,自动校时后恢复"}
+  tasks:
+    - {name: 重置密码, status: success, at: T-3d2h14m, end: T-3d2h13m41s, user: ops_admin}
+    - {name: 修改实例备注, status: success, at: T-1d5h31m, end: T-1d5h30m56s, user: ops_admin}
+  operations:
+    - {at: T-3d2h16m, user: ops_admin, action: 登录, resource: user}
+    - {at: T-3d2h14m, user: ops_admin, action: 重置密码}
+    - {at: T-1d5h33m, user: ops_admin, action: 登录, resource: user}
+    - {at: T-1d5h31m, user: ops_admin, action: 修改实例备注}
+    - {at: T-9h12m, user: sec_auditor, action: 登录, resource: user}
+    - {at: T-9h10m, user: sec_auditor, action: 下载巡检报告}
+  inspection_records:
+    - {at: T-9h40m, item: 实例状态, result: normal, task: daily}

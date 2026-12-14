@@ -1,0 +1,340 @@
+# 统一环境 · 存储过程家族(procinfo / proctune / topproc)要的几样事实(与 world.yaml 同层合并,本题 world.yaml 可覆盖)。
+# procedures 一节的写法见 replay/model/proc_world.py 的模块说明;过程级统计的口径见 replay/model/proc_stats.py。
+#
+# 平时的样子:业务库 coredb 开着函数级统计(track_functions = pl);常驻五个过程 / 函数 ——
+#   batch.p_eod_settle      日终结算总控,batch-svc 的调度每天凌晨 01:30 调一次(约 42 分钟),循环里按机构调 p_calc_branch_fee;
+#   batch.p_calc_branch_fee 按机构算手续费,只被 p_eod_settle 调(每次 1,187 个机构,约占总控耗时的 65.7%);
+#   query.f_cust_risk_level 客户风险等级函数,query-svc 的客户查询每行调一次(白天每秒约 30 次);
+#   rpt.p_daily_report      日报,report-svc 的调度每天 07:00 / 15:00 / 23:00 各调一次(约 7.8 分钟一次);
+#   ops.p_partition_maint   分区维护,由库内定时作业 job_partition_maint(_base/env.yaml)每天凌晨调一次。
+# 日终结算与日报是定时作业(下面 jobs 一节,按剧本钟点写,各题都有 question_clock):调度每次运行才连上来、跑完断开
+# (connect: per_run,两次运行之间库里没有这条会话),所以白天的会话里看不到它们;负载里这两条 CALL 只留单次执行的数字
+# (rate: 0),次数、耗时、执行历史都由作业的逐次运行给出,过程统计与 Top SQL 里这几条 CALL 同一口径。过程体内的语句不单独进 sqls(instr_unique_sql_track_type = top,
+# 嵌套语句不进 unique sql 统计);它们对新加的几张批量表的读写记在顶层 CALL 的 tables 上。
+
+params:
+  track_functions: pl
+
+tables:
+  - name: batch.t_batch_ctl
+    rows: 3310
+    heap_mb: 0.4
+    owner: app_owner
+    columns: [[batch_id, bigint], [batch_date, date], [batch_name, varchar(32)], [status, char(1)], [start_time, timestamp],
+              [end_time, timestamp], [org_cnt, integer], [upd_time, timestamp], [txn_cnt, bigint], [txn_amt, "numeric(20,2)"]]
+    indexes:
+      - {name: pk_t_batch_ctl, cols: [batch_id], primary: true}
+      - {name: uk_batch_ctl_date_name, cols: [batch_date, batch_name], unique: true}
+    stats: {last_autovacuum: T-8h41m, last_autoanalyze: T-8h41m, n_dead_ratio: 0.003}
+  - name: batch.t_settle_acct
+    rows: 9180000
+    heap_gb: 0.82
+    columns: [[settle_date, date], [acct_no, varchar(32)], [org_no, varchar(12)], [txn_type, varchar(8)], [txn_cnt, integer],
+              [txn_amt, "numeric(18,2)"]]
+    indexes:
+      - {name: idx_settle_acct_date_org, cols: [settle_date, org_no]}
+    stats: {last_autovacuum: T-9h02m, last_autoanalyze: T-9h01m, n_dead_ratio: 0.008}
+  - name: batch.t_fee_rule
+    rows: 5935
+    heap_mb: 0.7
+    columns: [[rule_id, bigint], [org_no, varchar(12)], [fee_type, varchar(8)], [fee_rate, "numeric(10,6)"],
+              [min_fee, "numeric(18,2)"], [max_fee, "numeric(18,2)"], [status, char(1)], [upd_time, timestamp]]
+    indexes:
+      - {name: pk_t_fee_rule, cols: [rule_id], primary: true}
+      - {name: idx_fee_rule_org_type, cols: [org_no, fee_type]}
+    stats: {last_autoanalyze: T-23d4h, n_dead_ratio: 0.0}
+  - name: batch.t_acct_fee
+    rows: 7420000
+    heap_gb: 0.61
+    columns: [[settle_date, date], [acct_no, varchar(32)], [org_no, varchar(12)], [fee_type, varchar(8)],
+              [fee_amt, "numeric(18,2)"], [calc_time, timestamp]]
+    indexes:
+      - {name: idx_acct_fee_date_org, cols: [settle_date, org_no]}
+    stats: {last_autovacuum: T-8h44m, last_autoanalyze: T-8h43m, n_dead_ratio: 0.006}
+  - name: batch.t_branch_fee
+    rows: 475300
+    heap_mb: 38
+    columns: [[settle_date, date], [org_no, varchar(12)], [acct_cnt, integer], [fee_amt, "numeric(18,2)"], [calc_time, timestamp]]
+    indexes:
+      - {name: pk_t_branch_fee, cols: [settle_date, org_no], primary: true}
+    stats: {last_autoanalyze: T-3d9h, n_dead_ratio: 0.0}
+  - name: query.t_risk_flag
+    rows: 412600
+    heap_mb: 41
+    columns: [[flag_id, bigint], [cust_no, varchar(32)], [flag_type, varchar(16)], [status, char(1)], [flag_date, date],
+              [upd_time, timestamp]]
+    indexes:
+      - {name: pk_t_risk_flag, cols: [flag_id], primary: true}
+      - {name: idx_risk_flag_cust_type, cols: [cust_no, flag_type]}
+    stats: {last_autovacuum: T-1d6h, last_autoanalyze: T-1d6h, n_dead_ratio: 0.002}
+  - name: rpt.t_daily_report
+    rows: 19300
+    heap_mb: 1.7
+    columns: [[rpt_date, date], [channel, varchar(16)], [txn_type, varchar(8)], [txn_cnt, bigint], [txn_amt, "numeric(20,2)"],
+              [gen_time, timestamp]]
+    indexes:
+      - {name: idx_daily_report_date, cols: [rpt_date]}
+    stats: {last_autoanalyze: T-5d7h, n_dead_ratio: 0.001}
+  - name: ops.t_part_policy
+    rows: 6
+    heap_mb: 0.008
+    owner: ops_admin
+    columns: [[tab_name, varchar(64)], [part_unit, varchar(8)], [keep_parts, integer], [pre_parts, integer], [status, char(1)],
+              [upd_time, timestamp]]
+    indexes:
+      - {name: pk_t_part_policy, cols: [tab_name], primary: true}
+    stats: {last_autoanalyze: T-61d, n_dead_ratio: 0.0}
+  - name: ops.t_maint_log
+    rows: 9240
+    heap_mb: 1.3
+    owner: ops_admin
+    columns: [[log_id, bigint], [job_name, varchar(32)], [action, varchar(16)], [obj_name, varchar(64)], [log_time, timestamp],
+              [msg, varchar(200)]]
+    indexes:
+      - {name: pk_t_maint_log, cols: [log_id], primary: true}
+    stats: {last_autoanalyze: T-12d3h, n_dead_ratio: 0.0}
+
+sqls:
+  # 日终结算:每天一次,约 42 分钟(其中按机构算手续费约 27.6 分钟)。次数与耗时由作业 eod_settle 给出。
+  - id: 2867315540
+    text: "CALL batch.p_eod_settle(trunc(sysdate) - 1)"
+    app: batch-svc
+    user: batch_user
+    kind: call
+    diurnal: false
+    tables:
+      batch.t_batch_ctl: {idx_scan: 3, tup_fetched: 3, tup_updated: 2}
+      batch.t_settle_acct: {idx_scan: 1188, tup_fetched: 3060000, tup_inserted: 3060000, tup_deleted: 3060000}
+      batch.t_fee_rule: {idx_scan: 1187, tup_fetched: 5935}
+      batch.t_acct_fee: {idx_scan: 1187, tup_fetched: 2473000, tup_inserted: 2473000, tup_deleted: 2473000}
+      batch.t_branch_fee: {tup_inserted: 1187}
+    load: [{from: start, rate: 0, ms: 2518700, cpu_ms: 1907700, io_ms: 611000,
+            blks_read: 2100000, blks_hit: 46000000, rows: 0, commits: 1, wal_bytes: 1460000000}]
+  # 日报:每天三次,约 7.8 分钟一次。次数与耗时由作业 daily_report 给出。
+  - id: 1945203376
+    text: "CALL rpt.p_daily_report(trunc(sysdate) - 1)"
+    app: report-svc
+    user: rpt_user
+    kind: call
+    diurnal: false
+    tables:
+      rpt.t_daily_report: {idx_scan: 1, tup_fetched: 48, tup_inserted: 48, tup_deleted: 48}
+    load: [{from: start, rate: 0, ms: 467600, cpu_ms: 315600, io_ms: 152000,
+            blks_read: 1240000, blks_hit: 9300000, rows: 0, commits: 1, wal_bytes: 52000}]
+  # 客户信息查询:每行调一次风险等级函数(函数单次约 0.23 ms,已含在这条语句的耗时里)。
+  - id: 3185906247
+    text: "SELECT c.cust_no, c.cust_name, c.cust_level, query.f_cust_risk_level(c.cust_no) AS risk_level FROM acct.t_cust_info c WHERE c.cust_no = $1"
+    app: query-svc
+    tables:
+      acct.t_cust_info: {idx_scan: 2, tup_fetched: 2}
+      query.t_risk_flag: {idx_scan: 1, tup_fetched: 0.03}
+    load: [{from: start, rate: 30.5, ms: 0.61, cpu_ms: 0.42, io_ms: 0.02, lwlock_ms: 0.06, net_ms: 0.08, blks_read: 0.02,
+            blks_hit: 9.6, rows: 1}]
+
+# 两个调度作业:一直按钟点在跑(从 D-30 写起,早于各题的实例启动;过程统计只数统计重置之后的),
+# 耗时按次循环(日终结算 2,412–2,604 秒,日报 441–496 秒);等待按单次耗时里 CPU 与读盘的比例。
+jobs:
+  - id: eod_settle
+    app: batch-svc
+    client: 10.31.18.21
+    connect: per_run
+    sql: 2867315540
+    first: D-30 01:30:00
+    every: 1d
+    durations: [2518.7, 2471.3, 2533.8, 2502.6, 2559.1, 2490.4, 2546.2, 2487.9, 2524.5, 2412.0, 2604.0]
+    wait: {mix: {cpu: 0.7574, DataFileRead: 0.2426}}
+    mem_mb: 96
+  - id: daily_report
+    app: report-svc
+    client: 10.31.21.7
+    connect: per_run
+    sql: 1945203376
+    first: D-30 07:00:00
+    every: 8h
+    durations: [467.6, 462.3, 471.8, 455.9, 480.2, 449.7, 474.4, 459.1, 486.5, 441.0, 496.0]
+    wait: {mix: {cpu: 0.675, DataFileRead: 0.325}}
+    mem_mb: 48
+
+procedures:
+  - name: batch.p_eod_settle
+    args: "p_date date"
+    created: T-412d
+    modified: T-37d
+    call_sql: 2867315540
+    body: |2
+          v_batch_id  bigint;
+          v_status    char(1);
+          v_org_cnt   integer := 0;
+          CURSOR c_org IS
+              SELECT org_no
+                FROM acct.t_org
+               WHERE status = '1'
+                 AND org_level = 3
+               ORDER BY org_no;
+      BEGIN
+          SELECT batch_id, status
+            INTO v_batch_id, v_status
+            FROM batch.t_batch_ctl
+           WHERE batch_date = p_date
+             AND batch_name = 'EOD_SETTLE'
+             FOR UPDATE;
+          IF v_status = 'D' THEN
+              RETURN;
+          END IF;
+          UPDATE batch.t_batch_ctl
+             SET status = 'R', start_time = sysdate, upd_time = sysdate
+           WHERE batch_id = v_batch_id;
+          COMMIT;
+
+          DELETE FROM batch.t_settle_acct WHERE settle_date < p_date - 2;
+          INSERT INTO batch.t_settle_acct (settle_date, acct_no, org_no, txn_type, txn_cnt, txn_amt)
+          SELECT p_date, t.acct_no, a.org_no, t.txn_type, count(*), sum(t.amount)
+            FROM acct.t_acct_txn t
+            JOIN acct.t_account a ON a.acct_no = t.acct_no
+           WHERE t.txn_date = p_date
+           GROUP BY t.acct_no, a.org_no, t.txn_type;
+          COMMIT;
+
+          DELETE FROM batch.t_acct_fee WHERE settle_date < p_date - 2;
+          FOR r IN c_org LOOP
+              batch.p_calc_branch_fee(r.org_no, p_date);
+              v_org_cnt := v_org_cnt + 1;
+          END LOOP;
+
+          UPDATE batch.t_batch_ctl
+             SET status = 'D', end_time = sysdate, org_cnt = v_org_cnt, upd_time = sysdate
+           WHERE batch_id = v_batch_id;
+          COMMIT;
+      EXCEPTION
+          WHEN OTHERS THEN
+              ROLLBACK;
+              UPDATE batch.t_batch_ctl
+                 SET status = 'F', end_time = sysdate, upd_time = sysdate
+               WHERE batch_id = v_batch_id;
+              COMMIT;
+              RAISE;
+      END;
+
+  - name: batch.p_calc_branch_fee
+    args: "p_org_no varchar, p_date date"
+    created: T-412d
+    modified: T-37d
+    called_by: {proc: batch.p_eod_settle, per_call: 1187, share: 0.6569}
+    body: |2
+          v_acct_cnt  integer := 0;
+          v_fee_amt   numeric(18,2) := 0;
+      BEGIN
+          INSERT INTO batch.t_acct_fee (settle_date, acct_no, org_no, fee_type, fee_amt, calc_time)
+          SELECT p_date, s.acct_no, s.org_no, f.fee_type,
+                 LEAST(GREATEST(s.txn_amt * f.fee_rate, f.min_fee), f.max_fee), sysdate
+            FROM batch.t_settle_acct s
+            JOIN batch.t_fee_rule f ON f.org_no = s.org_no AND f.fee_type = s.txn_type
+           WHERE s.settle_date = p_date
+             AND s.org_no = p_org_no
+             AND f.status = '1';
+
+          FOR r IN (SELECT count(DISTINCT acct_no) AS acct_cnt, COALESCE(sum(fee_amt), 0) AS fee_amt
+                      FROM batch.t_acct_fee
+                     WHERE settle_date = p_date
+                       AND org_no = p_org_no) LOOP
+              v_acct_cnt := r.acct_cnt;
+              v_fee_amt := r.fee_amt;
+          END LOOP;
+
+          INSERT INTO batch.t_branch_fee (settle_date, org_no, acct_cnt, fee_amt, calc_time)
+          VALUES (p_date, p_org_no, v_acct_cnt, v_fee_amt, sysdate);
+          COMMIT;
+      END;
+
+  - name: query.f_cust_risk_level
+    kind: function
+    args: "p_cust_no varchar"
+    returns: varchar
+    created: T-655d
+    modified: T-118d
+    invoked_by:
+      - {sql: 3185906247, per_exec: 1, ms: 0.23}
+    body: |2
+          v_level    char(1);
+          v_overdue  integer := 0;
+      BEGIN
+          SELECT cust_level
+            INTO v_level
+            FROM acct.t_cust_info
+           WHERE cust_no = p_cust_no;
+
+          SELECT count(*)
+            INTO v_overdue
+            FROM query.t_risk_flag
+           WHERE cust_no = p_cust_no
+             AND flag_type = 'OVERDUE'
+             AND status = '1';
+
+          IF v_overdue > 0 THEN
+              RETURN 'H';
+          ELSIF v_level IN ('1', '2') THEN
+              RETURN 'L';
+          END IF;
+          RETURN 'M';
+      EXCEPTION
+          WHEN NO_DATA_FOUND THEN
+              RETURN 'U';
+      END;
+
+  - name: rpt.p_daily_report
+    args: "p_date date"
+    created: T-530d
+    modified: T-61d
+    call_sql: 1945203376
+    body: |2
+          CURSOR c_item IS
+              SELECT t.channel, t.txn_type, count(*) AS txn_cnt, sum(t.amount) AS txn_amt
+                FROM acct.t_acct_txn t
+               WHERE t.txn_date = p_date
+               GROUP BY t.channel, t.txn_type;
+      BEGIN
+          DELETE FROM rpt.t_daily_report WHERE rpt_date = p_date;
+          FOR r IN c_item LOOP
+              INSERT INTO rpt.t_daily_report (rpt_date, channel, txn_type, txn_cnt, txn_amt, gen_time)
+              VALUES (p_date, r.channel, r.txn_type, r.txn_cnt, r.txn_amt, sysdate);
+          END LOOP;
+          COMMIT;
+      END;
+
+  - name: ops.p_partition_maint
+    owner: ops_admin
+    created: T-290d
+    modified: T-96d
+    body: |2
+          v_cnt        integer;
+          v_part_name  varchar(64);
+          v_bound      varchar(32);
+          CURSOR c_policy IS
+              SELECT tab_name, part_unit, keep_parts, pre_parts
+                FROM ops.t_part_policy
+               WHERE status = '1'
+               ORDER BY tab_name;
+      BEGIN
+          FOR p IN c_policy LOOP
+              FOR i IN 1 .. p.pre_parts LOOP
+                  v_part_name := 'p' || to_char(add_months(trunc(sysdate, 'MM'), i), 'YYYYMM');
+                  v_bound := to_char(add_months(trunc(sysdate, 'MM'), i + 1), 'YYYY-MM-DD');
+                  SELECT count(*)
+                    INTO v_cnt
+                    FROM pg_catalog.pg_partition t
+                    JOIN pg_catalog.pg_class c ON c.oid = t.parentid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname || '.' || c.relname = p.tab_name
+                     AND t.relname = v_part_name;
+                  IF v_cnt = 0 THEN
+                      EXECUTE IMMEDIATE 'ALTER TABLE ' || p.tab_name || ' ADD PARTITION ' || v_part_name
+                                     || ' VALUES LESS THAN (''' || v_bound || ''')';
+                      INSERT INTO ops.t_maint_log (log_id, job_name, action, obj_name, log_time, msg)
+                      VALUES (nextval('ops.seq_maint_log'), 'PARTITION_MAINT', 'ADD', p.tab_name, sysdate, v_part_name);
+                  END IF;
+              END LOOP;
+          END LOOP;
+          INSERT INTO ops.t_maint_log (log_id, job_name, action, obj_name, log_time, msg)
+          VALUES (nextval('ops.seq_maint_log'), 'PARTITION_MAINT', 'CHECK', 'ALL', sysdate, 'done');
+          COMMIT;
+      END;

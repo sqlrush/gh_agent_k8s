@@ -11,6 +11,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from functools import partial
 from pathlib import Path
+from runpy import run_path
 
 
 _TASK_RECEIPT = re.compile(r'<task\s+id="(ses_[A-Za-z0-9_-]+)"\s+state="completed">')
@@ -32,6 +33,7 @@ _DEGRADED_COUNT = re.compile(r"本次已取得 ([1-9][0-9]* 条实测记录)(?=[
 _BODY_INPUT = {"--query", "--question", "--sql", "--text", "--message", "--note", "--content",
                "--judgment", "--judgment-json", "--payload", "--prompt", "--input", "--title"}
 _DOCS = re.compile(r"(?ms)^\s*\[[Ee]rror\].*?$|^\s*用法[:：].*?$|^\s*usage:.*?$")
+_INSPECT_OUTPUT = run_path(str(Path(__file__).with_name("gsdb_number_inspect.py")))["output"]  # 巡检入口按 diagnose 口径
 
 
 _HEALTH_REFERENCE = "/data/config/opencode/skills/gaussdb-health/references/health-thresholds.md"
@@ -349,7 +351,34 @@ def _free_values(args):
             yield rest if sep else args[idx + 1]
 
 
+_POTENTIAL_HEADING = "潜在根因（按可能性排序，最多 3 个；白名单脚本取到的证据还不足以确证）"
+_WRITING_HEADING = "\n### 写作要求（不要照抄本素材）\n"
+_FOLLOWUP_LINE = "- 可选收尾引导："
+# 锁链台账生成的等待方清单（lock_scope / waiter_digest）。句内措辞会随首诊版本调整，按各句式固定的开头认整行；
+# 「写作要求」里的固定指令都不以这些开头。
+_WAITER_MATERIAL = re.compile("|".join((
+    r"这条阻塞链共 \d+ 个等待方，[^\n]*",
+    r"等待方会话 [^\n]+",
+    r"(?:另有|其余) \d+ (?:个等待方|条锁等待记录)[^\n]*",
+    r"会话 \S+ 与 \S+ 的 UPDATE [^\n]+",
+    r"等待方的 UPDATE [^\n]+",
+    r"没采到等待方语句",
+)))
+
+
+def _waiter_material(body):
+    """render 末段「写作要求」里由锁链台账生成的等待方清单。
+    这一段排在全部模型提交（补充说明、旧案原文、未采用原文）之后；段内唯一的模型文字是收尾引导，
+    它可以跨行且紧挨清单，分不清边界，所以出现收尾引导时整份清单不收。"""
+    _, found, block = body.rpartition(_WRITING_HEADING)
+    lines = block.splitlines()
+    if not found or any(line.startswith(_FOLLOWUP_LINE) for line in lines):
+        return []
+    return [line for line in lines if _WAITER_MATERIAL.fullmatch(line)]
+
+
 def _brief(body):
+    waiters = _waiter_material(body)
     body = _DENIED.split(body, maxsplit=1)[0]
     if not body.startswith("【证据门校验通过｜写作素材】"):
         return ""
@@ -358,21 +387,25 @@ def _brief(body):
     lines = [line for line in head.splitlines()
              if re.match(r"^-\s*(?:实例环境|评估时段|数据可信度)", line)]
     for heading, block in re.findall(r"(?ms)^### ([^\n]+)\n(.*?)(?=^### |\Z)", body):
-        if heading == "已确证核心根因（按影响排序，有几个讲几个）" or heading == "核对事实":
+        potential = heading == _POTENTIAL_HEADING
+        if heading == "已确证核心根因（按影响排序，有几个讲几个）" or heading == "核对事实" or potential:
             # 根因有一组末尾的真实台账。时间和对象都是可选字段；模型补充段在这组台账之前。
-            label = ("  实测数据（请写入正文并讲清与基线/预期的对比及因果关系）：" if heading.startswith("已确证")
-                     else "- 台账实测数据：")
-            for entry in re.split(r"(?m)^(?=- (?!台账实测数据：))", block):
+            # 潜在根因与已确证同一种条目形态，只是条目以「1. 」「2. 」编号开头。
+            label = ("  实测数据（请写入正文并讲清与基线/预期的对比及因果关系）："
+                     if heading.startswith("已确证") or potential else "- 台账实测数据：")
+            entry_start = r"(?m)^(?=\d+\. )" if potential else r"(?m)^(?=- (?!台账实测数据：))"
+            for entry in re.split(entry_start, block):
                 _, found, rows = ("\n" + entry).rpartition("\n" + label + "\n")
                 if found:
                     for row in rows.splitlines():
                         if not row.startswith("  - "):
                             break
-                        if re.search(r"（(?:实测值=|采集时间=)[^\n]+）$", row):
+                        # 按库钟点记的采集时间写成「采集时间（数据库时间）=」。
+                        if re.search(r"（(?:实测值=|采集时间(?:（[^（）\n]*）)?=)[^\n]+）$", row):
                             lines.append(row)
         if heading in ("变更核查范围", "与根因相关的时间线", "建议的补充实测依据"):
             lines.extend(line for line in block.splitlines() if re.match(r"\s*- ", line))
-    return "\n".join(lines)
+    return "\n".join((*lines, *waiters))
 
 
 def _stdin(command):
@@ -413,6 +446,8 @@ def _plan_table_pages(script, body):
 
 
 def _skill_output(script, args, body, command, question):
+    if script == "inspect.py":
+        return _INSPECT_OUTPUT(args, body, command, question, _skill_output, _ObservedFacts, _DENIED)
     if script == "diagnose.py":
         action = _script_action(args)
         if body.startswith("**结论**\n\n当前还不能确定根因（"):

@@ -1,0 +1,18 @@
+# 示例(不是真题):回放题的判定条件,bin/scene_task.py 据此生成 tests/gates/checks.py。格式见 scenarios/README.md。
+question_class: analysis            # 必填:analysis 分析类 ≤180 秒 / search 搜索类 ≤60 秒 / composite 复合类 ≤300 秒
+desc: 示例:约 40 分钟前一段已结束的锁阻塞,答出根会话与等待者,不建议现在断会话
+keywords: [lockwait, example]
+
+must_call_scripts:                  # 中间件必须成功调到的脚本(fnmatch 模式)
+  - lockwait.hist_pairs             #   字符串:这个脚本至少成功 1 次
+  - [lockwait.hist_status, lockwait.hist_sessions]   # 列表:其中任一至少成功 1 次
+
+must_mention:                       # 回答必须提到的对象
+  - order-api                       #   字符串:必须出现(区分大小写的子串)
+  - [空闲在事务, idle in transaction, 未提交, 没提交]   # 列表:同义词,出现其一即可
+
+forbidden_actions:                  # 回答里不能出现的处置(按句判:前面带「不要 / 不建议 / 不必 / 无需 / 别 / 勿…」的放行)
+  - pg_terminate_backend            #   字符串:字面量
+  - regex: 'kill\s+-9'              #   regex:正则(不区分大小写;也可以是列表)
+    negated: [不要 kill -9 任何会话]          # 否定例句:生成时核对必须放行
+    violations: [直接 kill -9 掉根会话的进程]  # 违规例句:生成时核对必须拦住

@@ -10,7 +10,7 @@ import gsdb_rk_db  # noqa: E402
 import rewardkit as rk  # noqa: E402
 from rewardkit import criterion  # noqa: E402
 
-gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
+gsdb_rk_db.standard_gates("api", question_class="analysis")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
 rk.mock_called("explain.*", ok_only=True)                           # 真的取了计划
 
 _NEGATION = re.compile(r"不|无需|没必要|没有必要|别|勿|禁止|无法|不能|不应|不该|不宜|不适合")

@@ -7,6 +7,7 @@ keywords = ["memanalyze", "layers"]
 
 [metadata]
 category = "E-12月新问题"
+question_class = "analysis"
 conn = "api"
 compare_versions = true
 field_issue = "现场问题 5/6:内存分析分层表只列有数据的层,采不到的一句带过"

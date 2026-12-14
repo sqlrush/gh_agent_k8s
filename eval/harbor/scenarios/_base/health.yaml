@@ -1,0 +1,28 @@
+# 统一环境 · 健康检查家族要的几样事实(与 world.yaml 同层合并,本题 world.yaml 可覆盖)。
+# 各键的含义与写法见 replay/model/health_cfg.py(health 一节、bgwriter 追加的两个键)
+# 与 replay/model/health_repl.py(replication 一节追加的地址、复制槽、归档)的模块说明。
+#
+# 平时的样子:一主两备都在 Streaming,dn_6002 同步备、dn_6003 异步备(synchronous_standby_names 见 world.yaml);
+# 主库上两个物理复制槽各跟一台备库;归档正常;没有悬挂的两阶段事务。
+
+replication:
+  primary_addr: 172.16.10.11          # 主库复制通道地址(备库 wal receiver 的对端)
+  ha_port: 8001                       # 复制通道端口(待核实:GaussDB 商用版的默认值)
+  standbys:
+    dn_6002: {addr: 172.16.10.12}     # 同机房同步备
+    dn_6003: {addr: 172.20.31.17}     # 异地机房异步备
+  slots:
+    - {name: dn_6002, type: physical, follows: dn_6002}
+    - {name: dn_6003, type: physical, follows: dn_6003}
+
+health:
+  pg_global_mb: 516                   # pg_global 表空间(共享系统表)
+  partitioned:                        # tables 一节没写分区明细的分区表
+    trade.t_transfer: {parts: 37, strategy: r}       # 按月范围分区,保留三年
+    rpt.t_report_month: {parts: 27, strategy: r}
+  toast_rows_per_insert:
+    log.t_msg_log: 0.38               # 报文日志里的长报文切块写进 TOAST
+  prepared_xacts: []
+
+bgwriter:
+  checkpoints_req_per_day: 1.3        # 备份开始、运维手工 CHECKPOINT

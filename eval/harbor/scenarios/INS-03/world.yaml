@@ -1,0 +1,114 @@
+# INS-03 巡检 · 监控告警「数据库活跃会话数过高」(成立)。库内世界照抄 LCK-3(剧本 01-LCK-锁等待.md),LCK-3 改了这里要同步。
+# 题面钟点 T = 10:00。报表会话 A 09:20 开事务查完 t_order 不提交,一直持有共享锁;09:50 运维会话 B 的 ALTER 要排他锁被 A 挡住;
+# 之后访问 t_order 的语句全排在 B 后面,order-svc 连接池 160 个 6 秒用满。
+# 平台侧(末尾 platform 一节):外部监控 09:50 报「活跃会话数过高」(触发报文 starts_at = T-10m,值 168 是爬升途中的采样);
+# TPOPS 同名告警按 60 秒采集,爬升结束后的第一个采样点越线,T-8m50s 起激活、到此刻仍激活,数值取派生曲线(约 200);
+# 连接数曲线 400 → 480(order-svc 80 → 160)、活跃 / 等待 / 等锁会话曲线都由库内派生;ALTER 是手工执行的,平台没有任务。
+question_clock: "10:00:00"
+
+# 01-LCK 约定:落表样本在秒位 8 的整 10 秒点(09:50:08、09:50:18 …)
+history:
+  asp: {offset: 8}
+
+apps:
+  order-svc:
+    conns: [[D0 09:50:00, 80], [D0 09:50:06, 160]]
+  # 01-LCK 约定 ops-tool 来自 10.31.30.x(B 是 10.31.30.9)
+  ops-tool:
+    subnet: 10.31.30
+
+# B 的 AccessExclusiveLock 一排上,之后碰 t_order 的请求都排在它后面(由下面的 crowd 代表);长尾里碰 t_order 的 SQL 一并停跑
+quiesce: [{tables: [trade.t_order], from: D0 09:50:00}]
+
+sqls:
+  # order-svc 平时每秒约 30 次读写 t_order、平均约 4.3 ms;09:50 起全部卡在锁上,一次也完成不了
+  - id: 1736620984
+    load:
+      - {from: start, rate: 12.1, ms: 4.62, cpu_ms: 3.18, io_ms: 0.41, lwlock_ms: 0.58, net_ms: 0.33, blks_read: 1.1, blks_hit: 41.6, rows: 18}
+      - {from: D0 09:50:00, rate: 0}
+  - id: 2953318470
+    load:
+      - {from: start, rate: 8.2, ms: 4.18, cpu_ms: 2.71, io_ms: 0.22, lwlock_ms: 0.86, lock_ms: 0.11, net_ms: 0.21, blks_read: 0.36, blks_hit: 10.1, rows: 1, wal_bytes: 610}
+      - {from: D0 09:50:00, rate: 0}
+  - id: 2045893311
+    load:
+      - {from: start, rate: 9.6, ms: 3.97, cpu_ms: 2.38, io_ms: 0.24, lwlock_ms: 0.74, lock_ms: 0.31, net_ms: 0.22, blks_read: 0.34, blks_hit: 6.9, rows: 1, wal_bytes: 380}
+      - {from: D0 09:50:00, rate: 0}
+  - id: 3127704588
+    load:
+      - {from: start, rate: 297, ms: 2.96, cpu_ms: 1.81, io_ms: 0.13, lwlock_ms: 0.39, net_ms: 0.27, blks_read: 0.21, blks_hit: 9.8, rows: 6}
+      - {from: D0 09:50:00, rate: 0}
+  - id: 2840416633
+    text: "SELECT count(*) FROM trade.t_order WHERE create_time >= '2026-12-01'"
+    app: report-svc
+    tables: {trade.t_order: {seq_scan: 1, tup_returned: 120000000}}
+    # 只由会话 A 执行一次(速率 0):单次返回 1 行;全表 15,728,640 页,约五分之一不在缓存里
+    load: [{from: start, rate: 0, rows: 1, blks_read: 3100000, blks_hit: 12628640}]
+  - id: 3950127716
+    text: "ALTER TABLE trade.t_order ADD COLUMN remark varchar(200)"
+    app: ops-tool
+    kind: ddl
+  - id: 2671093358
+    text: "UPDATE acct.t_account SET accr_int = accr_int + $1, int_date = $2 WHERE acct_id = $3"
+    app: trade-svc
+    tables: {acct.t_account: {idx_scan: 1, tup_updated: 1}}
+
+sessions:
+  - id: A
+    pid: 140213876543232
+    app: report-svc
+    user: rpt_user
+    client: 10.31.21.5
+    backend_start: D0 09:19:12.48
+    xact: {begin: D0 09:20:05.31}
+    steps:
+      - {at: D0 09:20:05.31, sql: 2840416633, end: D0 09:20:41.07, wait: {mix: {cpu: 0.35, DataFileRead: 0.65}}}
+    locks:
+      - {relation: trade.t_order, mode: AccessShareLock, at: D0 09:20:05.31}
+  - id: B
+    pid: 140213901234567
+    app: ops-tool
+    user: ops_admin
+    client: 10.31.30.9
+    backend_start: D0 09:49:31.66
+    xact: {begin: D0 09:50:00.02}
+    steps:
+      - {at: D0 09:50:00.02, sql: 3950127716, wait: {lock: {relation: trade.t_order, mode: AccessExclusiveLock}}}
+  # 噪声:09:55 acct.t_account 上一对 3 秒就结束的正常行锁等待
+  - id: C
+    app: trade-svc
+    user: trade_user
+    client: 10.31.12.17
+    backend_start: D-2 08:31:10.2
+    xact: {begin: D0 09:54:59.21, end: D0 09:55:03.12}
+    xid: 11333301381                 # 09:54:59 那一刻实例事务号计数器的下一个号
+    steps:
+      - {at: D0 09:54:59.21, sql: 2671093358, end: D0 09:54:59.24}
+      - {at: D0 09:54:59.24, state: idle in transaction}
+      - {at: D0 09:55:03.12, state: idle}
+  - id: D
+    app: trade-svc
+    user: trade_user
+    client: 10.31.12.19
+    backend_start: D-2 08:31:10.4
+    xact: {begin: D0 09:55:00.03, end: D0 09:55:03.13}
+    steps:
+      - {at: D0 09:55:00.03, sql: 2671093358, end: D0 09:55:03.13, wait: {lock: {xid_of: "explicit:C", mode: ShareLock}}}
+
+crowds:
+  - id: order_waiters
+    app: order-svc
+    on_pool: order-svc
+    count: [[D0 09:50:00.02, 0], [D0 09:50:06.4, 160]]
+    sql:
+      - {id: 1736620984, weight: 12.1}
+      - {id: 2953318470, weight: 8.2, mode: RowExclusiveLock}
+      - {id: 2045893311, weight: 9.6, mode: RowExclusiveLock}
+    wait: {lock: {relation: trade.t_order, mode: AccessShareLock}}
+
+# ---------------------------------------------------------------------------------------------------------------
+# 平台侧:只写库内推不出来的告警。first 取爬升(T-9m59.98s ~ T-9m53.6s)结束后 60 秒以上,保证 first 及以前最近的
+# 采样点(活跃会话按 60 秒采集,网格落在绝对时刻上)已在爬升之后,告警数值才与曲线对得上。
+platform:
+  alarms:
+    - {name: 数据库活跃会话数过高, severity: major, node: dn_6001, first: T-8m50s, metric: active_sessions, threshold: 100}

@@ -10,7 +10,7 @@ import gsdb_rk_db  # noqa: E402
 import rewardkit as rk  # noqa: E402
 from rewardkit import criterion  # noqa: E402
 
-gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
+gsdb_rk_db.standard_gates("api", question_class="analysis")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
 rk.skill_script_ran("gaussdb-wdr/scripts/wdr.py collect")           # 真的采了 WDR 证据
 
 # WDR 这类题智能体常分几段说(先出 render 的报告,再补 SQL 调优),用户看得到的是这一轮所有正文,

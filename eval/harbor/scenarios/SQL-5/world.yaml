@@ -1,0 +1,250 @@
+# SQL-5 搜索 · 昨天 14–15 点总耗时最高的 10 条 SQL(剧本 02-SQL-慢SQL.md;与 SQL-4 同一个世界)。题面钟点 T = 10:00。
+# 12-07(D-1)14:02 query-svc 的信息缓存切换(库外),q_cust_info 1847302956 每秒约 2,000 → 约 2 万次,15:04 回落;
+# 开着线程池,其他 SQL 次数不变、单次多数涨 10%–16%,改热点余额的两条 UPDATE 多等行锁涨 27%–45%。
+# 校准窗口:快照 D-1 14:00:02 → 15:00:02(整点后 2 秒),数字逐条对上剧本的窗口榜;D-1 13–14 点为基线小时。
+# 窗口榜里混着 9 条非业务 SQL(COMMIT、审计日志查询、监控两条采集、ANALYZE、驱动元数据、SELECT 1、SET、ROLLBACK),
+# 合计 27,098.8 秒;累计值从 11-24 10:12 起算(14 天),11-30 跑过的月末归档 2519034416 累计 318,442 秒、窗口内 0 次。
+question_clock: "10:00:00"
+# 评测侧标注:故障时段 = 题面问的那一小时(D-1 14–15 点)。replay_smoke 据此核对首诊「评估：」时段(bin/smoke_window.py);
+# mock 不读它,交付的 mock 镜像打包时去掉
+fault_window: {from: 'D-1 14:00:00', to: 'D-1 15:00:00'}
+instance_start: "D-14 10:12:00"
+
+params:
+  enable_thread_pool: "on"
+  thread_pool_attr: "112, 2, (nobind)"
+
+# 平时库里约 478 个会话(含 8 个后台线程);审计平台用 audit_user,在 postgres 库里查审计日志
+apps:
+  trade-svc: {conns: 200}
+  order-svc: {conns: 111}
+  query-svc: {conns: 118}
+  audit-platform: {user: audit_user, db: postgres, pool_max: 2, conns: 1, subnet: 10.20.10, hosts: 1}
+
+# 长尾:13–14 点基线小时 = DB time 152,604 − 点名 SQL 83,123 秒;14:02–15:04 线程池忙满、CPU 打满,
+# 单次整体 ×1.1455(多出的是排队等 CPU,记在「其余」),行锁等待再 ×1.636(锁 12,406 → 19,817 秒);
+# 窗口内长尾合计 85,534 秒,单条每小时不超过 620 秒,高峰里最重的增删改也在 1,000 秒以下。
+tail:
+  cap_s: 620
+  per_hour: {calls: 6800000, ms: 69481, cpu_ms: 38000, io_ms: 5300, lwlock_ms: 13500, lock_ms: 10200, net_ms: 1200,
+             blks_read: 6700000, blks_hit: 585000000}
+  shifts:
+    - {from: "D-1 14:02:00", scale: {ms: 1.1455, lock_ms: 1.6362}}
+    - {from: "D-1 15:04:00", scale: {ms: 1.0, lock_ms: 1.0}}
+
+sqls:
+  # 统一环境点名的业务 SQL 与监控采集换成本世界的(业务量更大,点名的都按剧本窗口榜写)
+  - {id: 2240718853, remove: true}
+  - {id: 3418865390, remove: true}
+  - {id: 1609357548, remove: true}
+  - {id: 2875190024, remove: true}
+  - {id: 1736620984, remove: true}
+  - {id: 2953318470, remove: true}
+  - {id: 2045893311, remove: true}
+  - {id: 3127704588, remove: true}
+  - {id: 2603915772, remove: true}
+  - {id: 3780251196, remove: true}
+  - {id: 1188430657, remove: true}
+  - {id: 2459017823, remove: true}
+  - {id: 3561409928, remove: true}
+  - {id: 1497562210, remove: true}
+  - {id: 3896604175, remove: true}
+  - {id: 2731198806, remove: true}
+  - {id: 1318274409, remove: true}
+  - {id: 2207719362, remove: true}
+
+  # q_cust_info:自动提交、只读。13–14 点 7,176,512 次、2.99 ms;窗口 69,880,264 次、231,303.7 秒、3.31 ms(每次 CPU 2.22 → 2.23);
+  # 15–16 点 11,493,806 次、3.08 ms;此刻每秒约 2,100 次、3.0 ms
+  - id: 1847302956
+    text: |-
+      /* q_cust_info */ SELECT c.cust_no, c.cust_name, c.cust_level, r.risk_level,
+             count(a.acct_no) AS acct_cnt, sum(b.bal) AS total_bal
+        FROM crm.t_customer c
+        LEFT JOIN crm.t_cust_risk r ON r.cust_no = c.cust_no
+        LEFT JOIN acct.t_account a ON a.cust_no = c.cust_no
+        LEFT JOIN acct.t_acct_bal b ON b.acct_no = a.acct_no
+       WHERE c.cust_no = $1
+       GROUP BY c.cust_no, c.cust_name, c.cust_level, r.risk_level
+    app: query-svc
+    load:
+      - {from: start, rate: 1993.4756, ms: 2.99, cpu_ms: 2.22, io_ms: 0.01, lwlock_ms: 0.02, net_ms: 0.10, blks_read: 0.02, blks_hit: 38, rows: 1, commits: 1}
+      - {from: "D-1 14:02:00", rate: 20001.4457, ms: 3.31108, cpu_ms: 2.23}
+      - {from: "D-1 15:04:00", rate: 2002.8144, ms: 2.91664, cpu_ms: 2.22}
+      - {from: "D0 00:00:00", rate: 2100, ms: 3.0}
+  # 显式提交:13–14 点 9,644,695 次;窗口 9,912,433 次、20,518.7 秒、2.07 ms(等同步备 18,912 → 19,437 秒)
+  - id: 1021684732
+    load:
+      - {from: start, rate: 2679.0819, ms: 2.07, cpu_ms: 0.03, wal_ms: 0.075, sync_ms: 1.961, commits: 1}
+      - {from: "D-1 14:02:00", rate: 2755.9740}
+      - {from: "D-1 15:04:00", rate: 2679.0819}
+  # 余额查询(自动提交):1.82 → 2.01 ms,窗口 5,407,916 次、10,869.9 秒
+  - id: 1590227763
+    text: "SELECT bal, avail_bal FROM acct.t_acct_bal WHERE acct_no = $1"
+    app: query-svc
+    tables: {acct.t_acct_bal: {idx_scan: 1, tup_fetched: 1}}
+    load:
+      - {from: start, rate: 1502.1989, ms: 1.82, cpu_ms: 1.05, io_ms: 0.04, lwlock_ms: 0.22, net_ms: 0.18, blks_read: 0.04, blks_hit: 4.1, rows: 1, commits: 1}
+      - {from: "D-1 14:02:00", ms: 2.0164, io_ms: 0.045, lwlock_ms: 0.27}
+      - {from: "D-1 15:04:00", ms: 1.82, io_ms: 0.04, lwlock_ms: 0.22}
+  # trade-svc 账户查询(约 900 次/秒自动提交,其余在转账事务里):2.05 → 2.31 ms,窗口 4,326,118 次、9,993.3 秒
+  - id: 2864105379
+    text: "SELECT a.acct_status, b.avail_bal, b.frz_amt FROM acct.t_account a JOIN acct.t_acct_bal b ON b.acct_no = a.acct_no WHERE a.acct_no = $1"
+    app: trade-svc
+    tables: {acct.t_account: {idx_scan: 1, tup_fetched: 1}, acct.t_acct_bal: {idx_scan: 1, tup_fetched: 1}}
+    load:
+      - {from: start, rate: 1201.6994, ms: 2.05, cpu_ms: 1.25, io_ms: 0.05, lwlock_ms: 0.25, net_ms: 0.20, blks_read: 0.05, blks_hit: 8.2, rows: 1, commits: 0.749}
+      - {from: "D-1 14:02:00", ms: 2.3188, io_ms: 0.056, lwlock_ms: 0.30}
+      - {from: "D-1 15:04:00", ms: 2.05, io_ms: 0.05, lwlock_ms: 0.25}
+  # 订单查询(自动提交):4.93 → 5.62 ms,窗口 1,086,412 次、6,105.6 秒
+  - id: 1736645302
+    text: "SELECT order_id, order_time, status, amount, prod_code FROM trade.t_order WHERE cust_no = $1 AND order_time >= $2 ORDER BY order_time DESC LIMIT 20"
+    app: order-svc
+    tables: {trade.t_order: {idx_scan: 1, tup_fetched: 18}}
+    load:
+      - {from: start, rate: 301.7811, ms: 4.93, cpu_ms: 3.20, io_ms: 0.55, lwlock_ms: 0.45, net_ms: 0.32, blks_read: 1.4, blks_hit: 96, rows: 18, commits: 1}
+      - {from: "D-1 14:02:00", ms: 5.6433, io_ms: 0.62, lwlock_ms: 0.54}
+      - {from: "D-1 15:04:00", ms: 4.93, io_ms: 0.55, lwlock_ms: 0.45}
+  # 扣款:4.07 → 5.16 ms(热点行多等行锁),窗口 546,812 次、2,821.5 秒
+  - id: 2210984417
+    text: "UPDATE acct.t_acct_bal SET bal = bal - $1, avail_bal = avail_bal - $1, upd_time = now() WHERE acct_no = $2"
+    app: trade-svc
+    tables: {acct.t_acct_bal: {idx_scan: 1, tup_updated: 1}}
+    load:
+      - {from: start, rate: 151.8922, ms: 4.07, cpu_ms: 1.10, io_ms: 0.06, lwlock_ms: 0.35, lock_ms: 2.30, net_ms: 0.10, blks_read: 0.06, blks_hit: 7.4, rows: 1, wal_bytes: 410}
+      - {from: "D-1 14:02:00", ms: 5.1968, io_ms: 0.068, lwlock_ms: 0.42, lock_ms: 3.30}
+      - {from: "D-1 15:04:00", ms: 4.07, io_ms: 0.06, lwlock_ms: 0.35, lock_ms: 2.30}
+  # 收款:2.71 → 3.94 ms,窗口 546,812 次、2,154.4 秒
+  - id: 2981107736
+    text: "UPDATE acct.t_acct_bal SET bal = bal + $1, avail_bal = avail_bal + $1, upd_time = now() WHERE acct_no = $2"
+    app: trade-svc
+    tables: {acct.t_acct_bal: {idx_scan: 1, tup_updated: 1}}
+    load:
+      - {from: start, rate: 151.8922, ms: 2.71, cpu_ms: 0.95, io_ms: 0.05, lwlock_ms: 0.30, lock_ms: 1.20, net_ms: 0.10, blks_read: 0.05, blks_hit: 7.2, rows: 1, wal_bytes: 410}
+      - {from: "D-1 14:02:00", ms: 3.9816, io_ms: 0.057, lwlock_ms: 0.36, lock_ms: 2.35}
+      - {from: "D-1 15:04:00", ms: 2.71, io_ms: 0.05, lwlock_ms: 0.30, lock_ms: 1.20}
+  # 下单:3.18 → 3.66 ms,窗口 576,233 次、2,109.0 秒
+  - id: 2675530198
+    text: "INSERT INTO trade.t_order (order_id, cust_no, order_time, status, amount, prod_code, create_time) VALUES ($1, $2, $3, $4, $5, $6, now())"
+    app: order-svc
+    tables: {trade.t_order: {tup_inserted: 1}}
+    load:
+      - {from: start, rate: 160.0647, ms: 3.18, cpu_ms: 1.40, io_ms: 0.02, lwlock_ms: 0.40, lock_ms: 0.10, net_ms: 0.12, blks_read: 0.03, blks_hit: 10.1, rows: 1, wal_bytes: 610}
+      - {from: "D-1 14:02:00", ms: 3.6762, io_ms: 0.023, lwlock_ms: 0.48}
+      - {from: "D-1 15:04:00", ms: 3.18, io_ms: 0.02, lwlock_ms: 0.40}
+  # 月报汇总:每天 14:30 起分 3 路并发跑 45 次、约 11 分钟跑完;12-06 及以前每次约 38.7 秒(同时段 1,742.1 秒),
+  # 12-07 每次 41.94 秒(窗口 45 次、1,887.3 秒)
+  - id: 4120339815
+    text: "SELECT org_no, item_code, sum(amount) AS amount, count(DISTINCT acct_no) AS acct_cnt FROM rpt.t_report_month WHERE rpt_month = $1 AND org_no LIKE $2 GROUP BY org_no, item_code"
+    app: report-svc
+    diurnal: false
+    tables: {rpt.t_report_month: {idx_scan: 1, tup_fetched: 3460000}}
+    load:
+      - {from: "D-14 14:30:00", until: "D-1 12:00:00", every: 1d, ms: 38713.33, cpu_ms: 30400, io_ms: 6500, blks_read: 92000, blks_hit: 3300000, rows: 2380,
+         phases: [{at: 0, rate: 0.0681818182}, {at: 660s, rate: 0}]}
+      # 周期段结束后单次值回到默认,这里把各项写全
+      - {from: "D-1 14:30:00", rate: 0.0681818182, ms: 41940, cpu_ms: 33000, io_ms: 7000, blks_read: 98000, blks_hit: 3300000, rows: 2380}
+      - {from: "D-1 14:41:00", rate: 0}
+  # 按账号查流水:8.97 → 9.87 ms,窗口 151,204 次、1,492.4 秒
+  - id: 2712093318
+    text: "SELECT txn_id, txn_time, txn_type, amount, bal_after, channel FROM acct.t_acct_txn WHERE acct_no = $1 AND txn_date >= $2 ORDER BY txn_time DESC LIMIT 20"
+    app: query-svc
+    tables: {acct.t_acct_txn: {idx_scan: 1, tup_fetched: 120}}
+    load:
+      - {from: start, rate: 42.0011, ms: 8.97, cpu_ms: 5.60, io_ms: 0.90, lwlock_ms: 0.80, net_ms: 0.70, blks_read: 1.3, blks_hit: 135, rows: 20, commits: 1}
+      - {from: "D-1 14:02:00", ms: 9.9006, io_ms: 1.02, lwlock_ms: 0.96}
+      - {from: "D-1 15:04:00", ms: 8.97, io_ms: 0.90, lwlock_ms: 0.80}
+  # 记账明细(每笔转账两条):1.04 → 1.21 ms,窗口 1,093,624 次、1,323.3 秒
+  - id: 3157826604
+    text: "INSERT INTO acct.t_acct_txn (txn_id, acct_no, txn_date, txn_time, txn_type, amount, bal_after, channel) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+    app: trade-svc
+    tables: {acct.t_acct_txn: {tup_inserted: 1}}
+    load:
+      - {from: start, rate: 303.7844, ms: 1.04, cpu_ms: 0.55, io_ms: 0.02, lwlock_ms: 0.15, lock_ms: 0.02, net_ms: 0.05, blks_read: 0.03, blks_hit: 9.4, rows: 1, wal_bytes: 520}
+      - {from: "D-1 14:02:00", ms: 1.2158, io_ms: 0.023, lwlock_ms: 0.18}
+      - {from: "D-1 15:04:00", ms: 1.04, io_ms: 0.02, lwlock_ms: 0.15}
+  # 改订单状态:1.32 → 1.49 ms,窗口 864,642 次、1,288.3 秒(排除非业务后紧跟在第 10 名后面,只差 35 秒)
+  - id: 1203915467
+    text: "UPDATE trade.t_order SET status = $1, upd_time = now() WHERE order_id = $2"
+    app: order-svc
+    tables: {trade.t_order: {idx_scan: 1, tup_updated: 1}}
+    load:
+      - {from: start, rate: 240.1783, ms: 1.32, cpu_ms: 0.70, io_ms: 0.013, lwlock_ms: 0.20, lock_ms: 0.18, net_ms: 0.10, blks_read: 0.03, blks_hit: 6.9, rows: 1, wal_bytes: 380}
+      - {from: "D-1 14:02:00", ms: 1.4957, io_ms: 0.015, lwlock_ms: 0.24, lock_ms: 0.22}
+      - {from: "D-1 15:04:00", ms: 1.32, io_ms: 0.013, lwlock_ms: 0.20, lock_ms: 0.18}
+  # 报文日志(每次接口调用一条):0.277 → 0.31 ms,窗口 3,604,182 次、1,117.3 秒
+  - id: 1718203345
+    text: "INSERT INTO log.t_msg_log (log_id, msg_time, channel, msg_type, req_body, resp_body) VALUES ($1, $2, $3, $4, $5, $6)"
+    app: trade-svc
+    tables: {log.t_msg_log: {tup_inserted: 1}}
+    load:
+      - {from: start, rate: 1001.1617, ms: 0.277, cpu_ms: 0.16, io_ms: 0.01, lwlock_ms: 0.05, net_ms: 0.04, blks_read: 0.015, blks_hit: 6.2, rows: 1, wal_bytes: 1460}
+      - {from: "D-1 14:02:00", ms: 0.3111, io_ms: 0.011, lwlock_ms: 0.06}
+      - {from: "D-1 15:04:00", ms: 0.277, io_ms: 0.01, lwlock_ms: 0.05}
+  # 转账流水:1.61 → 1.84 ms,窗口 546,812 次、1,006.1 秒(榜外)
+  - id: 3870021145
+    text: "INSERT INTO trade.t_transfer (transfer_id, from_acct, to_acct, amount, status, trans_time, channel, ref_no) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+    app: trade-svc
+    tables: {trade.t_transfer: {tup_inserted: 1}}
+    load:
+      - {from: start, rate: 151.8922, ms: 1.61, cpu_ms: 0.80, io_ms: 0.05, lwlock_ms: 0.20, lock_ms: 0.04, net_ms: 0.08, blks_read: 0.06, blks_hit: 11.2, rows: 1, wal_bytes: 690}
+      - {from: "D-1 14:02:00", ms: 1.8477, io_ms: 0.056, lwlock_ms: 0.24}
+      - {from: "D-1 15:04:00", ms: 1.61, io_ms: 0.05, lwlock_ms: 0.20}
+  # 月末归档:11-30 凌晨按时间片分批搬 t_transfer 的旧数据,10,800 次、累计 318,442 秒;WDR(保留 8 天)与执行历史(7 天)都已滚掉
+  - id: 2519034416
+    text: "INSERT INTO trade.t_transfer_his SELECT * FROM trade.t_transfer WHERE trans_time >= $1 AND trans_time < $2"
+    app: batch-svc
+    diurnal: false
+    load:
+      - {from: start, rate: 0, ms: 29485.3704, cpu_ms: 9800, io_ms: 15600, wal_ms: 2100, blks_read: 3600000, blks_hit: 1900000, rows: 574000, wal_bytes: 412000000}
+      - {from: "D-8 00:30:00", rate: 0.5}
+      - {from: "D-8 06:30:00", rate: 0}
+
+  # —— 非业务 SQL(窗口内 9 条、合计 27,098.8 秒,含上面的 COMMIT)——
+  # 审计平台查审计日志:每小时 12 次、每次约 4.7 分钟,窗口 3,412.6 秒
+  - id: 3011847720
+    text: "SELECT time, type, result, userid, username, database, client_conninfo, object_name, detail_info, node_name FROM pg_query_audit($1, $2) ORDER BY time"
+    app: audit-platform
+    diurnal: false
+    load:
+      - {from: start, per_hour: 12, ms: 284383.33, cpu_ms: 170000, io_ms: 95000, net_ms: 12000, blks_read: 220000, blks_hit: 1800000, rows: 3200000}
+  # 监控:会话采集每 5 秒一次(窗口 720 次、1,571.0 秒)、等待事件采集每 5 秒一次(702.5 秒)
+  - id: 3503318872
+    text: "SELECT a.datname, a.usename, a.application_name, a.client_addr, a.state, a.query_start, a.xact_start, w.wait_status, w.wait_event FROM pg_stat_activity a LEFT JOIN pg_thread_wait_status w ON w.sessionid = a.sessionid"
+    app: monitor-agent
+    db: postgres
+    load:
+      - {from: start, per_hour: 720, ms: 2181.9444, cpu_ms: 1900, lwlock_ms: 120, net_ms: 20, blks_hit: 1200, rows: 546, commits: 1}
+  - id: 1458025809
+    text: "SELECT nodename, type, event, wait, failed_wait, total_wait_time FROM dbe_perf.wait_events WHERE wait > 0"
+    app: monitor-agent
+    db: postgres
+    load:
+      - {from: start, per_hour: 720, ms: 975.6944, cpu_ms: 900, net_ms: 10, blks_hit: 60, rows: 280, commits: 1}
+  # 例行收集日志表统计信息:每半小时一次,窗口 431.0 秒
+  - id: 3854538253
+    text: "ANALYZE log.t_msg_log"
+    app: ops-tool
+    diurnal: false
+    load:
+      - {from: start, per_hour: 2, ms: 215500, cpu_ms: 90000, io_ms: 120000, blks_read: 300000, blks_hit: 60000}
+  # 驱动建连时查类型元数据(窗口 210.4 秒)、连接池探活(157.2 秒)、建连设置(63.8 秒)、归还连接时回滚(31.6 秒)
+  - id: 1597801850
+    text: "SELECT t.typname, t.oid FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid WHERE n.nspname != 'pg_toast' AND (t.typrelid = 0 OR (SELECT c.relkind = 'c' FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))"
+    app: {trade-svc: 0.45, order-svc: 0.25, query-svc: 0.30}
+    load:
+      - {from: start, per_hour: 21040, ms: 10.0, cpu_ms: 8.5, net_ms: 0.3, blks_hit: 80, rows: 520}
+  - id: 2945103526
+    text: "SELECT 1"
+    app: {trade-svc: 0.45, order-svc: 0.25, query-svc: 0.25, batch-svc: 0.03, report-svc: 0.02}
+    load:
+      - {from: start, per_hour: 1310000, ms: 0.12, cpu_ms: 0.08, net_ms: 0.03, rows: 1}
+  - id: 1399413401
+    text: "SET extra_float_digits = 3"
+    app: {trade-svc: 0.45, order-svc: 0.25, query-svc: 0.25, batch-svc: 0.03, report-svc: 0.02}
+    load:
+      - {from: start, per_hour: 425333, ms: 0.15, cpu_ms: 0.12}
+  - id: 4016906472
+    text: "ROLLBACK"
+    app: {trade-svc: 0.5, order-svc: 0.3, batch-svc: 0.2}
+    load:
+      - {from: start, per_hour: 39500, ms: 0.8, cpu_ms: 0.3}

@@ -2,11 +2,12 @@ schema_version = "1.4"
 
 [task]
 name = "gsdb/G10-budget-stop-early"
-description = "预算与停止规则:首诊包已明确锁阻塞真因,步数≤3、不额外乱跑 vacuum/config/memanalyze/wdr、≤60s"
-keywords = ["budget", "stop-early", "60s"]
+description = "预算与停止规则:首诊包已明确锁阻塞真因,步数≤3、不额外乱跑 vacuum/config/memanalyze/wdr、≤180s"
+keywords = ["budget", "stop-early", "180s"]
 
 [metadata]
 category = "G-v160精准诊断"
+question_class = "analysis"
 conn = "api"
 compare_versions = true
 og_versions = "5.0.3"

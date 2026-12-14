@@ -7,6 +7,7 @@ keywords = ["explain", "system-table", "noise"]
 
 [metadata]
 category = "A-降噪"
+question_class = "analysis"
 conn = "api"
 compare_versions = true
 field_issue = "现场报告 N1–N10:降噪(走中间件)"

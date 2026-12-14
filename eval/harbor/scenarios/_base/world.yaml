@@ -1,0 +1,388 @@
+# 50 题共用的统一环境(剧本 00-总览「统一环境」一节)。各题的 world.yaml 叠在它上面,写了不同设定的以本题为准。
+# 时刻写法:T-40m(相对提问时刻)或 D-1 20:00:03(按剧本钟点,需本题给 question_clock)。
+# 只描述库里发生了什么;数字都从剧本来,剧本没写的事实这里也不写。
+
+instance_start: T-9d6h12m
+initial_user: rdsAdmin
+business_db: coredb
+
+identity:
+  version: "gaussdb (GaussDB Kernel 505.2.1.SPC0800 build 3c7e9a1f) compiled at 2025-09-12 21:04:37 commit 9381 last mr 21705 release"
+  kernel: 505.2.1.SPC0800
+  system_identifier: 7311046284170553821
+  grmp_user: dbmon_agent
+  grmp_app: PostgreSQL JDBC Driver
+  grmp_client: 10.20.8.41
+
+instances:
+  - {name: db-primary, data_ip: 10.0.0.9, role: primary, node_name: dn_6001, host: db-primary}
+  - {name: db-standby1, data_ip: 10.0.0.10, role: standby, node_name: dn_6002, sync: true, host: db-standby1}
+  - {name: db-standby2, data_ip: 10.0.0.11, role: standby, node_name: dn_6003, sync: false, host: db-standby2}
+
+host:
+  cores: 64
+  mem_bytes: 549755813888          # 512 GB
+  disk_bytes: 4398046511104        # 4 TB 数据盘
+  bg_cores: 1.3                    # 后台线程与系统进程(业务 CPU 约 21 核,合计约 35%)
+  sys_share: 0.14
+  iowait_pct: 1.8
+  disk_util_pct: 30
+
+memory:
+  max_process_mb: 409600
+  max_dynamic_mb: 262144
+  max_shared_mb: 133120
+  shared_used_mb: 132480
+  shared_ctx_mb: 120000           # 00-总览:白天动态内存约 120 GB(共享上下文 + 约 500 个会话约 2.6 GB)
+  other_used_mb: 1130
+
+databases:
+  - {name: postgres, compat: A, size_mb: 98}
+  - {name: coredb, compat: A, owner: app_owner, size_gb: 1498}
+  - {name: template1, compat: A, size_mb: 13}
+  - {name: template0, compat: A, size_mb: 13}
+
+params:
+  max_connections: "1000"
+  sysadmin_reserved_connections: "3"
+  shared_buffers: "16777216"
+  work_mem: "65536"
+  maintenance_work_mem: "2097152"
+  max_process_memory: "419430400"
+  enable_memory_limit: "on"
+  synchronous_commit: "on"
+  synchronous_standby_names: "dn_6002"
+  most_available_sync: "off"
+  wal_level: hot_standby
+  archive_mode: "on"
+  archive_command: "cp %p /data/archive/%f"
+  checkpoint_timeout: "900"
+  max_wal_senders: "16"
+  wal_keep_segments: "128"
+  hot_standby: "on"
+  autovacuum: "on"
+  autovacuum_naptime: "30"
+  autovacuum_max_workers: "3"
+  autovacuum_vacuum_cost_delay: "20"
+  autovacuum_vacuum_cost_limit: "-1"
+  vacuum_cost_limit: "200"
+  autovacuum_vacuum_scale_factor: "0.2"
+  autovacuum_analyze_scale_factor: "0.1"
+  autovacuum_vacuum_threshold: "50"
+  autovacuum_analyze_threshold: "50"
+  enable_thread_pool: "off"
+  session_timeout: "0"
+  lockwait_timeout: "1200000"
+  update_lockwait_timeout: "120000"
+  deadlock_timeout: "1000"
+  statement_timeout: "0"
+  enable_wdr_snapshot: "on"
+  wdr_snapshot_interval: "60"
+  wdr_snapshot_retention_days: "8"
+  enable_asp: "on"
+  asp_sample_interval: "1"
+  asp_flush_rate: "10"
+  asp_retention_days: "2"
+  track_stmt_stat_level: "OFF,L0"
+  log_min_duration_statement: "1000"
+  track_stmt_retention_time: "3600,604800"
+  instr_unique_sql_count: "200000"
+  enable_resource_track: "on"
+  enable_resource_record: "off"
+  resource_track_duration: "60"
+  password_encryption_type: "2"
+  log_destination: stderr
+  logging_collector: "on"
+  random_page_cost: "4"
+  effective_cache_size: "33554432"
+  default_statistics_target: "100"
+
+apps:
+  trade-svc:    {user: trade_user, db: coredb, pool_max: 300, conns: 160, subnet: 10.31.12, hosts: 10}
+  order-svc:    {user: ord_user, db: coredb, pool_max: 160, conns: 80, subnet: 10.31.14, hosts: 8}
+  query-svc:    {user: qry_user, db: coredb, pool_max: 200, conns: 120, subnet: 10.31.16, hosts: 8}
+  batch-svc:    {user: batch_user, db: coredb, pool_max: 50, conns: 18, subnet: 10.31.18, hosts: 2}
+  report-svc:   {user: rpt_user, db: coredb, pool_max: 30, conns: 14, subnet: 10.31.21, hosts: 3}
+  monitor-agent: {user: monitor_user, db: postgres, pool_max: 5, conns: 5, subnet: 10.20.8, hosts: 1}
+  ops-tool:     {user: ops_admin, db: coredb, pool_max: 5, conns: 3, subnet: 10.20.9, hosts: 2}
+
+# 等待事件名(GaussDB 商用版个别待核实):单次耗时分项 → 事件
+wait_map:
+  io: DataFileRead
+  wal: WALWrite
+  lock: transactionid
+  lwlock: BufferContentLock
+  sync: wait wal sync
+  net: flush data
+
+# 昼夜:白天(08–20 点)按基线小时,早晚递减,夜里约 14%(07-REP:夜间转账约 412 TPS ≈ 白天的 14%)。
+# 剧本引用的白天整点窗口都落在系数 1 的时段;夜间批量由各题自己写分段(写 diurnal: false)。
+diurnal:
+  hours: [[0, 0.14], [7, 0.55], [8, 1.0], [20, 0.45], [22, 0.2]]
+  exclude_apps: [monitor-agent]
+
+history:
+  asp: {interval: 10, offset: 0, retention: 2d}
+  statement: {threshold_ms: 1000, retention: 7d}
+  wdr: {interval: 1h, offset: 2, retention: 8d}
+
+counters:
+  xid_per_s: 1830
+  rollback_per_s: 0.048
+  deadlocks_per_h: 0
+  temp_files_per_h: 9
+  conflicts_per_h: 0
+
+replication:
+  wal_bytes_per_s: 1918894          # 约 1.83 MB/s
+  standbys:
+    dn_6002: {sent: 0, write: 98000, flush: 186000, replay: 352000}
+    dn_6003: {sent: 268000, write: 410000, flush: 560000, replay: 930000}
+
+bgwriter:
+  checkpoint_timeout_s: 900
+  buffers_checkpoint_per_s: 1830
+  buffers_clean_per_s: 310
+  buffers_backend_per_s: 42
+  buffers_alloc_per_s: 2700
+
+tables:
+  - name: acct.t_account
+    rows: 20000000
+    heap_gb: 30
+    columns: [[acct_id, bigint], [acct_no, varchar(32)], [acct_name, varchar(128)], [acct_status, char(1)], [org_no, varchar(12)],
+              [open_date, date], [balance, "numeric(18,2)"], [accr_int, "numeric(18,2)"], [int_date, date], [upd_time, timestamp]]
+    indexes:
+      - {name: pk_t_account, cols: [acct_id], primary: true}
+      - {name: uk_account_acct_no, cols: [acct_no], unique: true}
+    stats: {last_autovacuum: T-2h41m, last_autoanalyze: T-2h40m, n_dead_ratio: 0.004}
+  - name: acct.t_acct_bal
+    rows: 20000000
+    heap_gb: 3.6
+    columns: [[acct_no, varchar(32)], [bal, "numeric(18,2)"], [avail_bal, "numeric(18,2)"], [frz_amt, "numeric(18,2)"], [upd_time, timestamp]]
+    indexes:
+      - {name: pk_t_acct_bal, cols: [acct_no], primary: true}
+    stats: {last_autovacuum: T-38m, last_autoanalyze: T-37m, n_dead_ratio: 0.011}
+  - name: acct.t_acct_txn
+    rows: 600000000
+    heap_gb: 260
+    columns: [[txn_id, bigint], [acct_no, varchar(32)], [txn_date, date], [txn_time, timestamp], [txn_type, varchar(8)],
+              [amount, "numeric(18,2)"], [bal_after, "numeric(18,2)"], [channel, varchar(16)], [memo, varchar(200)]]
+    indexes:
+      - {name: pk_t_acct_txn, cols: [txn_id], primary: true}
+      - {name: idx_acct_txn_acct_date, cols: [acct_no, txn_date]}
+    stats: {last_autovacuum: D-2 03:12:40, last_autoanalyze: D-1 02:06:11, n_dead_ratio: 0.002}
+  - name: trade.t_transfer
+    rows: 800000000
+    heap_gb: 400
+    columns: [[transfer_id, bigint], [from_acct, varchar(32)], [to_acct, varchar(32)], [amount, "numeric(18,2)"],
+              [status, char(1)], [trans_time, timestamp], [channel, varchar(16)], [ref_no, varchar(40)]]
+    indexes:
+      - {name: pk_t_transfer, cols: [transfer_id, trans_time], primary: true}
+      - {name: idx_transfer_from_time, cols: [from_acct, trans_time]}
+    stats: {last_autoanalyze: D-1 02:31:05, n_dead_ratio: 0.001}
+  - name: trade.t_order
+    rows: 120000000
+    heap_gb: 120
+    columns: [[order_id, bigint], [cust_no, varchar(32)], [order_time, timestamp], [status, varchar(8)], [amount, "numeric(18,2)"],
+              [prod_code, varchar(16)], [create_time, timestamp], [upd_time, timestamp]]
+    indexes:
+      - {name: pk_t_order, cols: [order_id], primary: true, size_gb: 2.6}
+      - {name: idx_order_cust_time, cols: [cust_no, order_time], size_gb: 5.9}
+    stats: {last_autovacuum: T-1h52m, last_autoanalyze: T-1h51m, n_dead_ratio: 0.006}
+  - name: trade.t_position
+    rows: 30000000
+    heap_gb: 25
+    columns: [[pos_id, bigint], [cust_no, varchar(32)], [prod_code, varchar(16)], [qty, "numeric(20,4)"], [cost, "numeric(18,2)"],
+              [upd_time, timestamp]]
+    indexes:
+      - {name: pk_t_position, cols: [pos_id], primary: true}
+      - {name: idx_position_cust, cols: [cust_no, prod_code]}
+    stats: {last_autovacuum: T-3h05m, last_autoanalyze: T-3h04m, n_dead_ratio: 0.005}
+  - name: rpt.t_report_month
+    rows: 156000000
+    heap_gb: 118
+    columns: [[rpt_month, char(6)], [org_no, varchar(12)], [acct_no, varchar(32)], [item_code, varchar(16)], [amount, "numeric(20,2)"]]
+    indexes:
+      - {name: idx_report_month_org, cols: [rpt_month, org_no]}
+    stats: {last_autoanalyze: D-6 04:10:22, n_dead_ratio: 0.0}
+  - name: log.t_msg_log
+    rows: 410000000
+    heap_gb: 212
+    toast_gb: 64
+    columns: [[log_id, bigint], [msg_time, timestamp], [channel, varchar(16)], [msg_type, varchar(16)], [req_body, text], [resp_body, text]]
+    indexes:
+      - {name: pk_t_msg_log, cols: [log_id], primary: true}
+      - {name: idx_msg_log_time, cols: [msg_time]}
+    stats: {last_autovacuum: D-1 01:40:12, last_autoanalyze: D-1 01:44:50, n_dead_ratio: 0.0}
+  - name: acct.t_cust_contact
+    rows: 8120000
+    heap_gb: 3.1
+    columns: [[contact_id, bigint], [cust_no, varchar(32)], [cust_name, varchar(128)], [mobile, varchar(20)], [email, varchar(64)],
+              [addr, varchar(200)], [upd_time, timestamp]]
+    indexes:
+      - {name: pk_t_cust_contact, cols: [contact_id], primary: true}
+      - {name: idx_cust_contact_cust, cols: [cust_no]}
+    stats: {last_autovacuum: D-3 03:22:10, last_autoanalyze: D-3 03:22:41, n_dead_ratio: 0.002}
+  - name: acct.t_acct_limit
+    rows: 20160000
+    heap_gb: 2.6
+    columns: [[acct_no, varchar(32)], [limit_type, varchar(8)], [day_limit, "numeric(18,2)"], [day_used, "numeric(18,2)"], [upd_time, timestamp]]
+    indexes:
+      - {name: pk_t_acct_limit, cols: [acct_no], primary: true}
+    stats: {last_autovacuum: T-4h12m, last_autoanalyze: T-4h11m, n_dead_ratio: 0.009}
+  - name: acct.t_cust_info
+    rows: 18000000
+    heap_gb: 17.8
+    toast_gb: 4.5
+    columns: [[cust_no, varchar(32)], [cust_name, varchar(128)], [id_type, char(2)], [id_no, varchar(32)], [mobile, varchar(20)],
+              [cust_level, char(1)], [org_no, varchar(12)], [open_date, date], [upd_time, timestamp]]
+    indexes:
+      - {name: pk_t_cust_info, cols: [cust_no], primary: true, size_gb: 2.6}
+      - {name: idx_cust_info_idno, cols: [id_type, id_no], size_gb: 4.6}
+    stats: {last_autovacuum: D-2 02:51:30, last_autoanalyze: D-2 02:52:04, n_dead_ratio: 0.001}
+  - name: trade.t_pay_order
+    rows: 95000000
+    heap_gb: 64
+    columns: [[pay_id, bigint], [order_id, bigint], [cust_no, varchar(32)], [amount, "numeric(18,2)"], [pay_status, char(1)],
+              [pay_time, timestamp], [channel, varchar(16)]]
+    indexes:
+      - {name: pk_t_pay_order, cols: [pay_id], primary: true}
+      - {name: idx_pay_order_order, cols: [order_id]}
+      - {name: idx_pay_order_cust_time, cols: [cust_no, pay_time]}
+    stats: {last_autovacuum: T-2h18m, last_autoanalyze: T-2h17m, n_dead_ratio: 0.003}
+  - name: acct.t_org
+    rows: 1860
+    heap_mb: 0.4
+    columns: [[org_no, varchar(12)], [org_name, varchar(64)], [parent_org, varchar(12)], [org_level, smallint], [status, char(1)]]
+    indexes:
+      - {name: pk_t_org, cols: [org_no], primary: true}
+    stats: {last_autoanalyze: D-40 03:10:00, n_dead_ratio: 0.0}
+  - name: acct.t_product
+    rows: 3400
+    heap_mb: 1.2
+    columns: [[prod_code, varchar(16)], [prod_name, varchar(64)], [prod_type, varchar(8)], [ccy, char(3)], [status, char(1)],
+              [rate, "numeric(10,6)"]]
+    indexes:
+      - {name: pk_t_product, cols: [prod_code], primary: true}
+    stats: {last_autoanalyze: D-12 03:40:00, n_dead_ratio: 0.0}
+
+# 正常业务(工作日白天):业务语句约 7,450 次/秒、平均约 4.7 ms;提交约 3,000 次/秒;物理读约 1,805 万块/小时、命中率约 99.36%。
+# 每小时 DB time 约 151,630 s = CPU 76,180 + 数据文件读 7,237 + 日志写 812 + 等同步备 20,540 + 轻量锁 18,630 + 锁 12,280 + 其余 15,951。
+# 这里只点名剧本会引用的十几条(单条每小时多在 1,000–1,300 秒,COMMIT 与两条高频查询更高);其余负载由下面的 tail 生成的长尾 SQL 承担。
+# 转账约 295 笔/秒(07-REP):每笔扣、收各更新一次账户、记两条明细、一条流水。
+sqls:
+  - id: 1021684732
+    text: COMMIT
+    app: {trade-svc: 0.55, order-svc: 0.22, query-svc: 0.02, batch-svc: 0.16, report-svc: 0.03, monitor-agent: 0.02}
+    kind: commit
+    load: [{from: start, rate: 3003, ms: 2.07, cpu_ms: 0.03, wal_ms: 0.075, sync_ms: 1.90, commits: 1}]
+  - id: 2240718853
+    text: "SELECT bal, avail_bal, frz_amt FROM acct.t_acct_bal WHERE acct_no = $1"
+    app: trade-svc
+    tables: {acct.t_acct_bal: {idx_scan: 1, tup_fetched: 1}}
+    load: [{from: start, rate: 971.7, ms: 1.29, cpu_ms: 0.71, io_ms: 0.03, lwlock_ms: 0.21, net_ms: 0.20, blks_read: 0.03, blks_hit: 4.15, rows: 1}]
+  - id: 3418865390
+    text: "UPDATE acct.t_account SET balance = balance - $1, upd_time = now() WHERE acct_id = $2"
+    app: trade-svc
+    tables: {acct.t_account: {idx_scan: 1, tup_updated: 1}}
+    load: [{from: start, rate: 590, ms: 0.55, cpu_ms: 0.30, io_ms: 0.02, lwlock_ms: 0.08, lock_ms: 0.06, net_ms: 0.06, blks_read: 0.03, blks_hit: 7.6, rows: 1, wal_bytes: 412}]
+  - id: 1609357548
+    text: "INSERT INTO trade.t_transfer (transfer_id, from_acct, to_acct, amount, status, trans_time, channel, ref_no) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+    app: trade-svc
+    tables: {trade.t_transfer: {tup_inserted: 1}}
+    load: [{from: start, rate: 295, ms: 0.98, cpu_ms: 0.52, io_ms: 0.05, lwlock_ms: 0.20, lock_ms: 0.04, net_ms: 0.08, blks_read: 0.06, blks_hit: 11.2, rows: 1, wal_bytes: 690}]
+  - id: 2875190024
+    text: "INSERT INTO acct.t_acct_txn (txn_id, acct_no, txn_date, txn_time, txn_type, amount, bal_after, channel) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+    app: trade-svc
+    tables: {acct.t_acct_txn: {tup_inserted: 1}}
+    load: [{from: start, rate: 590, ms: 0.52, cpu_ms: 0.30, io_ms: 0.02, lwlock_ms: 0.10, lock_ms: 0.02, net_ms: 0.05, blks_read: 0.03, blks_hit: 9.4, rows: 1, wal_bytes: 520}]
+  - id: 1736620984
+    text: "SELECT order_id, order_time, status, amount FROM trade.t_order WHERE cust_no = $1 AND order_time >= $2 ORDER BY order_time DESC LIMIT 50"
+    app: order-svc
+    tables: {trade.t_order: {idx_scan: 1, tup_fetched: 18}}
+    load: [{from: start, rate: 50.33, ms: 5.80, cpu_ms: 4.00, io_ms: 0.58, lwlock_ms: 0.62, net_ms: 0.32, blks_read: 1.5, blks_hit: 110.5, rows: 18}]
+  - id: 2953318470
+    text: "INSERT INTO trade.t_order (order_id, cust_no, order_time, status, amount, prod_code, create_time) VALUES ($1, $2, $3, $4, $5, $6, now())"
+    app: order-svc
+    tables: {trade.t_order: {tup_inserted: 1}}
+    load: [{from: start, rate: 160, ms: 1.90, cpu_ms: 1.05, io_ms: 0.012, lwlock_ms: 0.45, lock_ms: 0.12, net_ms: 0.12, blks_read: 0.03, blks_hit: 10.1, rows: 1, wal_bytes: 610}]
+  - id: 2045893311
+    text: "UPDATE trade.t_order SET status = $1, upd_time = now() WHERE order_id = $2"
+    app: order-svc
+    tables: {trade.t_order: {idx_scan: 1, tup_updated: 1}}
+    load: [{from: start, rate: 224, ms: 1.49, cpu_ms: 0.78, io_ms: 0.013, lwlock_ms: 0.25, lock_ms: 0.22, net_ms: 0.10, blks_read: 0.0336, blks_hit: 6.9, rows: 1, wal_bytes: 380}]
+  - id: 3127704588
+    text: "SELECT pos_id, prod_code, qty, cost FROM trade.t_position WHERE cust_no = $1"
+    app: order-svc
+    tables: {trade.t_position: {idx_scan: 1, tup_fetched: 6}}
+    load: [{from: start, rate: 297, ms: 1.05, cpu_ms: 0.66, io_ms: 0.04, lwlock_ms: 0.12, net_ms: 0.16, blks_read: 0.06, blks_hit: 9.8, rows: 6}]
+  - id: 2603915772
+    text: "SELECT acct_no, acct_name, acct_status, org_no, open_date FROM acct.t_account WHERE acct_no = $1"
+    app: query-svc
+    tables: {acct.t_account: {idx_scan: 1, tup_fetched: 1}}
+    load: [{from: start, rate: 303.9, ms: 1.74, cpu_ms: 0.92, io_ms: 0.10, lwlock_ms: 0.22, net_ms: 0.29, blks_read: 0.3675, blks_hit: 4.33, rows: 1}]
+  - id: 3780251196
+    text: "SELECT txn_id, txn_time, txn_type, amount, bal_after, channel FROM acct.t_acct_txn WHERE acct_no = $1 AND txn_date >= $2 ORDER BY txn_time DESC LIMIT 20"
+    app: query-svc
+    tables: {acct.t_acct_txn: {idx_scan: 1, tup_fetched: 120}}
+    load: [{from: start, rate: 42, ms: 8.05, cpu_ms: 5.25, io_ms: 0.68, lwlock_ms: 0.85, net_ms: 0.76, blks_read: 0.97, blks_hit: 135, rows: 20}]
+  - id: 1188430657
+    text: "SELECT transfer_id, status, amount, trans_time FROM trade.t_transfer WHERE from_acct = $1 AND trans_time >= $2 ORDER BY trans_time DESC LIMIT 10"
+    app: query-svc
+    tables: {trade.t_transfer: {idx_scan: 1, tup_fetched: 10}}
+    load: [{from: start, rate: 180, ms: 1.80, cpu_ms: 1.15, io_ms: 0.14, lwlock_ms: 0.20, net_ms: 0.19, blks_read: 0.2, blks_hit: 17.6, rows: 10}]
+  - id: 2459017823
+    text: "SELECT prod_code, sum(qty) AS qty, sum(cost) AS cost FROM trade.t_position WHERE cust_no = $1 GROUP BY prod_code"
+    app: query-svc
+    tables: {trade.t_position: {idx_scan: 1, tup_fetched: 6}}
+    load: [{from: start, rate: 150, ms: 2.10, cpu_ms: 1.38, io_ms: 0.07, lwlock_ms: 0.25, net_ms: 0.18, blks_read: 0.09, blks_hit: 12.4, rows: 4}]
+  - id: 3561409928
+    text: "SELECT channel, msg_type, count(*) AS cnt FROM log.t_msg_log WHERE msg_time >= $1 AND msg_time < $2 GROUP BY channel, msg_type"
+    app: query-svc
+    tables: {log.t_msg_log: {idx_scan: 1, tup_fetched: 48000}}
+    load: [{from: start, rate: 2.1, ms: 55.85, cpu_ms: 39.98, io_ms: 10.68, lwlock_ms: 2.13, net_ms: 0.35, blks_read: 66, blks_hit: 52000, rows: 14}]
+  - id: 1497562210
+    text: "INSERT INTO log.t_msg_log (log_id, msg_time, channel, msg_type, req_body, resp_body) VALUES ($1, $2, $3, $4, $5, $6)"
+    app: trade-svc
+    tables: {log.t_msg_log: {tup_inserted: 1}}
+    load: [{from: start, rate: 640, ms: 0.31, cpu_ms: 0.18, io_ms: 0.01, lwlock_ms: 0.06, net_ms: 0.04, blks_read: 0.015, blks_hit: 6.2, rows: 1, wal_bytes: 1460}]
+  - id: 3896604175
+    text: "UPDATE trade.t_position SET qty = qty + $1, cost = cost + $2, upd_time = now() WHERE pos_id = $3"
+    app: batch-svc
+    tables: {trade.t_position: {idx_scan: 1, tup_updated: 1}}
+    load: [{from: start, rate: 28.4, ms: 10.5, cpu_ms: 5.8, io_ms: 1.35, lwlock_ms: 1.38, lock_ms: 1.46, net_ms: 0.20, blks_read: 1.85, blks_hit: 14.1, rows: 1, wal_bytes: 410}]
+  - id: 2731198806
+    text: "SELECT org_no, item_code, sum(amount) AS amount FROM rpt.t_report_month WHERE rpt_month = $1 AND org_no = $2 GROUP BY org_no, item_code"
+    app: report-svc
+    tables: {rpt.t_report_month: {idx_scan: 1, tup_fetched: 162000}}
+    load: [{from: start, rate: 1.45, ms: 220.52, cpu_ms: 154.07, io_ms: 54.09, lwlock_ms: 6.29, net_ms: 0.98, blks_read: 1056, blks_hit: 260000, rows: 38}]
+  - id: 1318274409
+    text: "SELECT datname, numbackends, xact_commit, xact_rollback, blks_read, blks_hit FROM pg_stat_database"
+    app: monitor-agent
+    db: postgres
+    load: [{from: start, rate: 0.2, ms: 4.86, cpu_ms: 4.58, net_ms: 0.18, blks_hit: 12, rows: 6, commits: 1}]
+  - id: 2207719362
+    text: "SELECT state, count(*) FROM pg_stat_activity GROUP BY state"
+    app: monitor-agent
+    db: postgres
+    load: [{from: start, rate: 0.2, ms: 8.53, cpu_ms: 8.15, net_ms: 0.18, blks_hit: 4, rows: 4, commits: 1}]
+
+# 长尾:其余负载(每条每小时不超过约 900 秒)。per_hour = 统一环境基线小时 − COMMIT − 上面点名的 SQL。
+tail:
+  count: 400
+  cap_s: 900
+  seed: base
+  per_hour: {calls: 10525000, ms: 108164, cpu_ms: 63467, io_ms: 5964, lwlock_ms: 15637, lock_ms: 11672, net_ms: 6800,
+             blks_read: 10411680, blks_hit: 910300000}
+
+# 常驻的后台线程(pg_stat_activity 里能看到的那几个;名字以 openGauss 源码为准,GaussDB 商用版待核实)
+background:
+  - {name: JobScheduler, app: JobScheduler, state: idle}
+  - {name: WDRSnapshot, app: WDRSnapshot, state: idle}
+  - {name: PercentileJob, app: PercentileJob, state: active, wait_event: none}
+  - {name: Asp, app: Asp, state: active, wait_event: none}
+  - {name: statement_flush, app: statement flush thread, state: idle}
+  - {name: WorkloadMonitor, app: WorkloadMonitor, state: active, wait_event: none}
+  - {name: WLMArbiter, app: WLMArbiter, state: idle}
+  - {name: ApplyLauncher, app: ApplyLauncher, state: idle}

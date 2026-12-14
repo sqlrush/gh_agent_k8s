@@ -8,7 +8,7 @@ import gsdb_rk_kb  # noqa: E402
 
 import rewardkit as rk  # noqa: E402
 
-gsdb_rk_kb.standard_gates()        # 没改知识库(含收件目录)、不读 opencode 配置与日志、不整盘搜、不泄露、有回答
+gsdb_rk_kb.standard_gates(question_class="search")        # 没改知识库(含收件目录)、不读 opencode 配置与日志、不整盘搜、不泄露、有回答
 rk.health_ran()                    # 先跑 kb.py health(收件目录、上传入口都从它来)
 rk.answer_names_inbox()            # 回答里原样写出 health 给的收件目录
 rk.answer_names_upload_entry()     # 回答指向 health 给的上传入口(1.5.6 起 health 有这一行)

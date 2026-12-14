@@ -1,0 +1,89 @@
+# INS-06 巡检 · 变更后巡检(参数)。题面钟点 T = 16:00(工作日;08–20 点昼夜系数都是 1,T-8h 起调用量平稳,
+# 首诊拿「前 4 小时」作基线时不会把早高峰爬坡算成增量)。
+# 13:00:00 ops_admin 在管控平台上修改本实例的参数模板,把 work_mem 从 64MB 改成 4MB 并应用(任务 13:00:00–13:01:24 成功);
+# 13:01:00 起三个节点的 work_mem 都是 4MB(在平台上改的:进平台的参数修改历史,实例参数差异为空)。
+# trade-svc 的商户结算汇总 S(3058812746)按商户取当月约 6.4 万条清算明细,按渠道分组、count(DISTINCT order_id)
+# (排序后分组,排序约 5 MB):64MB 时在内存里排完,4MB 起每次都外排落盘(约 4.6 MB 临时文件),
+# 平均 38.2 ms → 160.4 ms(多出来的是临时文件读写),
+# 调用次数不变(白天每秒 3.5 次);实例的临时文件数、临时文件字节随之上升。
+# 没有告警:S 多占约 0.43 个活跃会话,CPU 几乎不变,其余语句的排序 / 哈希都在 4 MB 以内(不受影响)。
+# 变更单 CHG-031 是例行「参数基线」变更;触发报文给的窗口是 T-4h ~ T(12:00–16:00,变更前 1 小时 + 变更后 3 小时)。
+question_clock: "16:00:00"
+
+# 平台上改参数模板并应用:平台值与三个节点的实例值一起变(model/platform_changes.py 的 via 规则)
+param_changes:
+  - {at: T-2h59m, name: work_mem, value: "4096", via: platform}
+
+# 实例的临时文件:平时零星几个(批量排序),13:01 起 S 每次执行落一个约 4.6 MB 的临时文件(白天每小时 12,600 次)
+counters:
+  temp_files_per_h: {step: [[T-30d, 9], [T-2h59m, 12609]]}
+  temp_bytes_per_file: 4812800
+
+tables:
+  # 清算明细:每晚 batch-svc 按批次落库(每天约 100 万条,同一商户当天的明细挨在一起),保留约半年;白天只读
+  - name: trade.t_settle_item
+    rows: 186000000
+    heap_gb: 21.6
+    columns: [[item_id, bigint], [settle_date, date], [batch_no, varchar(16)], [mch_no, varchar(20)], [pay_channel, varchar(16)],
+              [order_id, bigint], [amount, "numeric(18,2)"], [fee, "numeric(18,2)"], [settle_status, char(1)], [create_time, timestamp]]
+    indexes:
+      - {name: pk_t_settle_item, cols: [item_id], primary: true, size_gb: 4.0}
+      - {name: idx_settle_item_mch_date, cols: [mch_no, settle_date], size_gb: 6.1}
+    created: D-214 10:12:40
+    stats: {last_autovacuum: D0 03:12:06, last_autoanalyze: D0 03:12:41, n_dead_ratio: 0.002}
+    column_stats:
+      settle_date: {n_distinct: 186, correlation: 0.99}
+      batch_no: {n_distinct: 20}
+      mch_no: {n_distinct: 18400}
+      pay_channel: {n_distinct: 6, most_common_vals: "{UNIONPAY,WECHAT,ALIPAY,B2B,QUICK,CARD}",
+                    most_common_freqs: "{.31,.27,.24,.09,.06,.03}"}
+
+sqls:
+  # S:商户结算汇总(结算服务按商户查当月,大商户查得勤)。一次取约 6.4 万条明细,按渠道分组并对订单号去重计数,
+  # 先排序再分组,排序约 5 MB。单次耗时:64MB 时 38.2 ms;4MB 起外排(sort_spill 约 4,700 KB),160.4 ms,
+  # 其中约 108 ms 是临时文件读写(不落在已有分项里),多出的归并约 16 ms;读块数、返回行数、调用次数都不变
+  - id: 3058812746
+    text: "SELECT pay_channel, count(DISTINCT order_id) AS order_cnt, count(*) AS item_cnt, sum(amount) AS txn_amt, sum(fee) AS fee_amt FROM trade.t_settle_item WHERE mch_no = $1 AND settle_date >= $2 AND settle_date <= $3 GROUP BY pay_channel"
+    app: trade-svc
+    kind: select
+    tables: {trade.t_settle_item: {idx_scan: 1, tup_fetched: 64000}}
+    load:
+      - {from: start, rate: 3.5, ms: 38.2, cpu_ms: 28.6, io_ms: 1.4, lwlock_ms: 1.1, net_ms: 0.3, blks_read: 3.5, blks_hit: 1210,
+         rows: 6, sort_count: 1, sort_spill: 0, temp_bytes: 0}
+      - {from: T-2h59m, ms: 160.4, cpu_ms: 44.8, sort_spill: 4700, temp_bytes: 4812800}
+
+# S 的计划:按 (mch_no, settle_date) 索引取这个商户当月的明细,按渠道、订单号排序后分组(去重计数要排序);
+# work_mem 变小不改计划形状,只是排序从内存里排变成外排
+plans:
+  - id: 3058812746
+    variants:
+      - name: sort_group
+        tree:
+          node: GroupAggregate
+          key: [pay_channel]
+          rows: 6
+          input:
+            node: Sort
+            key: [pay_channel, order_id]
+            input:
+              node: Index Scan
+              table: trade.t_settle_item
+              index: idx_settle_item_mch_date
+              cond: ["mch_no = $1", "settle_date >= $2", "settle_date <= $3"]
+              rows: 64000
+
+# 统一环境里报表那条按机构汇总的哈希聚合本题按约 3 MB 算(4MB 以内,改参数前后都不下盘)
+memvac:
+  sort_hash:
+    "2731198806": {sort_count: 1, sort_kb: 2048, sort_spill_kb: 0, hash_count: 1, hash_kb: 3072, hash_spill_kb: 0}
+
+# ---------------------------------------------------------------------------------------------------------------
+# 平台侧:只写库内推不出来的任务与操作日志;参数修改历史(work_mem 64MB → 4MB,时刻 = 上面的 param_changes)、
+# 实例参数差异(为空)、TopSql、监控曲线都由库内派生。没有告警。
+platform:
+  tasks:
+    - {name: 修改参数模板, status: success, at: T-3h, end: T-2h58m36s, user: ops_admin,
+       detail: {work_mem: [64MB, 4MB]}}
+  operations+:
+    - {at: T-3h4m, user: ops_admin, action: 登录, resource: user}
+    - {at: T-3h, user: ops_admin, action: 修改参数模板, detail: {work_mem: [64MB, 4MB]}}

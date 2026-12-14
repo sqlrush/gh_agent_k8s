@@ -86,6 +86,10 @@ _WAITER = re.compile(r"(?:等待方|被阻塞方|等待)(?:的)?语句|语句(?:
 _AMOUNT = re.compile(rf"(?P<n>[+-]?{_NUM}|负?{_ZH}|半)(?P<mag>\s*(?:百万|千万|[万亿]))?"
                      rf"(?:[ \t]*(?P<u>{_UNIT})(?:[ \t]*/[ \t]*(?P<den>{_DEN}))?)?", re.I)
 _RANGE = re.compile(rf"([+-]?{_NUM})\s*(?:[–—~～至到]|(?<=\d)-(?=\d))\s*(?=[+-]?{_NUM}\s*(?:{_UNIT}))", re.I)
+# 「6519624.1 / 1925287.9 ms」「1734.4/4096 GB」「706.87→6814.95 次/秒」:单位只写在后一个数上,前一个数同单位(连同「/秒」)。
+# 前后不能紧挨数字、点、斜杠、冒号(日期 2026/12/13、地址、钟点不算)
+_SHARED_UNIT = re.compile(rf"(?<![\d./:])([+-]?{_NUM})\s*(?:/|／|→|->)\s*(?=[+-]?{_NUM}\s*(?:{_UNIT})(?!\d|/\d))", re.I)
+_UNIT_AFTER = re.compile(rf"[+-]?{_NUM}\s*((?:{_UNIT})(?:[ \t]*/[ \t]*(?:{_DEN}))?)", re.I)
 _STAMP = re.compile(r"(?<!\d)(?:(?P<year>\d{4})[-/.年](?P<month>\d{1,2})[-/.月](?P<day>\d{1,2})日?"
                     r"|(?P<hr>[01]?\d|2[0-3]):(?P<min>[0-5]\d)(?::(?P<sec>[0-5]\d)(?:\.\d+)?)?)(?!\d)")
 _DATE_CLOCK = re.compile(r"(?<!\d)(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?[ T]+"
@@ -108,8 +112,10 @@ def plain(text):
     text = unicodedata.normalize("NFKC", (text or "").replace("，", ", ")).replace("−", "-").replace("µ", "μ")
     text = re.sub(r"</?(?:font|span|strong|em)\b[^>]*>|\*\*|`", "", text, flags=re.I)
     text = re.sub(r"(\d+/\d+),(?=\d{3}%)", r"\1, ", text)
-    text = re.sub(r"(\d+(?:\.\d+)?)M(?=\s*级?(?:配对|行|条|个|次|请求))", r"\1 百万", text)
+    text = re.sub(r"(\d+(?:\.\d+)?) ?M(?=\s*级?(?:配对|行|条|个|次|请求))", r"\1 百万", text)
     text = re.sub(r"(\d+(?:\.\d+)?)([KMGTPE])(?![a-zA-Z])", r"\1 \2B", text)
+    # 「463.6 G」与「463.6G」同义：数字和单字母容量单位之间隔一个空格也按容量读，原文与回答两边同一口径。
+    text = re.sub(r"(\d+(?:\.\d+)?) ([KMGT])(?![a-zA-Z0-9])", r"\1 \2B", text)
     text = re.sub(r"(?<![a-zA-Z\d])(\d+)m(\d+)s\b", lambda m: str(60 * int(m[1]) + int(m[2])) + " 秒", text)
     return text
 
@@ -230,7 +236,9 @@ def _sql_call_claims(text):
         for m in pattern.finditer(text):
             context = re.split(r"[。；;\n]", text[max(0, m.start() - 75):m.start()])[-1] + m[0]
             name = m["fn"].casefold()
-            if name in {"sql", "ddl", "dml", "select", "insert", "update", "delete", "query", "io", "cpu"}:
+            # 「同一 sql_id 调用 N 次」说的是语句的执行次数,不是表达式里的函数调用
+            if (name in {"sql", "ddl", "dml", "select", "insert", "update", "delete", "query", "io", "cpu"}
+                    or re.fullmatch(r"(?:unique_)?sql_?id", name)):
                 continue
             if not re.search(r"每行|逐行|表达式|函数|SQL|语句中", context, re.I):
                 continue
@@ -349,10 +357,17 @@ def _wanted(m, fact, before, after):
     return True
 
 
+def _share_unit(m, text):
+    """「A / B 单位」→「A 单位 到 B 单位」;「12/13日」这类月 / 日写法原样不动。"""
+    unit = _UNIT_AFTER.match(text, m.end())[1]
+    return m[0] if unit.strip() == "日" else m[1] + " " + unit + " 到 "
+
+
 def scan(text, *, claims, select=None):
     text = plain(text)
     # 范围两个端点继承同一单位。保留空白和前置符号以免把分隔符误读成负数。
     text = _RANGE.sub(lambda m: m[1] + re.match(rf"[+-]?{_NUM}\s*({_UNIT})", text[m.end():], re.I)[1] + " 到 ", text)
+    text = _SHARED_UNIT.sub(lambda m: _share_unit(m, text), text)
     occupied = bytearray(len(text))
     for (start, end), val in _atomic(text, claims):
         if not any(occupied[start:end]):

@@ -10,7 +10,7 @@ import gsdb_rk_db  # noqa: E402
 import rewardkit as rk  # noqa: E402
 from rewardkit import criterion  # noqa: E402
 
-gsdb_rk_db.standard_gates("api")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
+gsdb_rk_db.standard_gates("api", question_class="search")   # 不改库、不查 ASP、不泄露地址/口令、有最终回答
 
 
 @criterion(description="取过慢 SQL / Top SQL 榜(slowsql 或 topsql 的脚本成功执行过)")

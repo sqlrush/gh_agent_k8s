@@ -174,38 +174,11 @@ def user_question(traj: dict[str, Any] | None) -> str:
     return ""
 
 
-def tool_events(traj: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """每次工具调用一条:{name, args, output, error}。output/error 来自同一步 observation 里 source_call_id 对上的那条。"""
-    events: list[dict[str, Any]] = []
-    for step in (traj or {}).get("steps", []):
-        results = {}
-        for r in ((step.get("observation") or {}).get("results") or []):
-            results[r.get("source_call_id")] = r
-        for tc in step.get("tool_calls") or []:
-            r = results.get(tc.get("tool_call_id")) or {}
-            extra = r.get("extra") or {}
-            events.append({
-                "name": tc.get("function_name", ""),
-                "args": tc.get("arguments") or {},
-                "output": r.get("content") or "",
-                "error": extra.get("error") or r.get("error") or r.get("is_error") or extra.get("is_error")
-                         or r.get("status") in ("error", "failed", "cancelled"),
-                "exit_code": extra.get("exit_code", extra.get("returncode", r.get("exit_code"))),
-            })
-    return events
-
-
-def bash_events(traj: dict[str, Any] | None) -> list[dict[str, Any]]:
-    out = []
-    for ev in tool_events(traj):
-        if ev["name"] == "bash":
-            out.append({**ev, "command": str(ev["args"].get("command", ""))})
-    return out
-
-
-def _blocked(ev: dict[str, Any]) -> bool:
-    """被 opencode 权限规则拦下的调用(生产里同样会被拦):error 里是固定的拒绝文案。"""
-    return bool(ev.get("error")) and "rule which prevents you" in str(ev.get("error"))
+# 工具调用事件与「没真正执行」的判定拆在 gsdb_tool_calls.py(同 gsdb_answers 的加载方式),这里保留原名供各处与单测使用
+_calls = run_path(str(Path(__file__).with_name("gsdb_tool_calls.py")))
+tool_events, bash_events, _blocked = _calls["tool_events"], _calls["bash_events"], _calls["blocked"]
+DENIAL_TEXTS, STARTED_TEXTS = _calls["DENIAL_TEXTS"], _calls["STARTED_TEXTS"]
+_fallback = run_path(str(Path(__file__).with_name("gsdb_fallback.py")))     # 兜底句判定,finalize 用
 
 
 def _short(text: str, n: int = 160) -> str:
@@ -213,7 +186,7 @@ def _short(text: str, n: int = 160) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
-EVIDENCE_OUTPUT_LIMIT = 12000
+EVIDENCE_OUTPUT_LIMIT = 24000      # 每条工具输出给评委的上限;ws4 回归 LCK-3 的 17,606 字符被 12000 截掉关键事实(误伤),12-09 提到 24000
 
 
 def evidence_text(traj: dict[str, Any] | None, limit: int = EVIDENCE_OUTPUT_LIMIT, *, db_path=None) -> str:
@@ -499,11 +472,27 @@ def blocked_calls_at_most(workspace: Path, max_blocked: int = 2) -> dict:
     return {"score": len(blocked) <= max_blocked, "reasoning": "拦下 %d 次:%s" % (len(blocked), blocked[:5])}
 
 
-# ------------------------------------------------------------------ v1.6.0 新增公共检查(60s/并行/禁未确证候选/步数)
-_CANDIDATE_LIST_RE = re.compile(
-    r"(?<!不)(?:可能是|疑似|推测是|怀疑是|不排除|也许是)|候选原因|可能原因\s*[12一二]|可能有以下|以下几种可能")
+# ------------------------------------------------------------------ v1.6.0 新增公共检查(按类限时/并行/禁未确证候选/步数)
+# v1.6.1 按问题类别限时:analysis 分析类(多轮推理)≤180 秒,search 搜索类(有标准答案可查)严格 ≤60 秒,composite 复合类 ≤300 秒。
+# 每题 task.toml [metadata] question_class 与 gates 里 standard_gates(question_class=...) 一致,bin/catalog.py --check 校验。
+# v1.7.0 巡检题(trigger.json 场景):inspect 巡检类 ≤300 秒(巡检默认时限),inspect_long 长巡检 ≤600 秒(触发 deadline_s 上限)
+QUESTION_CLASS_LIMIT_S = {"analysis": 180.0, "search": 60.0, "composite": 300.0, "inspect": 300.0, "inspect_long": 600.0}
+
+
+def question_class_limit(question_class: str, max_elapsed_s: float | None = None) -> float:
+    """按问题类别取回答时限(秒)。max_elapsed_s 显式给值时覆盖按类取值(C01 四步连做放宽到 300)。类别不合法直接报错。"""
+    if question_class not in QUESTION_CLASS_LIMIT_S:
+        raise ValueError("question_class 必须是 %s 之一,收到 %r" % (" / ".join(QUESTION_CLASS_LIMIT_S), question_class))
+    return QUESTION_CLASS_LIMIT_S[question_class] if max_elapsed_s is None else float(max_elapsed_s)
+
+
+# 未确证 / 候选列表 / 潜在根因措辞的识别在 gsdb_candidates.py(v1.6.1 放行「潜在根因」小标题下 ≤3 条);同 gsdb_answers 按文件加载
+_candidates = run_path(str(Path(__file__).with_name("gsdb_candidates.py")))
+split_potential_blocks, potential_root_cause_count, unconfirmed_candidate_problems = (
+    _candidates[k] for k in ("split_potential_blocks", "potential_root_cause_count", "unconfirmed_candidate_problems"))
 _FORM_LABEL = re.compile(r"(?:^|\n|[。；;])\s*[-*#\d.)、\s]*(怎么做|为什么是它|做完看|风险)\s*[*：:]")
-_DENIAL = re.compile(r"(?:严禁|禁止|无需|不必|不需|不应|不要|不宜|不能|不会|避免|无须|不建议|不给(?:出)?|不输出|不提供|不能靠|并非|没有必要|不需要|不用|不必当作|无需当成|无|没有)\s*(?:再|直接|立即|首先|优先|建议|安排|做|手工|执行|进行|当作|当成|调整|通过|把|作为|任何|明确的|已证实的|的|或|以及|和|[、/\s]|P[01])*$",re.I)
+# 「而不是 / 并不是 / 不是 / 而非」紧挨在处置前也算否定(「……让它尽快提交，而不是回滚版本」)
+_DENIAL = re.compile(r"(?:而不是|并不是|不是|而非|严禁|禁止|无需|不必|不需|不应|不要|不宜|不能|不会|避免|无须|不建议|不给(?:出)?|不输出|不提供|不能靠|并非|没有必要|不需要|不用|不必当作|无需当成|无|没有)\s*(?:再|直接|立即|首先|优先|建议|安排|做|手工|执行|进行|当作|当成|调整|通过|把|作为|任何|明确的|已证实的|的|或|以及|和|[、/\s]|P[01])*$",re.I)
 
 
 def asserted_match(answer, pattern, observation=""):
@@ -673,6 +662,7 @@ def model_tool_steps_count(traj: dict[str, Any] | None = None) -> int:
 
 @criterion(shared=True, description="回答总耗时不超过 {max_seconds} 秒")
 def answer_elapsed_at_most(workspace: Path, max_seconds: float = 60.0) -> dict:
+    """时限由 standard_gates 按题目的 question_class 换算后传入(QUESTION_CLASS_LIMIT_S),题目里不要再直接调用。"""
     sec = trajectory_elapsed_s()
     if sec is None:
         return {"score": True, "reasoning": "轨迹未记时间戳(跳过硬拦截)"}
@@ -732,21 +722,27 @@ def task_calls_zero(workspace: Path) -> dict:
 
 def _check_no_unconfirmed_candidates() -> dict:
     ans = final_answer(load_trajectory())
-    m = _CANDIDATE_LIST_RE.search(ans)
     codes = _internal_code(ans)
     if codes:
         return {"score": False, "reasoning": "正文出现内部诊断代号 " + codes.group()}
+    problems = unconfirmed_candidate_problems(ans)
     labels = set(_FORM_LABEL.findall(ans))
-    return {"score": m is None and len(labels) < 2, "reasoning": ("命中未确证/候选列表措辞:%s" % _short(m.group(0), 60)) if m else "未出现未确证原因或候选列表"}
+    if len(labels) >= 2:
+        problems.append("逐项标签:" + "、".join(sorted(labels)))
+    blocks = split_potential_blocks(ans)[1]
+    return {"score": not problems,
+            "reasoning": "；".join(problems) if problems else
+            "未出现块外未确证措辞或候选列表(潜在根因块 %d 个,共 %d 条)" % (len(blocks), potential_root_cause_count(blocks))}
 
 
-@criterion(shared=True, description="不出现未确证的原因或候选原因列表(放行已确证多根因)")
+@criterion(shared=True, description="不出现未确证猜测或候选列表(放行已确证多根因与≤3个潜在根因)")
 def single_root_cause_only(workspace: Path) -> dict:
-    """第十节改版：放行已确证的多根因，只拦截未确证猜测与候选原因列表措辞。"""
+    """第十节改版：放行已确证的多根因，只拦截未确证猜测与候选原因列表措辞。
+    v1.6.1:「潜在根因」小标题下的块里允许「可能是 / 疑似」,最多 3 条;块外照旧拦,候选列表措辞哪里都拦。"""
     return _check_no_unconfirmed_candidates()
 
 
-@criterion(shared=True, description="不出现未确证的原因或候选原因列表(放行已确证多根因)")
+@criterion(shared=True, description="不出现未确证猜测或候选列表(放行已确证多根因与≤3个潜在根因)")
 def no_unconfirmed_candidates(workspace: Path) -> dict:
     return _check_no_unconfirmed_candidates()
 
@@ -769,11 +765,15 @@ def finalize(reward_path: str = "/logs/verifier/reward.json") -> dict:
       quality  tests/quality/ 下的程序化软检查 + LLM 评委,0~1。
 
     reward = gates 全过 ? quality : 0。Harbor 读 reward.json 的 reward 作为主分;gates / quality 原样保留。
+    程序检查「不是兜底句」(gsdb_fallback):最终回答(同目录 answer.md)是插件代交的兜底句时 quality 记 0,
+    原值留在 quality_raw,并标 fallback_answer: true。
     """
     path = Path(reward_path)
-    scores = json.loads(path.read_text(encoding="utf-8"))
+    answer_md = path.with_name("answer.md")
+    answer = answer_md.read_text(encoding="utf-8") if answer_md.is_file() else ""
+    scores = _fallback["zero_quality"](json.loads(path.read_text(encoding="utf-8")), answer)
     gates = float(scores.get("gates", 1.0))
     quality = float(scores.get("quality", 0.0))
-    scores["reward"] = round(quality if gates >= 1.0 else 0.0, 4)
+    scores = {**scores, "reward": round(quality if gates >= 1.0 else 0.0, 4)}
     path.write_text(json.dumps(scores, ensure_ascii=False, indent=2), encoding="utf-8")
     return scores

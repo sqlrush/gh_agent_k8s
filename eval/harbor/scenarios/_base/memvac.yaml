@@ -1,0 +1,63 @@
+# 统一环境 · 内存与清理家族(memanalyze / vacuum)的默认数据(叠在 _base/world.yaml 之后;各题 world.yaml 再叠上来)。
+# 各键的写法与含义见 agent/grmp_middleware/grmp_mock/replay/model/memvac_cfg.py 的模块说明。
+# 只放生产库「本来就有、剧本没提」的常规事实,不放任何剧情。
+
+# _base/world.yaml 与 env.yaml 的 params 没写到、这两个家族要读的参数(取 openGauss 默认值;冻结参数照剧本 05-VAC)
+params:
+  autovacuum_freeze_max_age: "4000000000"
+  vacuum_freeze_min_age: "2000000000"
+  vacuum_freeze_table_age: "4000000000"
+  autovacuum_mode: mix
+  autovacuum_io_limits: "-1"
+  vacuum_cost_delay: "0"
+  vacuum_cost_page_dirty: "20"
+  vacuum_cost_page_hit: "1"
+  vacuum_cost_page_miss: "10"
+  memory_tracking_mode: none
+  resource_track_level: query
+  resource_track_cost: "100000"
+  query_max_mem: "0"
+  query_mem: "0"
+
+# gs_total_memory_detail / memory_node_detail 里 _base/world.yaml 的 memory 一节没写到的几行(两处同一本账,
+# 由 replay/model/memvac_mem.py 读):后端线程私有内存 412 MB(上限 2 GB)、列存几乎不用、UDF 预留 200 MB。(默认值待核实)
+memory:
+  max_backend_mb: 2048                # max_backend_memory
+  backend_used_mb: 412                # backend_used_memory
+  max_cstore_mb: 1024                 # max_cstore_memory(cstore_buffers 默认 1 GB)
+  cstore_used_mb: 37                  # cstore_used_memory
+  udf_reserved_mb: 200                # udf_reserved_memory(udf_memory_limit 默认 200 MB)
+
+memvac:
+  memory:
+    init_mb: [2.6, 4.1]                 # dbe_perf.session_memory.init_mem 的范围(MB)
+    night_peak_session_mb: 8600         # 动态内存峰值 = 共享上下文 120,000 + 8,600(夜间批量时会话内存合计最高的那次)
+    # 会话常驻内存的上下文拆分:[份额, 空闲比例, 父上下文, 形态];份额按剧本 MEM-5 的 471 个会话合计反推
+    contexts:
+      LocalSysCacheTopMemoryContext: [0.3016, 0.064, ThreadTopMemoryContext, one]
+      CachedPlan: [0.2594, 0.0586, SessionCacheMemoryContext, each]
+      StorageTopMemoryContext: [0.2119, 0.0477, ThreadTopMemoryContext, one]
+      CachedPlanSource: [0.1053, 0.0693, SessionCacheMemoryContext, each]
+      LocalSysCacheShareMemoryContext: [0.05, 0.31, LocalSysCacheTopMemoryContext, one]
+      ThreadTopMemoryContext: [0.025, 0.093, "", one]
+      TempSmallContextGroup: [0.0209, 0.08, ThreadTopMemoryContext, count]
+      LocalSysCacheMyDBMemoryContext: [0.012, 0.44, LocalSysCacheTopMemoryContext, one]
+      SessionCacheMemoryContext: [0.0075, 0.10, ThreadTopMemoryContext, one]
+      MessageContext: [0.004, 0.62, ThreadTopMemoryContext, one]
+      LOCALLOCK hash: [0.0024, 0.21, ThreadTopMemoryContext, one]
+  # 报表那条按机构汇总:每次一个哈希聚合(约 6 MB)和结果排序(约 2 MB),都在 work_mem 以内不下盘
+  sort_hash:
+    "2731198806": {sort_count: 1, sort_kb: 2048, sort_spill_kb: 0, hash_count: 1, hash_kb: 6144, hash_spill_kb: 0}
+  autovacuum:
+    speed_mb_s: 24                      # 清理读表约 24 MB/s(autovacuum_vacuum_cost_delay 20 ms、cost_limit 200)
+    from_stats: true                    # 用户表 stats.last_autovacuum 的每个时刻倒推一轮 worker
+    # 系统表上周期性的小清理:执行历史与 ASP 样本按保留期删旧数据、WDR 快照删过期快照后,autovacuum 跟着清
+    sweep:
+      - {table: pg_catalog.statement_history, db: postgres, period: 15m, duration: 9s, phase: 2m}
+      - {table: pg_catalog.gs_asp, db: postgres, period: 20m, duration: 5s, phase: 7m}
+      - {table: snapshot.snap_summary_statement, db: postgres, period: 1h, duration: 40s, phase: 4m}
+      - {table: pg_catalog.pg_statistic, db: coredb, period: 2h, duration: 3s, phase: 41m}
+  xid:
+    table_age_range: [380000000, 1650000000]    # 用户表 T 时刻的事务号年龄(都在 autovacuum_freeze_max_age 的 60% 以下)
+    catalog_age_range: [300000000, 420000000]   # 系统表
+    in_flight: [4, 40]

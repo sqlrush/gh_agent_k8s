@@ -1,0 +1,22 @@
+# syntax=docker/dockerfile:1.7
+# 评测用叠加镜像(只用于 Harbor 评测,不是发布物):gsdb-eval-runtime:<基础版本>(产品镜像 + 评测外壳)
+# + 工作区里与产品镜像有差异的诊断链路文件(技能、common/、scripts/registry/、AGENTS.md、opencode 插件)。
+# 构建上下文由 env/overlay_ws.py 生成(env/build.sh runtime-ws 调用):rootfs/ 按镜像路径摆好,只含有差异的文件;
+# /opt/eval/OVERLAY.txt 写明基于哪个镜像、叠了哪些文件、工作区 git 状态。只拷单个文件、不整目录覆盖,
+# 也不对整棵树 chown / chmod(那样会把整棵树复制进新层)。
+ARG BASE_IMAGE=gsdb-eval-runtime:v1.6.0
+FROM ${BASE_IMAGE}
+USER root
+# /opt/agent 下归 root、所有人只读(与产品镜像一致);/data/config/opencode 归 agent(与评测外壳一致)
+COPY --chown=root:root rootfs/opt/ /opt/
+COPY --chown=agent:agent rootfs/data/ /data/
+RUN if [ -s /opt/eval/overlay-deleted.txt ]; then xargs rm -f < /opt/eval/overlay-deleted.txt; fi \
+    && chmod 0644 /opt/eval/OVERLAY.txt /opt/eval/overlay-deleted.txt \
+    && test "$(ls -d /data/config/opencode/skills/gaussdb-* | wc -l)" = "21"
+USER agent
+ARG BASE_IMAGE
+ARG OVERLAY_TAG
+LABEL org.gsdb.eval.overlay="workspace" \
+      org.gsdb.eval.overlay-base="${BASE_IMAGE}" \
+      org.opencontainers.image.title="${OVERLAY_TAG}" \
+      org.opencontainers.image.description="Harbor 评测用叠加镜像:${BASE_IMAGE} + 工作区诊断链路差异文件(见 /opt/eval/OVERLAY.txt)"

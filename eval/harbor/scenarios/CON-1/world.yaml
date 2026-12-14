@@ -1,0 +1,76 @@
+# CON-1 基础 · 开盘连接冲顶(剧本 06-CON-连接.md)。题面钟点 T = 09:30:20:连接刚顶到普通账号上限 997 两秒,智能体此刻介入。
+# 改写:剧本是「昨天 9:30 冲顶、几分钟后自愈,今天 10:00 回头问」,这里压成正在发生 —— T-10m 起连接随集合竞价慢慢涨,
+# trade-svc 在 T-2m20s 开始滚动发版:新实例分 4 批(每批 3 个,间隔 40 秒)启动,一启动就把每实例 25 个连接建满;每批旧实例要等
+# 对应新实例就绪 4 分钟后才下线。T-20s 开盘:query-svc / order-svc 照常扩池到上限(200 / 160,每天如此,上一交易日峰值 716),
+# 旧实例接开盘流量扩到 300。需求约 1,015,超过普通账号能用的 997(max_connections 1000 − sysadmin_reserved_connections 3)。
+# T-2s 到顶,第 4 批新实例只建上 57 个,之后普通账号的新连接被拒(报错只在数据库运行日志和应用日志里,库外取不到)。
+# T 之后:T+2m10s / T+2m50s / T+3m30s / T+4m10s 旧实例按批下线,各释放 75 个,第一批下线时第 4 批新实例补齐 18 个:
+# 997 → 940 → 865 → 790 → 715,T+2m11s 起不再拒绝;之后开盘高峰的连接保持 715 不变(trade-svc 300 全是新实例)。
+# 数据库本身没有慢 SQL、没有锁堆积,负载和平时一样(业务 SQL、WDR、活跃会话样本都沿用统一环境)。
+question_clock: "09:30:20"
+
+# ---------------------------------------------------------------------------------------------------------------
+# 连接(客户端,普通账号;GRMP 采集用管理员账号另占 1 个,不在下面):
+#   T-10m 431 = trade-svc 181 + query-svc 112 + order-svc 84 + batch-svc 31 + report-svc 17 + monitor-agent 5 + ops-tool 1
+#   T-2m14s / T-1m34s / T-54s 新实例前 3 批各建满 75 个(trade-svc 181 → 406)
+#   T-20s – T-2s 开盘:旧实例 181 → 300,query-svc 140 → 200,order-svc 104 → 160,report-svc 17 → 18,第 4 批新实例 0 → 57
+#   T-2s 起 997 = trade-svc 582(旧 300 + 新 282)+ query-svc 200 + order-svc 160 + 其他 55
+#   T 之后 940 / 865 / 790 / 715(trade-svc 525 / 450 / 375 / 300)
+# 每个空闲连接约 3 MB(剧本:随连接多出约 1.7 GB)。
+apps:
+  trade-svc:
+    hosts: 12
+    mem_mb: 3
+    cohorts:
+      # 旧实例 12 个,按发版批次分 4 组(各 3 个实例,最小空闲 15 × 3 = 45;第一组多一个开盘前按需建的)
+      - {name: old1, count: [[T-20s, 46], [T-2s, 75], [T+2m10s, 75], [T+2m10s, 0]]}
+      - {name: old2, count: [[T-20s, 45], [T-2s, 75], [T+2m50s, 75], [T+2m50s, 0]]}
+      - {name: old3, count: [[T-20s, 45], [T-2s, 75], [T+3m30s, 75], [T+3m30s, 0]]}
+      - {name: old4, count: [[T-20s, 45], [T-2s, 75], [T+4m10s, 75], [T+4m10s, 0]]}
+      # 新实例:启动后约 6 秒连接池一次建满(3 个实例 × 25)
+      - {name: new1, count: [[T-2m20s, 0], [T-2m14s, 75]]}
+      - {name: new2, count: [[T-1m40s, 0], [T-1m34s, 75]]}
+      - {name: new3, count: [[T-1m, 0], [T-54s, 75]]}
+      - {name: new4, count: [[T-20s, 0], [T-2s, 57], [T+2m10s, 57], [T+2m11s, 75]]}
+  query-svc:
+    mem_mb: 3
+    # 集合竞价起请求渐多,开盘扩到上限 200
+    conns: [[T-10m, 112], [T-20s, 140], [T-2s, 200]]
+  order-svc:
+    mem_mb: 3
+    conns: [[T-10m, 84], [T-20s, 104], [T-2s, 160]]
+  batch-svc: {mem_mb: 3, conns: 30}            # 另 1 个是日间批量作业的固定连接(jobs),合计 31
+  report-svc:
+    mem_mb: 3
+    conns: [[T-20s, 17], [T-2s, 18]]
+  monitor-agent: {mem_mb: 3, conns: 5}
+  ops-tool: {mem_mb: 3, conns: 1}
+
+# ---------------------------------------------------------------------------------------------------------------
+# 平时的慢语句(噪声,每天同样):报表按机构汇总、报文按渠道统计、批量改持仓偶尔排在行锁后面,
+# 整个实例每小时约 48 条超过 1 秒(15 分钟约 12 条);发版、开盘都没有带来新的慢 SQL。
+sqls:
+  - id: 2731198806
+    slow: [{from: start, per_hour: 24, ms: [1000, 2600]}]
+  - id: 3561409928
+    slow: [{from: start, per_hour: 14, ms: [1000, 1800]}]
+  - id: 3896604175
+    slow: [{from: start, per_hour: 10, ms: [1000, 2200]}]
+  # 日间批量(噪声,每天 09:00 照常跑、约 5 分钟跑完):按产品汇总持仓,全表扫 trade.t_position
+  - id: 2468135790
+    text: "SELECT prod_code, count(*) AS pos_cnt, sum(qty) AS total_qty, sum(cost) AS total_cost FROM trade.t_position WHERE upd_time < trunc(sysdate) GROUP BY prod_code"
+    app: batch-svc
+    tables: {trade.t_position: {seq_scan: 1, tup_returned: 30000000}}
+    load: [{from: start, rate: 0, ms: 312000, cpu_ms: 118000, io_ms: 190000, blks_read: 3268000, blks_hit: 8800, rows: 4216, mem_mb: 64}]
+
+jobs:
+  - id: day_position_sum
+    pid: 140388215379712
+    app: batch-svc
+    client: 10.31.18.12
+    sql: 2468135790
+    first: D-14 09:00:05
+    every: 1d
+    durations: {min: 296, max: 331}
+    wait: {mix: {cpu: 0.38, DataFileRead: 0.62}}
+    mem_mb: 66

@@ -49,7 +49,8 @@ def main_containers() -> List[str]:
     names = []
     for line in out.splitlines():
         name, _, image = line.partition("\t")
-        if image.startswith("gsdb-eval-runtime:") and "-main-" in name:
+        # 巡检评测镜像(v1.7.0)同样看:容器里的 opencode run --attach 超限就停(opencode serve 不是 run,不动)
+        if image.startswith(("gsdb-eval-runtime:", "gsdb-eval-inspect:")) and "-main-" in name:
             names.append(name)
     return names
 

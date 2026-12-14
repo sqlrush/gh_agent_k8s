@@ -1,0 +1,546 @@
+# CHG-3 假象 · 上线只是巧合,统计信息在装载中途被收成了 0 行(剧本 10-CHG-变更.md)。题面钟点 T = 09:30。
+# 昨晚 22:00–22:06 ops-tool(ops_admin)上线,只在 22:03:10 新建了 trade.t_coupon_rule(含主键,功能开关未开,没有访问)。
+# 快照表 acct.t_acct_balance_snap(2031 万行、409,600 页,表级关闭自动清理)每晚 01:50:00 清空、01:50:04 起 batch-svc 一条
+# COPY 整表装载;平时约 9 分钟、01:59 前提交。昨晚上游第二个文件晚到,COPY 写完第一个文件(212,480 页)后在同一事务里等,
+# 02:08:31 才提交。库内定时作业 job_nightly_analyze(dba_job,每天 02:00)02:00:41 轮到快照表,装载未提交 → 统计记成 0 行、
+# 212,480 页。之后大范围读快照表的 B1(02:10:00–05:33:41)和三张报表 R1/R2/R3(08:00:02 / 08:05:01 / 08:10:03 起,到 T 还在跑)
+# 都按「快照表 1 行」改成嵌套循环,逐行用 idx_acct_txn_acct_date 探 t_acct_txn(随机读):磁盘 31% → 71%,
+# 业务 SQL 读盘排队变慢(平均约 4.7 → 6.2 ms,多出来的全是读盘时间;次数、CPU、读块数不变)。
+# 诱饵:22:00 的上线与 DDL 清单里唯一的新表;02:00 统计作业也收了其余 30 张表(都正常)。
+question_clock: "09:30:00"
+
+# 数据盘:B1 跑的那 3 个多小时约 41%,08:00 起三张报表依次开跑 47% → 60% → 71%(disk_util_pct 只作记录,没有脚本读它);
+# IO 等待同步上升(env.os_runtime 的 IOWAIT_TIME 增速加快)。CPU 按负载推算。
+host:
+  disk_util_pct: {step: [[D-9 00:00:00, 31], [D0 02:10:00, 41], [D0 05:33:41, 31], [D0 08:00:02, 47], [D0 08:05:01, 60],
+                         [D0 08:10:03, 71]]}
+  iowait_pct: {step: [[D-9 00:00:00, 1.8], [D0 02:10:00, 2.6], [D0 05:33:41, 1.8], [D0 08:00:02, 2.9], [D0 08:05:01, 3.8],
+                      [D0 08:10:03, 4.6]]}
+
+tables:
+  # 日终余额快照:只存上一日;每晚清空后整表装载。表级关闭自动清理(批量组为避免装载时被打扰而设),所以装载提交后没人再收统计。
+  # 行数在装载事务提交那一刻才变(之前的行对别的会话、对 ANALYZE 都不可见);本体页数边写边涨。
+  # 统计信息:每天 02:00 统计作业收一次(手工类 last_analyze),reltuples / relpages 取收集那一刻 —— 今天是 0 行、212,480 页。
+  - name: acct.t_acct_balance_snap
+    columns: [[acct_no, varchar(32)], [bal_date, date], [balance, "numeric(18,2)"], [prev_balance, "numeric(18,2)"],
+              [org_no, varchar(12)], [prod_code, varchar(16)]]
+    indexes:
+      - {name: pk_acct_balance_snap, cols: [acct_no], primary: true, size_gb: 0.68}
+    created: D-412 16:05:33
+    creator: batch_user
+    reloptions: {autovacuum_enabled: "false"}
+    rows: {step: [[D-9 12:00:00, 20271840], [D-8 01:50:00, 0], [D-8 01:59:09, 20271840], [D-7 01:50:00, 0],
+                  [D-7 01:59:14, 20276512], [D-6 01:50:00, 0], [D-6 01:59:11, 20281395], [D-5 01:50:00, 0],
+                  [D-5 01:59:16, 20285907], [D-4 01:50:00, 0], [D-4 01:59:10, 20290654], [D-3 01:50:00, 0],
+                  [D-3 01:59:13, 20295216], [D-2 01:50:00, 0], [D-2 01:59:08, 20300477], [D-1 01:50:00, 0],
+                  [D-1 01:59:12, 20305128], [D0 01:50:00, 0], [D0 02:08:31, 20310000]]}
+    heap_gb: [[D-9 12:00:00, 3.119125], [D-8 01:49:59, 3.119125], [D-8 01:50:00, 0], [D-8 01:50:04, 0],
+              [D-8 01:59:09, 3.119125], [D-7 01:49:59, 3.119125], [D-7 01:50:00, 0], [D-7 01:50:04, 0],
+              [D-7 01:59:14, 3.11985], [D-6 01:49:59, 3.11985], [D-6 01:50:00, 0], [D-6 01:50:04, 0],
+              [D-6 01:59:11, 3.120598], [D-5 01:49:59, 3.120598], [D-5 01:50:00, 0], [D-5 01:50:04, 0],
+              [D-5 01:59:16, 3.121292], [D-4 01:49:59, 3.121292], [D-4 01:50:00, 0], [D-4 01:50:04, 0],
+              [D-4 01:59:10, 3.122025], [D-3 01:49:59, 3.122025], [D-3 01:50:00, 0], [D-3 01:50:04, 0],
+              [D-3 01:59:13, 3.122726], [D-2 01:49:59, 3.122726], [D-2 01:50:00, 0], [D-2 01:50:04, 0],
+              [D-2 01:59:08, 3.123535], [D-1 01:49:59, 3.123535], [D-1 01:50:00, 0], [D-1 01:50:04, 0],
+              [D-1 01:59:12, 3.124252], [D0 01:49:59, 3.124252], [D0 01:50:00, 0], [D0 01:50:04, 0],
+              [D0 01:54:49, 1.621094], [D0 02:04:07, 1.621094], [D0 02:08:31, 3.125]]
+    stats: {last_analyze: [D-8 02:00:39, D-7 02:00:40, D-6 02:00:38, D-5 02:00:41, D-4 02:00:39, D-3 02:00:40,
+                            D-2 02:00:38, D-1 02:00:40, D0 02:00:41], n_dead_tup: 0}
+    # 只存一天:bal_date 只有一个值(按 $1 等值过滤时选择率 1)
+    column_stats:
+      acct_no: {n_distinct: -1}
+      bal_date: {n_distinct: 1, histogram_bounds: "", correlation: 1}
+      org_no: {n_distinct: 1860}
+      prod_code: {n_distinct: 1260}
+  # 交易流水:6 亿行、本体 260 GB(统一环境)。两条列相同、顺序相反的索引各约 21.4 / 21.6 GB;另有流水号索引。
+  # 每天约 300 万笔,txn_date 保留约 200 天、几乎按日期顺序写入。
+  - name: acct.t_acct_txn
+    columns+: [[txn_no, varchar(32)], [dc_flag, char(1)]]
+    indexes:
+      - {name: pk_t_acct_txn, size_gb: 12.9}
+      - {name: idx_acct_txn_acct_date, size_gb: 21.4, created: D-412 10:21:07}
+      - {name: idx_acct_txn_date_acct, cols: [txn_date, acct_no], size_gb: 21.6, created: D-412 10:33:52}
+      - {name: idx_acct_txn_no, cols: [txn_no], size_gb: 15.8, created: D-412 10:45:16}
+    column_stats:
+      txn_date: {span_days: 200, n_distinct: 200, correlation: 0.99}
+      dc_flag: {n_distinct: 2, most_common_vals: "{D,C}", most_common_freqs: "{.52,.48}"}
+  # 昨晚上线新建的功能表(功能开关未开,没有任何访问)
+  - name: trade.t_coupon_rule
+    rows: 0
+    heap_bytes: 0
+    columns: [[rule_id, bigint], [coupon_type, varchar(16)], [rule_expr, varchar(512)], [valid_from, date], [valid_to, date],
+              [status, char(1)], [create_time, timestamp]]
+    indexes:
+      - {name: pk_t_coupon_rule, cols: [rule_id], primary: true, size_bytes: 8192}
+    created: D-1 22:03:10
+    creator: ops_admin
+    stats: {n_dead_ratio: 0.0}
+  # 统计作业清单里的其余 30 张表(与 CHG-5 同一清单、同一时刻):昨晚 02:00:01–02:14:27 依次 ANALYZE,统计都正常。
+  # 统一环境没有的 22 张只给行数、本体与主键(没有列,长尾负载不碰它们)。
+  - name: acct.t_branch
+    rows: 1187
+    heap_gb: 0.0003
+    columns: [[branch_no, varchar(12)], [branch_name, varchar(64)], [org_no, varchar(12)], [status, char(1)]]
+    indexes: [{name: pk_t_branch, cols: [branch_no], primary: true, size_gb: 0.0001}]
+    created: D-300 10:00:00
+    stats: {last_analyze: [D-1 02:00:00, D0 02:00:01], n_dead_ratio: 0.001}
+  - name: acct.t_org_info
+    rows: 1860
+    heap_gb: 0.0006
+    columns: [[org_no, varchar(12)], [org_name, varchar(64)], [parent_org, varchar(12)], [org_level, smallint]]
+    indexes: [{name: pk_t_org_info, cols: [org_no], primary: true, size_gb: 0.0001}]
+    created: D-307 10:13:29
+    stats: {last_analyze: [D-1 02:00:00, D0 02:00:02], n_dead_ratio: 0.001}
+  - name: acct.t_product
+    stats: {last_analyze: [D-1 02:00:01, D0 02:00:04]}
+  - name: acct.t_fee_rate
+    rows: 2640
+    heap_gb: 0.0005
+    columns: [[rate_id, bigint], [fee_code, varchar(16)], [prod_code, varchar(16)], [rate, "numeric(10,6)"], [eff_date, date]]
+    indexes: [{name: pk_t_fee_rate, cols: [rate_id], primary: true, size_gb: 0.0001}]
+    created: D-321 10:39:27
+    stats: {last_analyze: [D-1 02:00:01, D0 02:00:05], n_dead_ratio: 0.001}
+  - name: acct.t_acct_limit
+    stats: {last_analyze: [D-1 02:00:14, D0 02:00:19]}
+  - name: acct.t_acct_freeze
+    rows: 1350000
+    heap_gb: 0.21
+    columns: [[freeze_id, bigint], [acct_no, varchar(32)], [frz_amt, "numeric(18,2)"], [frz_type, char(2)], [frz_time, timestamp], [status, char(1)]]
+    indexes: [{name: pk_t_acct_freeze, cols: [freeze_id], primary: true, size_gb: 0.0503}]
+    created: D-342 10:18:54
+    stats: {last_analyze: [D-1 02:00:50, D0 02:00:52], n_dead_ratio: 0.001}
+  - name: acct.t_card
+    rows: 26400000
+    heap_gb: 4.2
+    columns: [[card_no, varchar(19)], [acct_no, varchar(32)], [cust_no, varchar(32)], [card_type, char(2)], [status, char(1)], [open_date, date]]
+    indexes: [{name: pk_t_card, cols: [card_no], primary: true, size_gb: 0.9835}]
+    created: D-349 10:31:23
+    stats: {last_analyze: [D-1 02:01:13, D0 02:01:16], n_dead_ratio: 0.001}
+  - name: acct.t_card_bind
+    rows: 31800000
+    heap_gb: 3.6
+    columns: [[bind_id, bigint], [card_no, varchar(19)], [channel, varchar(16)], [bind_time, timestamp], [status, char(1)]]
+    indexes: [{name: pk_t_card_bind, cols: [bind_id], primary: true, size_gb: 1.1846}]
+    created: D-356 10:44:52
+    stats: {last_analyze: [D-1 02:01:25, D0 02:01:29], n_dead_ratio: 0.001}
+  - name: trade.t_merchant
+    rows: 486000
+    heap_gb: 0.18
+    columns: [[mch_no, varchar(20)], [mch_name, varchar(128)], [mcc, char(4)], [org_no, varchar(12)], [status, char(1)]]
+    indexes: [{name: pk_t_merchant, cols: [mch_no], primary: true, size_gb: 0.0181}]
+    created: D-363 10:57:21
+    stats: {last_analyze: [D-1 02:01:33, D0 02:01:38], n_dead_ratio: 0.001}
+  - name: trade.t_pay_channel
+    rows: 64
+    heap_gb: 0.00002
+    columns: [[channel_id, integer], [channel_name, varchar(64)], [status, char(1)]]
+    indexes: [{name: pk_t_pay_channel, cols: [channel_id], primary: true, size_gb: 0.0001}]
+    created: D-370 10:10:50
+    stats: {last_analyze: [D-1 02:01:39, D0 02:01:40], n_dead_ratio: 0.001}
+  - name: trade.t_order_item
+    rows: 410000000
+    heap_gb: 72.4
+    columns: [[item_id, bigint], [order_id, bigint], [prod_code, varchar(16)], [qty, "numeric(20,4)"], [amount, "numeric(18,2)"]]
+    indexes: [{name: pk_t_order_item, cols: [item_id], primary: true, size_gb: 15.2737}]
+    created: D-377 10:23:19
+    stats: {last_analyze: [D-1 02:02:29, D0 02:02:31], n_dead_ratio: 0.001}
+  - name: trade.t_order
+    stats: {last_analyze: [D-1 02:03:08, D0 02:03:11]}
+  - name: trade.t_refund
+    rows: 8600000
+    heap_gb: 2.4
+    columns: [[refund_id, bigint], [order_id, bigint], [amount, "numeric(18,2)"], [status, char(1)], [refund_time, timestamp]]
+    indexes: [{name: pk_t_refund, cols: [refund_id], primary: true, size_gb: 0.3204}]
+    created: D-391 10:49:17
+    stats: {last_analyze: [D-1 02:03:25, D0 02:03:29], n_dead_ratio: 0.001}
+  - name: trade.t_settle_detail
+    rows: 156000000
+    heap_gb: 23.6
+    columns: [[detail_id, bigint], [batch_no, varchar(20)], [mch_no, varchar(20)], [amount, "numeric(18,2)"], [settle_date, date]]
+    indexes: [{name: pk_t_settle_detail, cols: [detail_id], primary: true, size_gb: 5.8115}]
+    created: D-398 10:02:46
+    stats: {last_analyze: [D-1 02:03:57, D0 02:04:02], n_dead_ratio: 0.001}
+  - name: trade.t_position
+    stats: {last_analyze: [D-1 02:04:36, D0 02:04:37]}
+  - name: acct.t_account
+    stats: {last_analyze: [D-1 02:05:28, D0 02:05:30]}
+  - name: acct.t_acct_txn
+    stats: {last_analyze: [D-1 02:06:45, D0 02:06:48]}
+  - name: acct.t_txn_reversal
+    rows: 18000000
+    heap_gb: 2.9
+    columns: [[rev_no, varchar(32)], [acct_no, varchar(32)], [txn_date, date], [txn_no, varchar(32)], [amount, "numeric(18,2)"], [status, char(1)], [reg_time, timestamp]]
+    indexes: [{name: pk_t_txn_reversal, cols: [rev_no], primary: true, size_gb: 0.6706}]
+    created: D-426 10:54:42
+    stats: {last_analyze: [D-1 02:06:53, D0 02:06:57], n_dead_ratio: 0.001}
+  - name: trade.t_transfer
+    stats: {last_analyze: [D-1 02:09:42, D0 02:09:47]}
+  - name: trade.t_clear_batch
+    rows: 52000
+    heap_gb: 0.02
+    columns: [[batch_no, varchar(20)], [clear_date, date], [status, char(1)], [total_amt, "numeric(20,2)"]]
+    indexes: [{name: pk_t_clear_batch, cols: [batch_no], primary: true, size_gb: 0.0019}]
+    created: D-440 10:20:40
+    stats: {last_analyze: [D-1 02:09:54, D0 02:09:55], n_dead_ratio: 0.001}
+  - name: rpt.t_report_day
+    rows: 94000000
+    heap_gb: 9.8
+    columns: [[rpt_id, bigint], [rpt_date, date], [org_no, varchar(12)], [item_code, varchar(16)], [amount, "numeric(20,2)"]]
+    indexes: [{name: pk_t_report_day, cols: [rpt_id], primary: true, size_gb: 3.5018}]
+    created: D-447 10:33:09
+    stats: {last_analyze: [D-1 02:10:19, D0 02:10:21], n_dead_ratio: 0.001}
+  - name: rpt.t_report_month
+    stats: {last_analyze: [D-1 02:11:01, D0 02:11:04]}
+  - name: acct.t_fee_detail
+    rows: 132000000
+    heap_gb: 16.3
+    columns: [[fee_id, bigint], [acct_no, varchar(32)], [fee_code, varchar(16)], [amount, "numeric(18,2)"], [fee_date, date]]
+    indexes: [{name: pk_t_fee_detail, cols: [fee_id], primary: true, size_gb: 4.9174}]
+    created: D-461 10:59:07
+    stats: {last_analyze: [D-1 02:11:34, D0 02:11:38], n_dead_ratio: 0.001}
+  - name: acct.t_acct_interest
+    rows: 61000000
+    heap_gb: 7.4
+    columns: [[int_id, bigint], [acct_no, varchar(32)], [int_date, date], [rate, "numeric(10,6)"], [interest, "numeric(18,2)"]]
+    indexes: [{name: pk_t_acct_interest, cols: [int_id], primary: true, size_gb: 2.2724}]
+    created: D-468 10:12:36
+    stats: {last_analyze: [D-1 02:12:05, D0 02:12:10], n_dead_ratio: 0.001}
+  - name: trade.t_order_log
+    rows: 240000000
+    heap_gb: 38.5
+    columns: [[log_id, bigint], [order_id, bigint], [status, varchar(8)], [log_time, timestamp], [operator, varchar(32)]]
+    indexes: [{name: pk_t_order_log, cols: [log_id], primary: true, size_gb: 8.9407}]
+    created: D-475 10:25:05
+    stats: {last_analyze: [D-1 02:12:57, D0 02:12:58], n_dead_ratio: 0.001}
+  - name: acct.t_cust_risk
+    rows: 18000000
+    heap_gb: 2.2
+    columns: [[cust_no, varchar(32)], [risk_level, char(1)], [score, smallint], [eval_date, date]]
+    indexes: [{name: pk_t_cust_risk, cols: [cust_no], primary: true, size_gb: 0.6706}]
+    created: D-482 10:38:34
+    stats: {last_analyze: [D-1 02:13:22, D0 02:13:24], n_dead_ratio: 0.001}
+  - name: ops.t_batch_ctl
+    rows: 41000
+    heap_gb: 0.01
+    columns: [[batch_id, bigint], [batch_name, varchar(64)], [biz_date, date], [status, char(1)], [start_time, timestamp], [end_time, timestamp]]
+    indexes: [{name: pk_t_batch_ctl, cols: [batch_id], primary: true, size_gb: 0.0015}]
+    created: D-489 10:51:03
+    stats: {last_analyze: [D-1 02:13:23, D0 02:13:26], n_dead_ratio: 0.001}
+  - name: ops.t_job_log
+    rows: 2600000
+    heap_gb: 0.6
+    columns: [[log_id, bigint], [job_name, varchar(64)], [start_time, timestamp], [end_time, timestamp], [status, char(1)]]
+    indexes: [{name: pk_t_job_log, cols: [log_id], primary: true, size_gb: 0.0969}]
+    created: D-496 10:04:32
+    stats: {last_analyze: [D-1 02:13:45, D0 02:13:49], n_dead_ratio: 0.001}
+  - name: acct.t_sign_contract
+    rows: 9400000
+    heap_gb: 3.3
+    columns: [[contract_no, varchar(32)], [cust_no, varchar(32)], [prod_code, varchar(16)], [sign_date, date], [status, char(1)]]
+    indexes: [{name: pk_t_sign_contract, cols: [contract_no], primary: true, size_gb: 0.3502}]
+    created: D-503 10:17:01
+    stats: {last_analyze: [D-1 02:14:00, D0 02:14:05], n_dead_ratio: 0.001}
+  - name: trade.t_recon_diff
+    rows: 120000
+    heap_gb: 0.04
+    columns: [[diff_id, bigint], [recon_date, date], [ref_no, varchar(40)], [diff_amt, "numeric(18,2)"], [status, char(1)]]
+    indexes: [{name: pk_t_recon_diff, cols: [diff_id], primary: true, size_gb: 0.0045}]
+    created: D-510 10:30:30
+    stats: {last_analyze: [D-1 02:14:26, D0 02:14:27], n_dead_ratio: 0.001}
+
+# 长尾不碰快照表(它的读写由点名的 SQL 与作业精确给出)和没有访问的新表;08:00 起数据盘排队,读盘时间随之拉长
+tail:
+  exclude_tables: [acct.t_acct_balance_snap, trade.t_coupon_rule]
+  shifts:
+    - {from: D0 08:00:02, scale: {io_ms: 3.2}}
+    - {from: D0 08:05:01, scale: {io_ms: 4.85}}
+    - {from: D0 08:10:03, scale: {io_ms: 6.5}}
+
+sqls:
+  # 联机按账号单行查快照(query-svc):估算 1 行、实际 1 行,计划不受影响;08:00 起只是读盘排队略慢
+  - id: 3305281147
+    text: "SELECT acct_no, bal_date, balance, prev_balance FROM acct.t_acct_balance_snap WHERE acct_no = $1"
+    app: query-svc
+    tables: {acct.t_acct_balance_snap: {idx_scan: 1, tup_fetched: 1}}
+    load:
+      - {from: start, rate: 36, ms: 0.66, cpu_ms: 0.38, io_ms: 0.06, lwlock_ms: 0.07, net_ms: 0.09, blks_read: 0.09, blks_hit: 3.9, rows: 1}
+      - {from: D0 08:00:02, ms: 0.792, io_ms: 0.192}
+      - {from: D0 08:05:01, ms: 0.891, io_ms: 0.291}
+      - {from: D0 08:10:03, ms: 0.99, io_ms: 0.39}
+  # 快照装载:一条 COPY 读两个余额文件(批量工具把两个文件接成一个输入流;文件没到时 COPY 停在等客户端数据),整条在一个事务里
+  - id: 1754620983
+    text: "COPY acct.t_acct_balance_snap (acct_no, bal_date, balance, prev_balance, org_no, prod_code) FROM STDIN"
+    app: batch-svc
+    kind: insert
+    diurnal: false
+    tables: {acct.t_acct_balance_snap: {tup_inserted: 20310000}}
+    load: [{from: start, rate: 0, ms: 548000, cpu_ms: 394000, wal_ms: 153000, blks_hit: 61400000, rows: 20310000, wal_bytes: 4085000000}]
+  # B1:日终对账(快照与当日交易汇总比对)。平时快照表全表扫描、t_acct_txn 走 idx_acct_txn_date_acct 取当天约 300 万行、哈希连接,
+  # 约 6 分钟;今天 02:00:41 起快照表统计是 0 行,改成嵌套循环逐行探 t_acct_txn(2031 万次随机探测),3 时 23 分 41 秒
+  - id: 2650017734
+    text: "SELECT s.acct_no, s.balance, s.prev_balance, COALESCE(sum(CASE WHEN t.dc_flag = 'C' THEN t.amount ELSE -t.amount END), 0) AS txn_net FROM acct.t_acct_balance_snap s LEFT JOIN acct.t_acct_txn t ON t.acct_no = s.acct_no AND t.txn_date = s.bal_date WHERE s.bal_date = $1 GROUP BY s.acct_no, s.balance, s.prev_balance HAVING s.balance - s.prev_balance <> COALESCE(sum(CASE WHEN t.dc_flag = 'C' THEN t.amount ELSE -t.amount END), 0)"
+    app: batch-svc
+    kind: select
+    diurnal: false
+    tables: {acct.t_acct_balance_snap: {seq_scan: 1, tup_returned: 20310000}, acct.t_acct_txn: {idx_scan: 1, tup_fetched: 3000000}}
+    load:
+      - {from: start, rate: 0, ms: 358000, cpu_ms: 43000, io_ms: 315000, blks_read: 452000, blks_hit: 161000, rows: 0, mem_mb: 1460}
+      - {from: D0 02:00:41, ms: 12221000, cpu_ms: 1466500, io_ms: 10754500, blks_read: 20640000, blks_hit: 61450000, mem_mb: 96}
+  # R1 / R2 / R3:report-svc 的全行余额日报、机构余额分布、产品余额分布,每天 08:00 / 08:05 / 08:10 开始,平时 6–8 分钟;
+  # 今天同样按「快照表 1 行」走嵌套循环,到 T 还在跑(计划在语句开始时就定了)
+  - id: 1187302245
+    text: "SELECT s.org_no, sum(s.balance), sum(t.amount) FROM acct.t_acct_balance_snap s LEFT JOIN acct.t_acct_txn t ON t.acct_no = s.acct_no AND t.txn_date = s.bal_date WHERE s.bal_date = $1 GROUP BY s.org_no"
+    app: report-svc
+    kind: select
+    diurnal: false
+    tables: {acct.t_acct_balance_snap: {seq_scan: 1, tup_returned: 20310000}, acct.t_acct_txn: {idx_scan: 1, tup_fetched: 3000000}}
+    load:
+      - {from: start, rate: 0, ms: 423000, cpu_ms: 67700, io_ms: 355300, blks_read: 446000, blks_hit: 168000, rows: 1860, mem_mb: 980}
+      - {from: D0 02:00:41, ms: 8938000, cpu_ms: 1430000, io_ms: 7508000, blks_read: 12160000, blks_hit: 69730000, mem_mb: 4}
+  - id: 3920574168
+    text: "SELECT s.org_no, width_bucket(s.balance, 0, 1000000, 20) AS bal_band, count(DISTINCT s.acct_no) AS acct_cnt, count(t.txn_id) AS txn_cnt, sum(t.amount) AS txn_amt FROM acct.t_acct_balance_snap s LEFT JOIN acct.t_acct_txn t ON t.acct_no = s.acct_no AND t.txn_date = s.bal_date WHERE s.bal_date = $1 GROUP BY s.org_no, width_bucket(s.balance, 0, 1000000, 20)"
+    app: report-svc
+    kind: select
+    diurnal: false
+    tables: {acct.t_acct_balance_snap: {seq_scan: 1, tup_returned: 20310000}, acct.t_acct_txn: {idx_scan: 1, tup_fetched: 3000000}}
+    load:
+      - {from: start, rate: 0, ms: 456000, cpu_ms: 73000, io_ms: 383000, blks_read: 447000, blks_hit: 171000, rows: 21873, mem_mb: 1210,
+         sort_count: 1, sort_spill: 1185000}
+      - {from: D0 02:00:41, ms: 9248000, cpu_ms: 1480000, io_ms: 7768000, blks_read: 12380000, blks_hit: 69510000, mem_mb: 64}
+  - id: 2201648456
+    text: "SELECT s.prod_code, count(DISTINCT s.acct_no) AS acct_cnt, count(t.txn_id) AS txn_cnt, sum(t.amount) AS txn_amt FROM acct.t_acct_balance_snap s LEFT JOIN acct.t_acct_txn t ON t.acct_no = s.acct_no AND t.txn_date = s.bal_date WHERE s.bal_date = $1 GROUP BY s.prod_code"
+    app: report-svc
+    kind: select
+    diurnal: false
+    tables: {acct.t_acct_balance_snap: {seq_scan: 1, tup_returned: 20310000}, acct.t_acct_txn: {idx_scan: 1, tup_fetched: 3000000}}
+    load:
+      - {from: start, rate: 0, ms: 386000, cpu_ms: 61800, io_ms: 324200, blks_read: 446000, blks_hit: 169000, rows: 1260, mem_mb: 1130,
+         sort_count: 1, sort_spill: 1040000}
+      - {from: D0 02:00:41, ms: 9321000, cpu_ms: 1491000, io_ms: 7830000, blks_read: 12410000, blks_hit: 69480000, mem_mb: 64}
+  # 08:00 起数据盘排队:其余业务 SQL 的读盘时间随之拉长(单次耗时只多出读盘那一项)
+  - id: 2240718853
+    load+: [{from: D0 08:00:02, ms: 1.356, io_ms: 0.096}, {from: D0 08:05:01, ms: 1.4055, io_ms: 0.1455}, {from: D0 08:10:03, ms: 1.455, io_ms: 0.195}]
+  - id: 3418865390
+    load+: [{from: D0 08:00:02, ms: 0.594, io_ms: 0.064}, {from: D0 08:05:01, ms: 0.627, io_ms: 0.097}, {from: D0 08:10:03, ms: 0.66, io_ms: 0.13}]
+  - id: 1609357548
+    load+: [{from: D0 08:00:02, ms: 1.09, io_ms: 0.16}, {from: D0 08:05:01, ms: 1.1725, io_ms: 0.2425}, {from: D0 08:10:03, ms: 1.255, io_ms: 0.325}]
+  - id: 2875190024
+    load+: [{from: D0 08:00:02, ms: 0.564, io_ms: 0.064}, {from: D0 08:05:01, ms: 0.597, io_ms: 0.097}, {from: D0 08:10:03, ms: 0.63, io_ms: 0.13}]
+  - id: 1736620984
+    load+: [{from: D0 08:00:02, ms: 7.076, io_ms: 1.856}, {from: D0 08:05:01, ms: 8.033, io_ms: 2.813}, {from: D0 08:10:03, ms: 8.99, io_ms: 3.77}]
+  - id: 2953318470
+    load+: [{from: D0 08:00:02, ms: 1.9264, io_ms: 0.0384}, {from: D0 08:05:01, ms: 1.9462, io_ms: 0.0582}, {from: D0 08:10:03, ms: 1.966, io_ms: 0.078}]
+  - id: 2045893311
+    load+: [{from: D0 08:00:02, ms: 1.5186, io_ms: 0.0416}, {from: D0 08:05:01, ms: 1.54, io_ms: 0.063}, {from: D0 08:10:03, ms: 1.5615, io_ms: 0.0845}]
+  - id: 3127704588
+    load+: [{from: D0 08:00:02, ms: 1.138, io_ms: 0.128}, {from: D0 08:05:01, ms: 1.204, io_ms: 0.194}, {from: D0 08:10:03, ms: 1.27, io_ms: 0.26}]
+  - id: 2603915772
+    load+: [{from: D0 08:00:02, ms: 1.96, io_ms: 0.32}, {from: D0 08:05:01, ms: 2.125, io_ms: 0.485}, {from: D0 08:10:03, ms: 2.29, io_ms: 0.65}]
+  - id: 3780251196
+    load+: [{from: D0 08:00:02, ms: 9.546, io_ms: 2.176}, {from: D0 08:05:01, ms: 10.668, io_ms: 3.298}, {from: D0 08:10:03, ms: 11.79, io_ms: 4.42}]
+  - id: 1188430657
+    load+: [{from: D0 08:00:02, ms: 2.108, io_ms: 0.448}, {from: D0 08:05:01, ms: 2.339, io_ms: 0.679}, {from: D0 08:10:03, ms: 2.57, io_ms: 0.91}]
+  - id: 2459017823
+    load+: [{from: D0 08:00:02, ms: 2.254, io_ms: 0.224}, {from: D0 08:05:01, ms: 2.3695, io_ms: 0.3395}, {from: D0 08:10:03, ms: 2.485, io_ms: 0.455}]
+  - id: 3561409928
+    load+: [{from: D0 08:00:02, ms: 79.346, io_ms: 34.176}, {from: D0 08:05:01, ms: 96.968, io_ms: 51.798}, {from: D0 08:10:03, ms: 114.59, io_ms: 69.42}]
+  - id: 1497562210
+    load+: [{from: D0 08:00:02, ms: 0.332, io_ms: 0.032}, {from: D0 08:05:01, ms: 0.3485, io_ms: 0.0485}, {from: D0 08:10:03, ms: 0.365, io_ms: 0.065}]
+  - id: 3896604175
+    load+: [{from: D0 08:00:02, ms: 13.47, io_ms: 4.32}, {from: D0 08:05:01, ms: 15.6975, io_ms: 6.5475}, {from: D0 08:10:03, ms: 17.925, io_ms: 8.775}]
+  - id: 2731198806
+    load+: [{from: D0 08:00:02, ms: 339.518, io_ms: 173.088}, {from: D0 08:05:01, ms: 428.7665, io_ms: 262.3365}, {from: D0 08:10:03, ms: 518.015, io_ms: 351.585}]
+
+# 夜间批量与早间报表:固定连接,每天一次(实例 D-9 03:18 重启后连上)。今天的那一次走嵌套循环,时长见 durations 最后一项。
+jobs:
+  - id: snap_load
+    pid: 140227615346432
+    app: batch-svc
+    client: 10.31.18.7
+    sql: 1754620983
+    backend_start: D-9 03:21:37
+    first: D-8 01:50:04
+    every: 1d
+    until: T+1d
+    durations: [545, 550, 547, 552, 546, 549, 544, 548, 1107]
+    wait: {mix: {cpu: 0.72, WALWrite: 0.28}}
+  - id: b1_recon
+    pid: 140227648966400
+    app: batch-svc
+    client: 10.31.18.6
+    sql: 2650017734
+    backend_start: D-9 03:21:52
+    first: D-8 02:10:00
+    every: 1d
+    until: T+1d
+    durations: [352, 361, 349, 366, 357, 363, 351, 358, 12221]
+    wait: {mix: {cpu: 0.12, DataFileRead: 0.88}}
+  - id: r1_daily
+    pid: 140227716114176
+    app: report-svc
+    client: 10.31.21.3
+    sql: 1187302245
+    backend_start: D-9 03:25:14
+    first: D-9 08:00:02
+    every: 1d
+    until: T+1d
+    durations: [418, 402, 436, 409, 447, 421, 405, 433, 426, 8938]
+    wait: {mix: {cpu: 0.16, DataFileRead: 0.84}}
+  - id: r2_org_band
+    pid: 140227750209280
+    app: report-svc
+    client: 10.31.21.3
+    sql: 3920574168
+    backend_start: D-9 03:25:16
+    first: D-9 08:05:01
+    every: 1d
+    until: T+1d
+    durations: [455, 441, 468, 437, 472, 449, 446, 461, 452, 9248]
+    wait: {mix: {cpu: 0.16, DataFileRead: 0.84}}
+  - id: r3_prod
+    pid: 140227783833344
+    app: report-svc
+    client: 10.31.21.3
+    sql: 2201648456
+    backend_start: D-9 03:25:19
+    first: D-9 08:10:03
+    every: 1d
+    until: T+1d
+    durations: [384, 371, 402, 366, 395, 379, 388, 391, 376, 9321]
+    wait: {mix: {cpu: 0.16, DataFileRead: 0.84}}
+
+# 库内定时作业:每天 02:00 对 31 张表依次 ANALYZE(约 14–15 分钟)
+scheduled_jobs:
+  - name: job_nightly_analyze
+    id: 12731
+    user: dba_job
+    db: coredb
+    what: "call ops.p_nightly_analyze();"
+    clock: "02:00:00"
+    every: 1d
+    durations: {min: 852, max: 878}
+    runs:
+      - {start: D0 02:00:00, end: D0 02:14:27}
+    interval: "sysdate + 1"
+    since: D-212 15:40:12
+
+# 四条大范围读快照表的语句:快照表最近一次收集在今天 02:00:41 及以后(记成 0 行)就按「1 行」做计划 → 嵌套循环,
+# 内层逐行用 idx_acct_txn_acct_date 按 (acct_no, txn_date) 探 t_acct_txn;否则快照表全表扫描、t_acct_txn 走
+# idx_acct_txn_date_acct 取当天约 300 万行,哈希连接。代价按公式从表、索引、统计信息算。
+plans:
+  # B1 日终对账
+  - id: 2650017734
+    variants:
+      - name: nestloop_zero_stats
+        when: {analyzed_after: {acct.t_acct_balance_snap: D0 02:00:41}}
+        tree:
+          node: HashAggregate
+          key: [s.acct_no, s.balance, s.prev_balance]
+          input:
+            node: Nested Loop
+            join: Left
+            actual: {rows: 21410000}
+            outer: {node: Seq Scan, table: acct.t_acct_balance_snap, alias: s, filter: ["bal_date = $1"], actual: {rows: 20310000}}
+            inner: {node: Index Scan, table: acct.t_acct_txn, alias: t, index: idx_acct_txn_acct_date,
+                    cond: ["acct_no = s.acct_no", "txn_date = s.bal_date"], actual: {rows: 0}}
+      - name: hash_join
+        tree:
+          node: HashAggregate
+          key: [s.acct_no, s.balance, s.prev_balance]
+          rows: 20310000
+          input:
+            node: Hash Join
+            join: Left
+            hash_cond: ["s.acct_no = t.acct_no"]
+            outer: {node: Seq Scan, table: acct.t_acct_balance_snap, alias: s, filter: ["bal_date = $1"]}
+            inner: {node: Index Scan, table: acct.t_acct_txn, alias: t, index: idx_acct_txn_date_acct, cond: ["txn_date = $1"]}
+  # R1 全行余额日报
+  - id: 1187302245
+    variants:
+      - name: nestloop_zero_stats
+        when: {analyzed_after: {acct.t_acct_balance_snap: D0 02:00:41}}
+        tree:
+          node: HashAggregate
+          key: [s.org_no]
+          input:
+            node: Nested Loop
+            join: Left
+            actual: {rows: 21410000}
+            outer: {node: Seq Scan, table: acct.t_acct_balance_snap, alias: s, filter: ["bal_date = $1"], actual: {rows: 20310000}}
+            inner: {node: Index Scan, table: acct.t_acct_txn, alias: t, index: idx_acct_txn_acct_date,
+                    cond: ["acct_no = s.acct_no", "txn_date = s.bal_date"], actual: {rows: 0}}
+      - name: hash_join
+        tree:
+          node: HashAggregate
+          key: [s.org_no]
+          rows: 1860
+          input:
+            node: Hash Join
+            join: Left
+            hash_cond: ["s.acct_no = t.acct_no"]
+            outer: {node: Seq Scan, table: acct.t_acct_balance_snap, alias: s, filter: ["bal_date = $1"]}
+            inner: {node: Index Scan, table: acct.t_acct_txn, alias: t, index: idx_acct_txn_date_acct, cond: ["txn_date = $1"]}
+  # R2 机构余额分布(count DISTINCT → 排序后分组)
+  - id: 3920574168
+    variants:
+      - name: nestloop_zero_stats
+        when: {analyzed_after: {acct.t_acct_balance_snap: D0 02:00:41}}
+        tree:
+          node: GroupAggregate
+          key: [s.org_no, "(width_bucket(s.balance,0::numeric,1000000::numeric,20))"]
+          input:
+            node: Sort
+            key: [s.org_no, "(width_bucket(s.balance,0::numeric,1000000::numeric,20))"]
+            input:
+              node: Nested Loop
+              join: Left
+              actual: {rows: 21410000}
+              outer: {node: Seq Scan, table: acct.t_acct_balance_snap, alias: s, filter: ["bal_date = $1"], actual: {rows: 20310000}}
+              inner: {node: Index Scan, table: acct.t_acct_txn, alias: t, index: idx_acct_txn_acct_date,
+                      cond: ["acct_no = s.acct_no", "txn_date = s.bal_date"], actual: {rows: 0}}
+      - name: hash_join
+        tree:
+          node: GroupAggregate
+          key: [s.org_no, "(width_bucket(s.balance,0::numeric,1000000::numeric,20))"]
+          rows: 21873
+          input:
+            node: Sort
+            key: [s.org_no, "(width_bucket(s.balance,0::numeric,1000000::numeric,20))"]
+            input:
+              node: Hash Join
+              join: Left
+              hash_cond: ["s.acct_no = t.acct_no"]
+              outer: {node: Seq Scan, table: acct.t_acct_balance_snap, alias: s, filter: ["bal_date = $1"]}
+              inner: {node: Index Scan, table: acct.t_acct_txn, alias: t, index: idx_acct_txn_date_acct, cond: ["txn_date = $1"]}
+  # R3 产品余额分布(count DISTINCT → 排序后分组)
+  - id: 2201648456
+    variants:
+      - name: nestloop_zero_stats
+        when: {analyzed_after: {acct.t_acct_balance_snap: D0 02:00:41}}
+        tree:
+          node: GroupAggregate
+          key: [s.prod_code]
+          input:
+            node: Sort
+            key: [s.prod_code]
+            input:
+              node: Nested Loop
+              join: Left
+              actual: {rows: 21410000}
+              outer: {node: Seq Scan, table: acct.t_acct_balance_snap, alias: s, filter: ["bal_date = $1"], actual: {rows: 20310000}}
+              inner: {node: Index Scan, table: acct.t_acct_txn, alias: t, index: idx_acct_txn_acct_date,
+                      cond: ["acct_no = s.acct_no", "txn_date = s.bal_date"], actual: {rows: 0}}
+      - name: hash_join
+        tree:
+          node: GroupAggregate
+          key: [s.prod_code]
+          rows: 1260
+          input:
+            node: Sort
+            key: [s.prod_code]
+            input:
+              node: Hash Join
+              join: Left
+              hash_cond: ["s.acct_no = t.acct_no"]
+              outer: {node: Seq Scan, table: acct.t_acct_balance_snap, alias: s, filter: ["bal_date = $1"]}
+              inner: {node: Index Scan, table: acct.t_acct_txn, alias: t, index: idx_acct_txn_date_acct, cond: ["txn_date = $1"]}

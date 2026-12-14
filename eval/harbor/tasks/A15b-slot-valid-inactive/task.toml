@@ -7,6 +7,7 @@ keywords = ["health", "replication-slot"]
 
 [metadata]
 category = "A-降噪"
+question_class = "search"
 conn = "api"
 compare_versions = true
 field_issue = "现场问题 1:复制槽(保留位置有效、在堆 WAL 的要报;处置先确认下游)"

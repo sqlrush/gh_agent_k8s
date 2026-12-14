@@ -18,6 +18,7 @@ for t in "$ROOT"/tasks/*/; do
   n=$((n + 1))
 done
 # 在 guest 挂载目录上用 sed -i 改过的文件会变成 0600,传进容器后验证器(agent 用户)读不了:统一放开读权限
-# 几个自检并行时会同时同步,别的进程正在写的临时文件可能刚好消失,忽略这类报错
+# (scenarios/ 的世界剧本挂进回放 mock 容器,同样放开)。几个自检并行时会同时同步,别的进程正在写的临时文件可能刚好消失,忽略这类报错
 chmod -R a+rX "$ROOT/tasks" "$ROOT/lib" "$ROOT/env" 2>/dev/null || true
+[ -d "$ROOT/scenarios" ] && { chmod -R a+rX "$ROOT/scenarios" 2>/dev/null || true; }
 echo "已同步公共件到 $n 道题"

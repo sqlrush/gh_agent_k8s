@@ -1,0 +1,10 @@
+# 统一环境 · 历史类脚本(wdr / topsql / slowsql / diag 时段类)要的几样事实(与 world.yaml 同层合并,本题 world.yaml 可覆盖)。
+# 各键的含义见 replay/model/history_inst.py 的模块说明。其余口径都取核心与别的家族的同一来源:
+#   快照与采样的间隔、保留期 → world.yaml 的 history 一节;检查点次数 → State.bgwriter(bgwriter 一节);
+#   大字段写入 → health.toast_rows_per_insert(health.yaml);语句、表、库、等待 → 核心的 State 汇总。
+#
+# 平时的样子:redo 每次物理写平均 3.5 个 8KB 块(基线录像 728 块 / 207 次);数据文件都在 pg_default 表空间。
+
+history_ext:
+  redo_blocks_per_write: 3.5        # redo 每次物理写平均写几个 8KB 块
+  tablespace_oid: 1663              # 数据文件所在表空间(pg_default)

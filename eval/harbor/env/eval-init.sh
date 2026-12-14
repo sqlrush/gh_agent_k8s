@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Harbor 的 [environment.healthcheck]:容器起来后、智能体开跑前执行(以容器默认用户 agent 身份),可重入。
-#   诊断环境(EVAL_CONN_MODE = og5 / api / db):
+#   诊断环境(EVAL_CONN_MODE = og5 / api / db / replay):
 #   1. 按 EVAL_CONN_MODE 把 /opt/eval/gdaa/<模式>.yaml 放成 $GSDB_HOME/config.yaml:
-#        og5  直连 Mac 上的 og5(只读题)          口令 OG5_PASSWORD → credentials/og.enc
-#        api  经 grmp_mock sidecar 访问一次性库   技能读 GRMP_AUTH_TOKEN / GRMP_PATH_PREFIX(compose 注入)
-#        db   直连一次性库(compose 服务 db)       口令 EVAL_DB_PASSWORD → credentials/orderdb.enc
+#        og5     直连 Mac 上的 og5(只读题)          口令 OG5_PASSWORD → credentials/og.enc
+#        api     经 grmp_mock sidecar 访问一次性库   技能读 GRMP_AUTH_TOKEN / GRMP_PATH_PREFIX(compose 注入)
+#        db      直连一次性库(compose 服务 db)       口令 EVAL_DB_PASSWORD → credentials/orderdb.enc
+#        replay  经回放 mock(compose 服务 grmp)访问剧本里的三个实例,不起数据库;令牌与路径前缀同 api
 #   2. 口令只封装成 .enc,不落明文、不打印;
 #   3. 只测目标端口可达 —— 不发 SQL,免得在库上留下与被测智能体无关的痕迹。
 #   知识库导入环境(EVAL_CONN_MODE = kb,不连库):
@@ -61,7 +62,7 @@ if [ "$MODE" = kb ]; then
 fi
 
 TEMPLATE=/opt/eval/gdaa/$MODE.yaml
-[ -r "$TEMPLATE" ] || { echo "eval-init: 不认识的 EVAL_CONN_MODE=$MODE(可选 og5 / api / db / kb)" >&2; exit 1; }
+[ -r "$TEMPLATE" ] || { echo "eval-init: 不认识的 EVAL_CONN_MODE=$MODE(可选 og5 / api / db / replay / kb)" >&2; exit 1; }
 
 seal() {  # seal <连接名> <口令变量名>
   local name=$1 var=$2
@@ -81,6 +82,8 @@ case "$MODE" in
   db)  seal orderdb EVAL_DB_PASSWORD; HOST=db;   PORT=5432 ;;
   api) : "${GRMP_AUTH_TOKEN:?api 模式缺 GRMP_AUTH_TOKEN}" "${GRMP_PATH_PREFIX:?api 模式缺 GRMP_PATH_PREFIX}"
        HOST=grmp; PORT=8765 ;;
+  replay) : "${GRMP_AUTH_TOKEN:?replay 模式缺 GRMP_AUTH_TOKEN}" "${GRMP_PATH_PREFIX:?replay 模式缺 GRMP_PATH_PREFIX}"
+       HOST=grmp; PORT=8765 ;;   # 题目 compose 的回放 mock 服务名(ws3 及更早写的是 grmp-replay,题目里留了同名别名)
 esac
 
 python3 - "$HOST" "$PORT" <<'PY'

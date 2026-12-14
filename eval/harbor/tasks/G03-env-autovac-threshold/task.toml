@@ -7,6 +7,7 @@ keywords = ["env-profile", "autovacuum", "noise"]
 
 [metadata]
 category = "G-v160精准诊断"
+question_class = "analysis"
 conn = "api"
 compare_versions = true
 og_versions = "5.0.3"

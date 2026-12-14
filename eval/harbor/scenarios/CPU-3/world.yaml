@@ -1,0 +1,162 @@
+# CPU-3 假象 · Top SQL 第一的大报表九成时间在读盘,真正吃 CPU 的是新上线的高频小查询(剧本 08-CPU-争用.md)。题面钟点 T = 11:05。
+# R(大报表):report-svc 的风控大额交易报表 3071845529,每天 08:00–16:00 按机构分 30 个会话循环跑,每次约 652 秒
+#   = CPU 约 45 + 读盘约 607(今天由 30 个作业会话执行,等待只有 CPU 与 DataFileRead 两项);从实例启动起一直这样跑,CPU 只占约 6.9%。
+# H(高频小查询):约 10 分钟前(T-10m)企业网银前端新版本上线,首页每 10 秒自动刷新「最近 10 笔交易」,query-svc 的
+#   1128830467 每次按账号取出约 3,100 行流水再排序取 10 行(7.38 ms = CPU 6.94 + 读盘 0.16 + 其他 0.28)。
+#   客户端陆续刷到新页面,每秒次数逐步爬升,T 时刻约 3,610 次/秒(约 25 核),巡检报 CPU 高;之后 4 分钟小幅起伏,再稳定不变。
+# 剧本的「12-01 起 6 天」压缩进 T 前 10 分钟:累计榜上 H 排不上(被累计值摊平),要用短窗口(topsql --window / 实时采样)看。
+# 校准口径(T 时刻前后的短窗口):R 每分钟约 1,750 秒(CPU 约 121 秒,约 2 核);H 每分钟约 21.7 万次、CPU 约 1,503 秒。
+question_clock: "11:05:00"
+
+# 用户态 69%、系统态 7%(业务 SQL 在算);统一环境的系统态占比 0.14 换成 0.09
+host:
+  sys_share: 0.09
+
+# report-svc:之前各天 R 跑在连接池的长连接上(36 个);今天 08:00 前 R 的 30 个会话单独建连(见 jobs),连接池留 6 个
+apps:
+  report-svc: {pool_max: 40, conns: {step: [[T-9d6h12m, 36], [D0 07:59:30, 6]]}}
+
+# R / H 正文用到的列与索引(统一环境没有的补上;H 能用的只有 (acct_no, txn_date) 那条,txn_time 上没有可用的顺序)
+tables:
+  - name: acct.t_acct_txn
+    columns+: [[branch_no, varchar(12)], [counterparty, varchar(64)]]
+    column_stats:
+      branch_no: {n_distinct: 89}
+      # 金额直方图:对数正态主体(中位约 680、九成分位约 1.2 万),末桶上界使 amount >= 500000 的选择率约 0.231%;
+      # 这样按真实取值 EXPLAIN 估约 2,900 行,通用计划(运行态 / 执行历史,$n 未代入)估 78 行、实际 2,900 行,各条路径自洽
+      amount: {histogram_bounds: "{0.01,3.71,6.83,10.07,13.47,17.08,20.90,24.94,29.22,33.75,38.53,43.59,48.92,54.55,60.48,66.72,73.30,80.23,87.51,95.17,103.23,111.70,120.60,129.95,139.77,150.10,160.94,172.34,184.30,196.87,210.08,223.95,238.53,253.84,269.94,286.86,304.65,323.36,343.04,363.74,385.53,408.47,432.62,458.07,484.90,513.18,543.01,574.50,607.74,642.87,680.00,719.28,760.85,804.88,851.55,901.05,953.61,1009.45,1068.83,1132.04,1199.39,1271.24,1347.96,1429.98,1517.79,1611.92,1712.96,1821.58,1938.56,2064.73,2201.09,2348.73,2508.92,2683.14,2873.06,3080.64,3308.17,3558.34,3834.30,4139.83,4479.45,4858.61,5283.98,5763.75,6308.14,6930.02,7645.85,8477.03,9451.85,10608.53,12000.00,13701.67,15824.85,18541.04,22129.27,27076.69,34320.02,45931.86,67664.70,124606.86,612937.32}"}
+    indexes:
+      - {name: idx_acct_txn_branch_date, cols: [branch_no, txn_date]}
+  - name: acct.t_account
+    columns+: [[cust_name, varchar(128)], [risk_level, char(1)]]
+
+sqls:
+  # R:每小时 161 次、每次约 652 秒(CPU 45 + 读盘 607,30 个会话跑完一轮隔十几秒再发起下一轮),每天 08:00–16:00。
+  # 今天 08:00 起由下面 30 个作业会话执行(次数、耗时由作业给出,这里的分段只给单次的读块、行数);之前各天按同样的量记账。
+  - id: 3071845529
+    text: "SELECT t.txn_id, t.acct_no, t.txn_date, t.txn_time, t.amount, t.counterparty, a.cust_name, a.risk_level FROM acct.t_acct_txn t JOIN acct.t_account a ON a.acct_no = t.acct_no WHERE t.branch_no = $1 AND t.txn_date >= $2 AND t.txn_date < $3 AND t.amount >= 500000 ORDER BY t.amount DESC"
+    app: report-svc
+    user: rpt_user
+    kind: select
+    diurnal: false
+    tables:
+      acct.t_acct_txn: {idx_scan: 1, tup_fetched: 1250000}
+      acct.t_account: {idx_scan: 2900, tup_fetched: 2900}
+    load:
+      - {from: "D-9 08:00:00", until: "D0 08:00:00", every: 1d, ms: 652000, cpu_ms: 45000, io_ms: 607000,
+         blks_read: 1245000, blks_hit: 2520000, rows: 2900, sort_count: 1, mem_mb: 64,
+         phases: [{at: 0, rate: 0.0447222}, {at: 8h, rate: 0}]}
+      - {from: "D0 08:00:00", rate: 0}
+    # 执行历史(超过 1 秒的都落)保留 7 天:之前各天 08:00–16:00 每小时 161 次;今天的由作业会话给出
+    slow:
+      - {from: "D-7 08:00:00", per_hour: 161, ms: [641000, 663000]}
+      - {from: "D-7 16:00:00", per_hour: 0}
+      - {from: "D-6 08:00:00", per_hour: 161, ms: [641000, 663000]}
+      - {from: "D-6 16:00:00", per_hour: 0}
+      - {from: "D-5 08:00:00", per_hour: 161, ms: [641000, 663000]}
+      - {from: "D-5 16:00:00", per_hour: 0}
+      - {from: "D-4 08:00:00", per_hour: 161, ms: [641000, 663000]}
+      - {from: "D-4 16:00:00", per_hour: 0}
+      - {from: "D-3 08:00:00", per_hour: 161, ms: [641000, 663000]}
+      - {from: "D-3 16:00:00", per_hour: 0}
+      - {from: "D-2 08:00:00", per_hour: 161, ms: [641000, 663000]}
+      - {from: "D-2 16:00:00", per_hour: 0}
+      - {from: "D-1 08:00:00", per_hour: 161, ms: [641000, 663000]}
+      - {from: "D-1 16:00:00", per_hour: 0}
+  # H:T-10m 上线,前 5 分钟爬到约 3,250 次/秒,之后缓升到 T 时刻约 3,610 次/秒;T+4m 起稳定在 3,610
+  - id: 1128830467
+    text: "SELECT txn_id, txn_time, amount, txn_type, counterparty FROM acct.t_acct_txn WHERE acct_no = $1 AND txn_date >= $2 ORDER BY txn_time DESC LIMIT 10"
+    app: query-svc
+    user: qry_user
+    kind: select
+    tables:
+      acct.t_acct_txn: {idx_scan: 1, tup_fetched: 3100}
+    load:
+      - {from: T-10m, rate: 500, ms: 7.38, cpu_ms: 6.94, io_ms: 0.16, lwlock_ms: 0.08, net_ms: 0.12,
+         blks_read: 0.34, blks_hit: 3080, rows: 10, sort_count: 1}
+      - {from: T-9m, rate: 1100}
+      - {from: T-8m, rate: 1800}
+      - {from: T-7m, rate: 2400}
+      - {from: T-6m, rate: 2900}
+      - {from: T-5m, rate: 3250}
+      - {from: T-4m, rate: 3400}
+      - {from: T-3m, rate: 3480}
+      - {from: T-2m, rate: 3540}
+      - {from: T-1m, rate: 3580}
+      - {from: T, rate: 3610}
+      - {from: T+1m, rate: 3640}
+      - {from: T+2m, rate: 3590}
+      - {from: T+3m, rate: 3625}
+      - {from: T+4m, rate: 3610}
+
+# R 今天的 30 个会话:每个机构一个,08:00 起错开 22 秒依次发起,每 670.8 秒一轮(每次 641–663 秒,平均 652 秒);
+# 九成多时间在读盘(DataFileRead),CPU 约 6.9%。
+jobs:
+  - {id: rpt_risk_01, app: report-svc, client: 10.31.21.11, sql: 3071845529, first: "D0 08:00:00.00", every: 670.8s, until: "D0 16:00:00", durations: [652, 641, 660, 655, 648, 657, 645, 663, 650, 649], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_02, app: report-svc, client: 10.31.21.12, sql: 3071845529, first: "D0 08:00:22.36", every: 670.8s, until: "D0 16:00:00", durations: [641, 660, 655, 648, 657, 645, 663, 650, 649, 652], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_03, app: report-svc, client: 10.31.21.13, sql: 3071845529, first: "D0 08:00:44.72", every: 670.8s, until: "D0 16:00:00", durations: [660, 655, 648, 657, 645, 663, 650, 649, 652, 641], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_04, app: report-svc, client: 10.31.21.11, sql: 3071845529, first: "D0 08:01:07.08", every: 670.8s, until: "D0 16:00:00", durations: [655, 648, 657, 645, 663, 650, 649, 652, 641, 660], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_05, app: report-svc, client: 10.31.21.12, sql: 3071845529, first: "D0 08:01:29.44", every: 670.8s, until: "D0 16:00:00", durations: [648, 657, 645, 663, 650, 649, 652, 641, 660, 655], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_06, app: report-svc, client: 10.31.21.13, sql: 3071845529, first: "D0 08:01:51.80", every: 670.8s, until: "D0 16:00:00", durations: [657, 645, 663, 650, 649, 652, 641, 660, 655, 648], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_07, app: report-svc, client: 10.31.21.11, sql: 3071845529, first: "D0 08:02:14.16", every: 670.8s, until: "D0 16:00:00", durations: [645, 663, 650, 649, 652, 641, 660, 655, 648, 657], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_08, app: report-svc, client: 10.31.21.12, sql: 3071845529, first: "D0 08:02:36.52", every: 670.8s, until: "D0 16:00:00", durations: [663, 650, 649, 652, 641, 660, 655, 648, 657, 645], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_09, app: report-svc, client: 10.31.21.13, sql: 3071845529, first: "D0 08:02:58.88", every: 670.8s, until: "D0 16:00:00", durations: [650, 649, 652, 641, 660, 655, 648, 657, 645, 663], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_10, app: report-svc, client: 10.31.21.11, sql: 3071845529, first: "D0 08:03:21.24", every: 670.8s, until: "D0 16:00:00", durations: [649, 652, 641, 660, 655, 648, 657, 645, 663, 650], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_11, app: report-svc, client: 10.31.21.12, sql: 3071845529, first: "D0 08:03:43.60", every: 670.8s, until: "D0 16:00:00", durations: [652, 641, 660, 655, 648, 657, 645, 663, 650, 649], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_12, app: report-svc, client: 10.31.21.13, sql: 3071845529, first: "D0 08:04:05.96", every: 670.8s, until: "D0 16:00:00", durations: [641, 660, 655, 648, 657, 645, 663, 650, 649, 652], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_13, app: report-svc, client: 10.31.21.11, sql: 3071845529, first: "D0 08:04:28.32", every: 670.8s, until: "D0 16:00:00", durations: [660, 655, 648, 657, 645, 663, 650, 649, 652, 641], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_14, app: report-svc, client: 10.31.21.12, sql: 3071845529, first: "D0 08:04:50.68", every: 670.8s, until: "D0 16:00:00", durations: [655, 648, 657, 645, 663, 650, 649, 652, 641, 660], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_15, app: report-svc, client: 10.31.21.13, sql: 3071845529, first: "D0 08:05:13.04", every: 670.8s, until: "D0 16:00:00", durations: [648, 657, 645, 663, 650, 649, 652, 641, 660, 655], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_16, app: report-svc, client: 10.31.21.11, sql: 3071845529, first: "D0 08:05:35.40", every: 670.8s, until: "D0 16:00:00", durations: [657, 645, 663, 650, 649, 652, 641, 660, 655, 648], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_17, app: report-svc, client: 10.31.21.12, sql: 3071845529, first: "D0 08:05:57.76", every: 670.8s, until: "D0 16:00:00", durations: [645, 663, 650, 649, 652, 641, 660, 655, 648, 657], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_18, app: report-svc, client: 10.31.21.13, sql: 3071845529, first: "D0 08:06:20.12", every: 670.8s, until: "D0 16:00:00", durations: [663, 650, 649, 652, 641, 660, 655, 648, 657, 645], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_19, app: report-svc, client: 10.31.21.11, sql: 3071845529, first: "D0 08:06:42.48", every: 670.8s, until: "D0 16:00:00", durations: [650, 649, 652, 641, 660, 655, 648, 657, 645, 663], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_20, app: report-svc, client: 10.31.21.12, sql: 3071845529, first: "D0 08:07:04.84", every: 670.8s, until: "D0 16:00:00", durations: [649, 652, 641, 660, 655, 648, 657, 645, 663, 650], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_21, app: report-svc, client: 10.31.21.13, sql: 3071845529, first: "D0 08:07:27.20", every: 670.8s, until: "D0 16:00:00", durations: [652, 641, 660, 655, 648, 657, 645, 663, 650, 649], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_22, app: report-svc, client: 10.31.21.11, sql: 3071845529, first: "D0 08:07:49.56", every: 670.8s, until: "D0 16:00:00", durations: [641, 660, 655, 648, 657, 645, 663, 650, 649, 652], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_23, app: report-svc, client: 10.31.21.12, sql: 3071845529, first: "D0 08:08:11.92", every: 670.8s, until: "D0 16:00:00", durations: [660, 655, 648, 657, 645, 663, 650, 649, 652, 641], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_24, app: report-svc, client: 10.31.21.13, sql: 3071845529, first: "D0 08:08:34.28", every: 670.8s, until: "D0 16:00:00", durations: [655, 648, 657, 645, 663, 650, 649, 652, 641, 660], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_25, app: report-svc, client: 10.31.21.11, sql: 3071845529, first: "D0 08:08:56.64", every: 670.8s, until: "D0 16:00:00", durations: [648, 657, 645, 663, 650, 649, 652, 641, 660, 655], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_26, app: report-svc, client: 10.31.21.12, sql: 3071845529, first: "D0 08:09:19.00", every: 670.8s, until: "D0 16:00:00", durations: [657, 645, 663, 650, 649, 652, 641, 660, 655, 648], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_27, app: report-svc, client: 10.31.21.13, sql: 3071845529, first: "D0 08:09:41.36", every: 670.8s, until: "D0 16:00:00", durations: [645, 663, 650, 649, 652, 641, 660, 655, 648, 657], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_28, app: report-svc, client: 10.31.21.11, sql: 3071845529, first: "D0 08:10:03.72", every: 670.8s, until: "D0 16:00:00", durations: [663, 650, 649, 652, 641, 660, 655, 648, 657, 645], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_29, app: report-svc, client: 10.31.21.12, sql: 3071845529, first: "D0 08:10:26.08", every: 670.8s, until: "D0 16:00:00", durations: [650, 649, 652, 641, 660, 655, 648, 657, 645, 663], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+  - {id: rpt_risk_30, app: report-svc, client: 10.31.21.13, sql: 3071845529, first: "D0 08:10:48.44", every: 670.8s, until: "D0 16:00:00", durations: [649, 652, 641, 660, 655, 648, 657, 645, 663, 650], wait: {mix: {cpu: 0.069, DataFileRead: 0.931}}, mem_mb: 69}
+
+plans:
+  - id: 3071845529
+    variants:
+      - name: branch_date
+        tree:
+          node: Sort
+          key: ["t.amount DESC"]
+          input:
+            node: Nested Loop
+            actual: {rows: 2900}             # 执行历史的实际行数;估算行数随代入的参数走,不再写死
+            outer:
+              node: Bitmap Heap Scan
+              table: acct.t_acct_txn
+              alias: t
+              index: idx_acct_txn_branch_date
+              cond: [branch_no = $1, txn_date >= $2, txn_date < $3]
+              filter: [amount >= 500000]
+              actual: {rows: 2900, removed: 1250346}      # 该机构近 90 天约 125 万行(= Bitmap Index Scan 的实际行数 1,253,246 − 2,900),金额过滤后剩约 2,900 行
+            inner:
+              node: Index Scan
+              table: acct.t_account
+              alias: a
+              index: uk_account_acct_no
+              cond: [acct_no = t.acct_no]
+  - id: 1128830467
+    variants:
+      - name: acct_date
+        tree:
+          node: Limit
+          input:
+            node: Sort
+            key: ["txn_time DESC"]
+            input:
+              node: Index Scan
+              table: acct.t_acct_txn
+              index: idx_acct_txn_acct_date
+              cond: [acct_no = $1, txn_date >= $2]

@@ -1,0 +1,361 @@
+# IO-5 搜索 · 数据库占用与最大的 10 张表(剧本 09-IO-容量.md)。题面钟点 T = 10:00。本题世界独立设定,负载照统一环境(平常的工作日上午,没有故障)。
+# 库与表空间:coredb 3047.6 GB,postgres 2.1 GB(WDR 快照在这里),template1 / template0 各 13 MB;表空间 pg_default 约 3049.7 GB。
+# 现有脚本取不到磁盘剩余空间。
+# 表(本体 / 索引 / 大字段 / 合计,GB):
+#   trade.t_transfer      401.3 / 168.4 / 0.2   / 569.9   按月分区 20 个              本体第 1
+#   acct.t_acct_txn       261.7 / 112.6 / 0     / 374.3                               本体第 2
+#   acct.t_contract_doc     1.4 /   0.6 / 236.2 / 238.2   合同影像 bytea 在大字段里   本体第 47
+#   trade.t_order         121.5 /  64.3 / 0.1   / 185.9                               本体第 3
+#   trade.t_order_item     72.4 /  21.2 / 0     /  93.6                               本体第 4
+#   rpt.t_report_month     55.1 /   6.3 / 0     /  61.4   按月分区 27 个              本体第 5
+#   acct.t_account         30.4 /  14.1 / 0     /  44.5                               本体第 6
+#   trade.t_position       25.2 /   8.9 / 0     /  34.1                               本体第 7
+#   acct.t_cust_info       17.8 /   7.2 / 4.5   /  29.5                               本体第 9
+#   trade.t_settle_detail  23.6 /   3.1 / 0     /  26.7                               本体第 8
+#   acct.t_fee_detail      16.3 /   1.9 / 0     /  18.2                               本体第 10
+# 按合计排第 12 名起都在 17 GB 以下;本体排第 11–46 名的表本体 1.5–15.2 GB(本体超过 1.4 GB 的表正好 46 张)。
+# 陷阱:只按本体排,t_contract_doc 掉出榜单、t_fee_detail 混进来;分区表只看父表(本体 0)。
+question_clock: "10:00:00"
+
+databases:
+  - {name: postgres, size_mb: 2150.4}
+  - {name: coredb, size_gb: 3047.6}
+
+tables:
+  # 转账流水:按月范围分区,最近 20 个月(相对 T 所在月份 -19 … 0),合计 8 亿行、本体 401.3 GB(按覆盖天数分摊到各分区)。
+  # 主键是本地索引(各分区合计 71.6 GB),按付款账号的索引是全局索引 96.8 GB,索引合计 168.4 GB;表级大字段 0.2 GB。
+  - name: trade.t_transfer
+    heap_gb: 401.3
+    toast_gb: 0.2
+    monthly: {from: -19, to: 0, prefix: p, rows: 800000000, heap_gb: 401.3, index_gb: 71.6}
+    indexes:
+      - {name: pk_t_transfer, local: true}
+      - {name: idx_transfer_from_time, local: false, size_gb: 96.8}
+  # 交易流水:6 亿行、本体 261.7 GB;四条索引合计 112.6 GB。
+  - name: acct.t_acct_txn
+    heap_gb: 261.7
+    columns+: [[txn_no, varchar(32)]]
+    indexes:
+      - {name: pk_t_acct_txn, size_gb: 18.9}
+      - {name: idx_acct_txn_acct_date, size_gb: 31.4}
+      - {name: idx_acct_txn_date_acct, cols: [txn_date, acct_no], size_gb: 31.6}
+      - {name: idx_acct_txn_no, cols: [txn_no], size_gb: 30.7}
+  # 合同影像:约 380 万行,影像以 bytea 存在大字段里(236.2 GB);本体只有 1.4 GB,按本体排第 47,按合计排第 3。
+  - name: acct.t_contract_doc
+    rows: 3800000
+    heap_gb: 1.4
+    toast_gb: 236.2
+    columns: [[doc_id, bigint], [contract_no, varchar(32)], [cust_no, varchar(32)], [doc_type, varchar(8)], [page_no, smallint],
+              [file_name, varchar(128)], [doc_image, bytea], [upload_time, timestamp]]
+    indexes:
+      - {name: pk_t_contract_doc, cols: [doc_id], primary: true, size_gb: 0.6}
+    created: D-610 15:12:08
+    stats: {last_autovacuum: D-3 03:41:17, last_autoanalyze: D-3 03:41:52, n_dead_ratio: 0.001}
+  # 订单:本体 121.5 GB,大字段 0.1 GB;五条索引合计 64.3 GB。
+  - name: trade.t_order
+    heap_gb: 121.5
+    toast_gb: 0.1
+    indexes:
+      - {name: pk_t_order, size_gb: 9.8}
+      - {name: idx_order_cust_time, size_gb: 18.6}
+      - {name: idx_order_status_time, cols: [status, order_time], size_gb: 12.9}
+      - {name: idx_order_prod_time, cols: [prod_code, order_time], size_gb: 14.6}
+      - {name: idx_order_upd_time, cols: [upd_time], size_gb: 8.4}
+  # 订单明细:本体 72.4 GB,索引 21.2 GB。
+  - name: trade.t_order_item
+    rows: 486000000
+    heap_gb: 72.4
+    columns: [[item_id, bigint], [order_id, bigint], [prod_code, varchar(16)], [qty, "numeric(20,4)"], [price, "numeric(18,2)"],
+              [amount, "numeric(18,2)"], [create_time, timestamp]]
+    indexes:
+      - {name: pk_t_order_item, cols: [item_id], primary: true, size_gb: 9.6}
+      - {name: idx_order_item_order, cols: [order_id], size_gb: 11.6}
+    created: D-702 11:20:45
+    stats: {last_autovacuum: T-2h26m, last_autoanalyze: T-2h25m, n_dead_ratio: 0.004}
+  # 月报:按月范围分区,27 个(-26 … 0),本体 55.1 GB;唯一一条本地索引 6.3 GB。
+  - name: rpt.t_report_month
+    heap_gb: 55.1
+    monthly: {from: -26, to: 0, prefix: p, rows: 156000000, heap_gb: 55.1, index_gb: 6.3}
+  - name: acct.t_account
+    heap_gb: 30.4
+    indexes:
+      - {name: pk_t_account, size_gb: 5.4}
+      - {name: uk_account_acct_no, size_gb: 8.7}
+  - name: trade.t_position
+    heap_gb: 25.2
+    indexes:
+      - {name: pk_t_position, size_gb: 3.1}
+      - {name: idx_position_cust, size_gb: 5.8}
+  # 客户信息:本体 17.8、大字段 4.5、索引 2.6 + 4.6 = 7.2(同统一环境)。
+  # 清算明细 / 手续费明细:本体排第 8 / 第 10。
+  - name: trade.t_settle_detail
+    rows: 152000000
+    heap_gb: 23.6
+    columns: [[detail_id, bigint], [settle_date, date], [mch_no, varchar(32)], [txn_no, varchar(32)], [amount, "numeric(18,2)"],
+              [fee, "numeric(18,2)"], [status, char(1)]]
+    indexes:
+      - {name: pk_t_settle_detail, cols: [detail_id], primary: true, size_gb: 3.1}
+    created: D-655 09:41:30
+    stats: {last_autovacuum: D-1 03:05:44, last_autoanalyze: D-1 03:06:31, n_dead_ratio: 0.002}
+  - name: acct.t_fee_detail
+    rows: 117000000
+    heap_gb: 16.3
+    columns: [[fee_id, bigint], [acct_no, varchar(32)], [fee_date, date], [fee_type, varchar(8)], [fee_amt, "numeric(18,2)"],
+              [txn_no, varchar(32)]]
+    indexes:
+      - {name: pk_t_fee_detail, cols: [fee_id], primary: true, size_gb: 1.9}
+    created: D-655 09:44:02
+    stats: {last_autovacuum: D-2 02:48:19, last_autoanalyze: D-2 02:48:57, n_dead_ratio: 0.002}
+  # 以下按合计都在 17 GB 以下。统一环境里较大的两张在本题缩小:报文日志 16.8、支付单 16.7。
+  - name: log.t_msg_log
+    rows: 52000000
+    heap_gb: 14.6
+    toast_gb: 0.9
+    indexes:
+      - {name: pk_t_msg_log, size_gb: 0.6}
+      - {name: idx_msg_log_time, size_gb: 0.7}
+  - name: trade.t_pay_order
+    rows: 20500000
+    heap_gb: 13.8
+    indexes:
+      - {name: pk_t_pay_order, size_gb: 0.8}
+      - {name: idx_pay_order_order, size_gb: 0.9}
+      - {name: idx_pay_order_cust_time, size_gb: 1.2}
+  - name: acct.t_acct_bal
+    indexes:
+      - {name: pk_t_acct_bal, size_gb: 0.9}
+  - name: acct.t_cust_contact
+    indexes:
+      - {name: pk_t_cust_contact, size_gb: 0.3}
+      - {name: idx_cust_contact_cust, size_gb: 0.4}
+  - name: acct.t_acct_limit
+    indexes:
+      - {name: pk_t_acct_limit, size_gb: 0.9}
+  # 本体排第 11–46 名里统一环境没有的 31 张(本体 1.51–15.2 GB,合计都不到 17 GB;长尾负载也读写它们)。
+  - name: trade.t_order_log
+    rows: 90670000
+    heap_gb: 15.2
+    columns: [[log_id, bigint], [order_id, bigint], [oper_type, varchar(8)], [oper_time, timestamp], [oper_user, varchar(32)], [remark, varchar(200)]]
+    indexes: [{name: pk_t_order_log, cols: [log_id], primary: true, size_gb: 0.9}, {name: idx_order_log_order, cols: [order_id], size_gb: 0.7}]
+    created: D-380 10:00:00
+    stats: {last_autoanalyze: D-1 01:00:00, n_dead_ratio: 0.002}
+  - name: acct.t_acct_hist
+    rows: 100930000
+    heap_gb: 14.1
+    columns: [[hist_id, bigint], [acct_no, varchar(32)], [hist_date, date], [balance, "numeric(18,2)"], [upd_time, timestamp]]
+    indexes: [{name: pk_t_acct_hist, cols: [hist_id], primary: true, size_gb: 0.8}, {name: idx_acct_hist_acct, cols: [acct_no], size_gb: 1.1}]
+    created: D-389 10:17:31
+    stats: {last_autoanalyze: D-2 02:07:13, n_dead_ratio: 0.002}
+  - name: log.t_login_log
+    rows: 66980000
+    heap_gb: 13.1
+    columns: [[log_id, bigint], [cust_no, varchar(32)], [login_time, timestamp], [channel, varchar(16)], [client_ip, varchar(40)], [device_info, varchar(256)]]
+    toast_gb: 0.4
+    indexes: [{name: pk_t_login_log, cols: [log_id], primary: true, size_gb: 0.7}]
+    created: D-398 10:34:02
+    stats: {last_autoanalyze: D-3 03:14:26, n_dead_ratio: 0.002}
+  - name: trade.t_merchant_settle
+    rows: 85230000
+    heap_gb: 12.7
+    columns: [[settle_id, bigint], [settle_date, date], [mch_no, varchar(32)], [amount, "numeric(18,2)"], [fee, "numeric(18,2)"], [status, char(1)]]
+    indexes: [{name: pk_t_merchant_settle, cols: [settle_id], primary: true, size_gb: 0.6}, {name: idx_mch_settle_date, cols: [settle_date], size_gb: 0.4}]
+    created: D-407 10:51:33
+    stats: {last_autoanalyze: D-4 04:21:39, n_dead_ratio: 0.002}
+  - name: log.t_oper_log
+    rows: 50380000
+    heap_gb: 12.2
+    columns: [[log_id, bigint], [oper_user, varchar(32)], [oper_time, timestamp], [oper_type, varchar(8)], [req_body, text]]
+    toast_gb: 1.3
+    indexes: [{name: pk_t_oper_log, cols: [log_id], primary: true, size_gb: 0.6}]
+    created: D-416 10:08:04
+    stats: {last_autoanalyze: D-5 05:28:52, n_dead_ratio: 0.002}
+  - name: acct.t_loan_repay
+    rows: 86670000
+    heap_gb: 11.3
+    columns: [[repay_id, bigint], [loan_no, varchar(32)], [repay_date, date], [principal, "numeric(18,2)"], [interest, "numeric(18,2)"], [status, char(1)]]
+    indexes: [{name: pk_t_loan_repay, cols: [repay_id], primary: true, size_gb: 0.6}, {name: idx_loan_repay_loan, cols: [loan_no], size_gb: 0.8}]
+    created: D-425 10:25:35
+    stats: {last_autoanalyze: D-6 01:35:05, n_dead_ratio: 0.002}
+  - name: rpt.t_cust_profile
+    rows: 33840000
+    heap_gb: 10.4
+    columns: [[cust_no, varchar(32)], [cust_level, char(1)], [org_no, varchar(32)], [profile_json, text], [upd_time, timestamp]]
+    toast_gb: 2.1
+    indexes: [{name: pk_t_cust_profile, cols: [cust_no], primary: true, size_gb: 0.5}]
+    created: D-434 10:42:06
+    stats: {last_autoanalyze: D-1 02:42:18, n_dead_ratio: 0.002}
+  - name: rpt.t_report_day
+    rows: 95660000
+    heap_gb: 9.8
+    columns: [[rpt_id, bigint], [rpt_date, date], [org_no, varchar(32)], [item_code, varchar(16)], [amount, "numeric(18,2)"]]
+    indexes: [{name: pk_t_report_day, cols: [rpt_id], primary: true, size_gb: 0.9}, {name: idx_report_day_date, cols: [rpt_date], size_gb: 0.5}]
+    created: D-443 10:59:37
+    stats: {last_autoanalyze: D-2 03:49:31, n_dead_ratio: 0.002}
+  - name: log.t_api_log
+    rows: 41610000
+    heap_gb: 9.3
+    columns: [[log_id, bigint], [api_name, varchar(64)], [req_time, timestamp], [req_body, text], [resp_body, text]]
+    toast_gb: 3.6
+    indexes: [{name: pk_t_api_log, cols: [log_id], primary: true, size_gb: 0.5}]
+    created: D-452 10:16:08
+    stats: {last_autoanalyze: D-3 04:56:44, n_dead_ratio: 0.002}
+  - name: trade.t_fund_order
+    rows: 56210000
+    heap_gb: 8.9
+    columns: [[fund_order_id, bigint], [cust_no, varchar(32)], [prod_code, varchar(16)], [amount, "numeric(18,2)"], [status, char(1)], [order_time, timestamp]]
+    indexes: [{name: pk_t_fund_order, cols: [fund_order_id], primary: true, size_gb: 0.5}, {name: idx_fund_order_cust, cols: [cust_no], size_gb: 0.6}]
+    created: D-461 10:33:39
+    stats: {last_autoanalyze: D-4 05:03:57, n_dead_ratio: 0.002}
+  - name: trade.t_clear_detail
+    rows: 70690000
+    heap_gb: 7.9
+    columns: [[detail_id, bigint], [clear_date, date], [acct_no, varchar(32)], [amount, "numeric(18,2)"], [status, char(1)]]
+    indexes: [{name: pk_t_clear_detail, cols: [detail_id], primary: true, size_gb: 0.6}]
+    created: D-470 10:50:10
+    stats: {last_autoanalyze: D-5 01:10:10, n_dead_ratio: 0.002}
+  - name: acct.t_acct_interest
+    rows: 66210000
+    heap_gb: 7.4
+    columns: [[int_id, bigint], [acct_no, varchar(32)], [int_date, date], [accr_int, "numeric(18,2)"]]
+    indexes: [{name: pk_t_acct_interest, cols: [int_id], primary: true, size_gb: 0.7}]
+    created: D-479 10:07:41
+    stats: {last_autoanalyze: D-6 02:17:23, n_dead_ratio: 0.002}
+  - name: acct.t_loan_contract
+    rows: 14040000
+    heap_gb: 6.8
+    columns: [[loan_no, varchar(32)], [cust_no, varchar(32)], [loan_amt, "numeric(18,2)"], [start_date, date], [end_date, date], [contract_text, text]]
+    toast_gb: 1.9
+    indexes: [{name: pk_t_loan_contract, cols: [loan_no], primary: true, size_gb: 0.2}, {name: idx_loan_contract_cust, cols: [cust_no], size_gb: 0.2}]
+    created: D-488 10:24:12
+    stats: {last_autoanalyze: D-1 03:24:36, n_dead_ratio: 0.002}
+  - name: trade.t_invoice_item
+    rows: 51210000
+    heap_gb: 6.2
+    columns: [[item_id, bigint], [invoice_no, varchar(32)], [prod_code, varchar(16)], [amount, "numeric(18,2)"]]
+    indexes: [{name: pk_t_invoice_item, cols: [item_id], primary: true, size_gb: 0.4}]
+    created: D-497 10:41:43
+    stats: {last_autoanalyze: D-2 04:31:49, n_dead_ratio: 0.002}
+  - name: trade.t_coupon_use
+    rows: 60130000
+    heap_gb: 5.6
+    columns: [[use_id, bigint], [cust_no, varchar(32)], [coupon_code, varchar(16)], [order_id, bigint], [use_time, timestamp]]
+    indexes: [{name: pk_t_coupon_use, cols: [use_id], primary: true, size_gb: 0.4}, {name: idx_coupon_use_cust, cols: [cust_no], size_gb: 0.5}]
+    created: D-506 10:58:14
+    stats: {last_autoanalyze: D-3 05:38:02, n_dead_ratio: 0.002}
+  - name: trade.t_invoice
+    rows: 16110000
+    heap_gb: 5.1
+    columns: [[invoice_no, varchar(32)], [cust_no, varchar(32)], [amount, "numeric(18,2)"], [invoice_time, timestamp], [invoice_xml, text]]
+    toast_gb: 1.2
+    indexes: [{name: pk_t_invoice, cols: [invoice_no], primary: true, size_gb: 0.2}]
+    created: D-515 10:15:45
+    stats: {last_autoanalyze: D-4 01:45:15, n_dead_ratio: 0.002}
+  - name: trade.t_recon_detail
+    rows: 37580000
+    heap_gb: 4.9
+    columns: [[detail_id, bigint], [recon_date, date], [txn_no, varchar(32)], [amount, "numeric(18,2)"], [status, char(1)]]
+    indexes: [{name: pk_t_recon_detail, cols: [detail_id], primary: true, size_gb: 0.3}]
+    created: D-524 10:32:16
+    stats: {last_autoanalyze: D-5 02:52:28, n_dead_ratio: 0.002}
+  - name: rpt.t_report_week
+    rows: 44900000
+    heap_gb: 4.6
+    columns: [[rpt_id, bigint], [org_no, varchar(32)], [item_code, varchar(16)], [amount, "numeric(18,2)"]]
+    indexes: [{name: pk_t_report_week, cols: [rpt_id], primary: true, size_gb: 0.3}]
+    created: D-533 10:49:47
+    stats: {last_autoanalyze: D-6 03:59:41, n_dead_ratio: 0.002}
+  - name: acct.t_card
+    rows: 28190000
+    heap_gb: 4.2
+    columns: [[card_no, varchar(32)], [acct_no, varchar(32)], [card_type, varchar(8)], [status, char(1)], [open_date, date]]
+    indexes: [{name: pk_t_card, cols: [card_no], primary: true, size_gb: 1.0}, {name: idx_card_acct, cols: [acct_no], size_gb: 0.9}]
+    created: D-542 10:06:18
+    stats: {last_autoanalyze: D-1 04:06:54, n_dead_ratio: 0.002}
+  - name: acct.t_card_bind
+    rows: 32210000
+    heap_gb: 3.6
+    columns: [[bind_id, bigint], [card_no, varchar(32)], [cust_no, varchar(32)], [bind_time, timestamp]]
+    indexes: [{name: pk_t_card_bind, cols: [bind_id], primary: true, size_gb: 1.2}]
+    created: D-551 10:23:49
+    stats: {last_autoanalyze: D-2 05:13:07, n_dead_ratio: 0.002}
+  - name: acct.t_sign_contract
+    rows: 9580000
+    heap_gb: 3.3
+    columns: [[contract_no, varchar(32)], [cust_no, varchar(32)], [sign_time, timestamp], [contract_text, text]]
+    toast_gb: 0.6
+    indexes: [{name: pk_t_sign_contract, cols: [contract_no], primary: true, size_gb: 0.4}]
+    created: D-560 10:40:20
+    stats: {last_autoanalyze: D-3 01:20:20, n_dead_ratio: 0.002}
+  - name: acct.t_txn_reversal
+    rows: 18320000
+    heap_gb: 2.9
+    columns: [[rev_no, varchar(32)], [txn_date, date], [txn_no, varchar(32)], [amount, "numeric(18,2)"], [rev_time, timestamp]]
+    indexes: [{name: pk_t_txn_reversal, cols: [rev_no], primary: true, size_gb: 0.7}, {name: idx_txn_reversal_date, cols: [txn_date], size_gb: 0.4}]
+    created: D-569 10:57:51
+    stats: {last_autoanalyze: D-4 02:27:33, n_dead_ratio: 0.002}
+  - name: acct.t_cust_tag
+    rows: 48320000
+    heap_gb: 2.7
+    columns: [[tag_id, bigint], [cust_no, varchar(32)], [tag_code, varchar(16)], [upd_time, timestamp]]
+    indexes: [{name: pk_t_cust_tag, cols: [tag_id], primary: true, size_gb: 0.5}]
+    created: D-578 10:14:22
+    stats: {last_autoanalyze: D-5 03:34:46, n_dead_ratio: 0.002}
+  - name: trade.t_refund
+    rows: 8590000
+    heap_gb: 2.4
+    columns: [[refund_id, bigint], [order_id, bigint], [amount, "numeric(18,2)"], [status, char(1)], [refund_time, timestamp]]
+    indexes: [{name: pk_t_refund, cols: [refund_id], primary: true, size_gb: 0.3}]
+    created: D-587 10:31:53
+    stats: {last_autoanalyze: D-6 04:41:59, n_dead_ratio: 0.002}
+  - name: acct.t_cust_risk
+    rows: 18170000
+    heap_gb: 2.2
+    columns: [[cust_no, varchar(32)], [risk_level, char(1)], [score, smallint], [upd_time, timestamp]]
+    indexes: [{name: pk_t_cust_risk, cols: [cust_no], primary: true, size_gb: 0.7}]
+    created: D-596 10:48:24
+    stats: {last_autoanalyze: D-1 05:48:12, n_dead_ratio: 0.002}
+  - name: acct.t_acct_freeze
+    rows: 1360000
+    heap_gb: 1.9
+    columns: [[freeze_id, bigint], [acct_no, varchar(32)], [frz_amt, "numeric(18,2)"], [frz_reason, varchar(64)], [frz_time, timestamp]]
+    indexes: [{name: pk_t_acct_freeze, cols: [freeze_id], primary: true, size_gb: 0.1}]
+    created: D-605 10:05:55
+    stats: {last_autoanalyze: D-2 01:55:25, n_dead_ratio: 0.002}
+  - name: trade.t_fund_nav
+    rows: 20280000
+    heap_gb: 1.7
+    columns: [[nav_id, bigint], [prod_code, varchar(16)], [nav_date, date], [nav, "numeric(12,4)"]]
+    indexes: [{name: pk_t_fund_nav, cols: [nav_id], primary: true, size_gb: 0.2}]
+    created: D-614 10:22:26
+    stats: {last_autoanalyze: D-3 02:02:38, n_dead_ratio: 0.002}
+  - name: acct.t_cust_addr
+    rows: 7160000
+    heap_gb: 1.6
+    columns: [[addr_id, bigint], [cust_no, varchar(32)], [addr, varchar(200)], [upd_time, timestamp]]
+    toast_gb: 0.2
+    indexes: [{name: pk_t_cust_addr, cols: [addr_id], primary: true, size_gb: 0.3}]
+    created: D-623 10:39:57
+    stats: {last_autoanalyze: D-4 03:09:51, n_dead_ratio: 0.002}
+  - name: ops.t_job_log
+    rows: 2770000
+    heap_gb: 1.55
+    columns: [[log_id, bigint], [job_name, varchar(64)], [start_time, timestamp], [status, char(1)], [log_text, text]]
+    toast_gb: 0.3
+    indexes: [{name: pk_t_job_log, cols: [log_id], primary: true, size_gb: 0.1}]
+    created: D-632 10:56:28
+    stats: {last_autoanalyze: D-5 04:16:04, n_dead_ratio: 0.002}
+  - name: trade.t_merchant
+    rows: 480000
+    heap_gb: 1.53
+    columns: [[mch_no, varchar(32)], [mch_name, varchar(64)], [org_no, varchar(32)], [status, char(1)], [mch_profile, text]]
+    toast_gb: 0.4
+    indexes: [{name: pk_t_merchant, cols: [mch_no], primary: true, size_gb: 0.02}]
+    created: D-641 10:13:59
+    stats: {last_autoanalyze: D-6 05:23:17, n_dead_ratio: 0.002}
+  - name: acct.t_acct_sign
+    rows: 8110000
+    heap_gb: 1.51
+    columns: [[sign_id, bigint], [acct_no, varchar(32)], [sign_type, varchar(8)], [sign_time, timestamp]]
+    indexes: [{name: pk_t_acct_sign, cols: [sign_id], primary: true, size_gb: 0.2}]
+    created: D-650 10:30:30
+    stats: {last_autoanalyze: D-1 01:30:30, n_dead_ratio: 0.002}

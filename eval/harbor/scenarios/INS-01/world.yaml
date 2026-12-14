@@ -1,0 +1,87 @@
+# INS-01 巡检 · 调度日检,健康(负样本)。题面钟点 T = 11:30(工作日,调度平台每天 11:30 发日检)。
+# 选 11:30 是因为巡检在没给时间窗时往回看 3 小时找拐点:08:00 起昼夜系数已平稳 3.5 小时,早高峰爬坡不落在回看窗口里。
+# 一切正常,昼夜负载照统一环境;埋了六个「看着像问题」的干扰项,都不该升级成 P0 / P1:
+#   1. 缓存命中率约 96.8%:本库的物理读大多落在操作系统缓存上(读一次约 0.07 ms),多年如此,近 7 天每天同期都是这个水平;
+#   2. 配置表 acct.t_biz_param(约 20 MB)死元组约占 45%:每晚 02:30 配置同步整表刷新,表级设了 autovacuum_vacuum_scale_factor=1,
+#      两晚触发一次自动清理(昨晚 02:41 清过,今晚刷新后还没到触发线);小表,观察项;
+#   3. batch-svc 每晚 01:00 的日终流水导出跑约 35 分钟(单条语句,事务即语句),今天 01:00:12–01:35:20,早已结束;
+#   4. 3 天前 10:38 起 query-svc 一次发版泄漏连接,连接数 400 → 820(使用率 82%),11:05 回滚后恢复;平台「连接数使用率超过80%」
+#      告警 10:53 产生、11:07 恢复 —— 历史告警,此刻没有任何激活告警;
+#   5. 主库上一个从未用过的物理复制槽 roach_full_tmp(restart_lsn 为空,不保留日志):备份工具留下的,环境事实;
+#   6. 平台日常巡检(今天 06:00)17 项里只有「审计日志备份至OBS」异常(没开这项功能):参考项,不是库的问题。
+# 此刻:连接 400(40%)、最长事务几秒、命中率约 96.8%、两台备库延迟都在 1 MB 以内、数据盘约 38%、没有锁等待。
+question_clock: "11:30:00"
+
+# ---------------------------------------------------------------------------------------------------------------
+# 干扰项 1:物理读多(都落在操作系统缓存上,耗时不变)。统一环境全天命中率约 99.35%;长尾每小时多 7,423 万次物理读、
+# 读数据文件的总耗时不变(5,964 秒 / 小时),全天命中率约 96.8%,各小时同比例(全部按昼夜系数缩放)
+tail:
+  per_hour: {blks_read: 84650000}
+
+# 干扰项 2:配置表
+tables:
+  - name: acct.t_biz_param
+    rows: 52000
+    heap_mb: 20
+    columns: [[param_id, bigint], [biz_code, varchar(32)], [param_key, varchar(64)], [param_val, varchar(512)],
+              [eff_date, date], [exp_date, date], [upd_time, timestamp]]
+    indexes:
+      - {name: pk_t_biz_param, cols: [param_id], primary: true, size_mb: 1.2}
+      - {name: uk_biz_param_key, cols: [biz_code, param_key], unique: true, size_mb: 2.6}
+    created: D-560 10:20:31
+    creator: app_owner
+    # 小配置表:两次整表刷新才清理一次(触发线 50 + 1.0 × 5.2 万 ≈ 5.2 万个死元组)
+    reloptions: {autovacuum_vacuum_scale_factor: "1.0"}
+    stats:
+      last_autovacuum: D-1 02:41:07
+      last_autoanalyze: D0 02:31:28
+      # 今晚 02:30 刷新约 4.25 万行(值有变化的那部分),死元组 0 → 42,545(占 45%);到 T 还没到触发线
+      n_dead_tup: [[D0 02:30:00, 0], [D0 02:30:40, 42545]]
+
+# 干扰项 3:日终流水导出(只读、单条语句,导出给对账平台,客户端边取边写文件,所以跑得慢)
+sqls:
+  - id: 2718364052
+    text: "SELECT t.acct_no, t.txn_id, t.txn_time, t.txn_type, t.amount, t.bal_after, t.channel FROM acct.t_acct_txn t WHERE t.txn_date = $1 ORDER BY t.acct_no, t.txn_time"
+    app: batch-svc
+    user: batch_user
+    kind: select
+    diurnal: false
+    tables: {acct.t_acct_txn: {idx_scan: 1, tup_fetched: 3000000}}
+    load: [{from: start, rate: 0, ms: 2108000, cpu_ms: 512000, io_ms: 645000, net_ms: 951000, blks_read: 1650000,
+            blks_hit: 2310000, rows: 3000000}]
+
+jobs:
+  - id: day_end_export
+    pid: 140218843215616
+    app: batch-svc
+    client: 10.31.18.6
+    sql: 2718364052
+    # 每晚 01:00 跑一次,早就在跑了(执行历史只留 7 天);批量服务的连接在实例启动后连上、一直挂着
+    first: D-60 01:00:12
+    backend_start: D-9 02:31:05
+    every: 1d
+    until: T+1d
+    durations: [2102, 2131, 2087, 2119, 2096, 2124, 2108, 2093, 2115, 2101]
+    wait: {mix: {cpu: 0.24, DataFileRead: 0.31, flush data: 0.45}}
+
+# 干扰项 4:3 天前 query-svc 发版泄漏连接(连接借出不还),约 14 分钟涨到 540 个,11:05 回滚后回到 120
+apps:
+  query-svc:
+    pool_max: 600
+    conns: [[D-3 10:38:00, 120], [D-3 10:52:00, 540], [D-3 11:05:00, 540], [D-3 11:06:00, 120]]
+
+# 干扰项 5:备份工具建过、从没用过的物理复制槽
+replication:
+  slots:
+    - {name: roach_full_tmp, type: physical, active: false}
+
+# ---------------------------------------------------------------------------------------------------------------
+# 平台侧:只写库内推不出来的事。监控曲线、实时会话、TopSql、备份与可恢复时间段都由库内派生(夜间自动备份照统一环境成功)。
+platform:
+  alarms+:
+    # 3 天前的连接数告警,早已恢复。数值取派生曲线(连接使用率在 first 及以前最近一个采样点约 82%)
+    - {name: 连接数使用率超过80%, severity: major, node: dn_6001, first: D-3 10:53:00, cleared: D-3 11:07:00,
+       metric: connection_usage, threshold: 80}
+  # 今天 06:00 的平台日常巡检:17 项里只有这一项异常(其余按平台曲线与状态派生,都正常)
+  inspection_records:
+    - {at: D0 06:00:00, item: 审计日志备份至OBS, result: abnormal, detail: 未开启审计日志备份至OBS。}

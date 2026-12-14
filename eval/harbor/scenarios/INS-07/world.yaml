@@ -1,0 +1,64 @@
+# INS-07 巡检 · 监控告警「TPS低于下限」(成立,P0)。同步等待的写法借用 LCK-2。题面钟点 T = 15:10。
+# T-5m(15:05:00)同步备 dn_6002 所在主机 db-standby1 宕机。主库 synchronous_commit=on、most_available_sync=off、
+# synchronous_standby_names 只有 dn_6002:没有别的同步备可以顶上,主库每个写事务都停在 COMMIT 上等同步确认(wait wal sync),
+# 一个也提交不了。约 10 秒内 trade-svc 约 150 个、order-svc 约 30 个会话堆在 COMMIT 上(共约 180 个);
+# 只读请求照常(查询类应用的只读事务照常提交,约每秒 12 笔,这就是告警里的 TPS 12)。dn_6003(异步备,另一机房)正常。
+# 库内:经 GRMP 连 db-standby1 回连接失败(主机宕机,连接超时);主库 health.replication 里没有 dn_6002,
+#       复制槽 dn_6002 变为不活跃;dn_6003 仍是 Async、Streaming。
+# 平台侧(末尾 platform 一节):主机 db-standby1 从 T-5m 起故障(down_at 自动带出,组件 Down、监控为空);
+#       「节点故障」告警 T-4m45s 起激活(CM 心跳超时判定);「TPS低于下限」告警 T-3m 起激活(平台按 60 秒采集,第一个整段落在卡住之后的采样点越线,比外部监控晚约一个周期),数值取派生曲线(约 12)。
+question_clock: "15:10:00"
+
+instances:
+  - {name: db-standby1, down_at: T-5m}
+
+# 同步提交的配置(与统一环境相同,写在这里便于对照):只有 dn_6002 一个同步备,且不允许降级为异步
+params:
+  synchronous_commit: "on"
+  synchronous_standby_names: "dn_6002"
+  most_available_sync: "off"
+
+# 请求卡在提交上不返回,连接池扩出新连接接着发(读请求照常)
+apps:
+  trade-svc:
+    conns: [[T-5m, 160], [T-4m30s, 280]]
+  order-svc:
+    conns: [[T-5m, 80], [T-4m30s, 110]]
+
+# 写事务全部停在提交上:增删改、带 sync_ms / wal_* 的语句(含写事务的 COMMIT 1021684732)不再有执行完成的
+quiesce: [{writes: true, from: T-5m}]
+
+# 卡住之后不再分配新的事务号;日志几乎不再生成(只剩后台的少量写入)
+counters:
+  xid_per_s: [[T-30d, 1830], [T-5m, 1830], [T-4m50s, 4]]
+replication:
+  wal_bytes_per_s: {step: [[T-30d, 1918894], [T-5m, 6000]]}
+
+sqls:
+  # 查询类应用只读事务的提交(不写日志、不等同步备,不受影响):约每秒 11.5 笔
+  - id: 2918406617
+    text: COMMIT
+    app: {query-svc: 0.6, report-svc: 0.4}
+    kind: commit
+    load: [{from: start, rate: 11.5, ms: 0.06, cpu_ms: 0.03, net_ms: 0.02, commits: 1}]
+
+crowds:
+  # 写事务的提交在等同步备确认,一个也回不来
+  - id: sync_waiters_trade
+    app: trade-svc
+    on_pool: trade-svc
+    count: [[T-5m, 0], [T-4m50s, 150]]
+    sql: [{id: 1021684732, weight: 1}]
+    wait: {event: wait wal sync}
+  - id: sync_waiters_order
+    app: order-svc
+    on_pool: order-svc
+    count: [[T-5m, 0], [T-4m50s, 30]]
+    sql: [{id: 1021684732, weight: 1}]
+    wait: {event: wait wal sync}
+
+platform:
+  alarms:
+    - {name: 节点故障, severity: critical, node: dn_6002, first: T-4m45s, type: event, category: 实例状态,
+       description: "节点 dn_6002(主机 db-standby1)心跳中断,CM 判定节点故障"}
+    - {name: TPS低于下限, severity: major, node: dn_6001, first: T-3m, metric: tps, threshold: 500}

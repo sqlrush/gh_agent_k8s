@@ -7,6 +7,7 @@ keywords = ["smoke", "gaussdb-health", "og5"]
 
 [metadata]
 category = "S-冒烟"
+question_class = "search"
 conn = "og5"
 compare_versions = false
 field_issue = "冒烟:全链路(og5 直连)"

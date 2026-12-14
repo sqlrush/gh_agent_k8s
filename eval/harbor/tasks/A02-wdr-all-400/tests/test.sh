@@ -2,6 +2,7 @@
 # 共享验证器入口。正本 eval/harbor/lib/test.sh,bin/sync_lib.sh 同步到每道题的 tests/。
 # Harbor 在智能体跑完后,于同一个容器里(verifier.environment_mode = shared)以容器默认用户执行它。
 #   1. 从轨迹抽出最终回答 → /logs/verifier/answer.md、执行过的命令与输出 → evidence.md(评委读这两份);
+#      回放题再把参考答案里的时刻占位符按锚点渲染 → reference.md(gsdb_scene_time.py);
 #   2. rewardkit 跑 tests/ 下的 gates/(硬门槛)与 quality/(软检查 + 评委)→ reward.json / reward-details.json;
 #   3. reward = gates 全过 ? quality : 0(gsdb_rk.finalize)。
 # rewardkit 装在镜像的 /opt/rk(独立 venv),不用 uvx:容器里现装要出网,且与被测 Python 混在一起。
@@ -15,6 +16,13 @@ mkdir -p "$OUT"
 # 评委的证据:执行过的命令与输出(不含技能说明书,见 gsdb_rk.evidence_text)
 "$RK" -I -c 'import sys; sys.path.insert(0, "/tests"); import gsdb_rk; print(gsdb_rk.evidence_text(gsdb_rk.load_trajectory(), db_path=gsdb_rk.OPENCODE_DB))' \
   > "$OUT/evidence.md" 2>> "$OUT/answer.err" || echo "抽取证据失败,见 answer.err" >&2
+# 回放题(场景时钟):参考答案里的 {{T-40m}} 这类时刻占位符按锚点(回放 mock 写的 replay-anchor.json)渲染成真实时刻,
+# 写到 $OUT/reference.md(回放题的 judge.toml 读它);没有占位符的题原样复制、不要锚点,评委照旧读 /tests/reference.md。
+# 有占位符却渲染不了(锚点缺失 / 写法不对)就不出分:宁可判验证器出错,也不把没渲染的占位符交给评委
+if [ -f /tests/gsdb_scene_time.py ] && [ -f /tests/reference.md ]; then
+  "$RK" -I /tests/gsdb_scene_time.py /tests/reference.md "$OUT/reference.md" 2>> "$OUT/answer.err" \
+    || { echo "参考答案的时刻占位符渲染失败(见 answer.err),不写 reward —— Harbor 会判验证器出错" >&2; exit 1; }
+fi
 
 # EVAL_NO_JUDGE=1:只跑程序检查(复制一份 tests/,去掉评委 toml,reward.toml 保留),质量分只剩程序软检查
 TESTS=/tests

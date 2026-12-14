@@ -146,12 +146,12 @@ timedatectl | grep synchronized
 
 ## 第 1 步：下载安装包并校验
 
-在能上外网的电脑上，打开发布页 <https://github.com/sqlrush/gh_gs_k8s_agent/releases/tag/agent-v1.7.0>，下载这 7 个文件（共约【待补：实测总大小】）：
+在能上外网的电脑上，打开发布页 <https://github.com/sqlrush/gh_gs_k8s_agent/releases/tag/agent-v1.7.0>，下载这 7 个文件（共约 1.3 GB）：
 
 | 文件 | 大小 | 内容 |
 |---|---|---|
-| `gaussdb-agent-v1.7.0-oc1.18.27-arm64.tar.gz` | 【待补：实测大小】 | 6 个 K8s 镜像（v1.7.0 起多了巡检 inspect） |
-| `gaussdb-agent-v1.7.0-oc1.18.27-e2b-arm64.oci.tar` | 935 MB | 2 个沙箱模板镜像（已预装平台建模板要的系统包，平台不通外网也能建） |
+| `gaussdb-agent-v1.7.0-oc1.18.27-arm64.tar.gz` | 449 MB | 6 个 K8s 镜像（v1.7.0 起多了巡检 inspect） |
+| `gaussdb-agent-v1.7.0-oc1.18.27-e2b-arm64.oci.tar` | 897 MB | 2 个沙箱模板镜像（已预装平台建模板要的系统包，平台不通外网也能建） |
 | `gaussdb-agent-v1.7.0-oc1.18.27-k8s.tar.gz` | 1 MB | 部署清单、小工具和全部手册 |
 | 以上三个文件各自的 `.sha256` | 很小 | 校验值 |
 | `e2b-agent-v1.7.0.tar.gz` | 很小 | 模板注册脚本 |

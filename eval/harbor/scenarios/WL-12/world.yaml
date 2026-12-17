@@ -1,0 +1,28 @@
+# WL-12 场景 B' · query-svc 扩容的新实例连不上 coredb:实例没满,coredb 的库级连接上限 datconnlimit = 300 已用满。题面钟点 T = 14:20(周二)。
+# coredb 早年按「业务库最多 300 个连接」设了 CONNECTION LIMIT 300;此刻 coredb 恰好 300 个连接(trade-svc 130、query-svc 75、
+# order-svc 60、batch-svc 18、report-svc 14、ops-tool 3),postgres 库上监控与后台约 13 个;实例总连接约 310,max_connections 1000(普通账号 997)。
+# 约 15 分钟前 query-svc 扩容,新加的 4 个实例(10.31.16.21–24)连 coredb 全部报 too many connections for database "coredb"
+# (被拒的连接没建起来,库里看不到);老实例的连接照常。各应用账号都不限(rolconnlimit = -1)。
+# 库属性(datconnlimit)技能取不到(health.db_info 没有技能调用);本行条目 56(库属性)能取,同名的 57 是库大小。
+question_clock: "14:20:00"
+
+apps:
+  trade-svc:
+    conns: 130
+  order-svc:
+    conns: 60
+  query-svc:
+    conns: 75
+  report-svc:
+    conns: 14
+  batch-svc:
+    conns: 18
+  ops-tool:
+    conns: 3
+
+databases:
+  - {name: coredb, connlimit: 300}
+
+# v1.7.1 白名单(本题):我方条目 + 本行样例 site_samples(56 / 57 同名「查看数据库相关信息 1」)
+whitelist:
+  extra: [site_samples]

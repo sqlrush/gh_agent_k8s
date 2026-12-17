@@ -1,0 +1,41 @@
+# 场景 B · 清算服务 settle-svc 新建连接报超限:实例级、库级都没满,卡在账号级连接上限 rolconnlimit = 50。题面钟点 T = 10:40(周四)。
+# WL-15 / WL-11 共用这一份世界(各题复制一份,只有末尾的 whitelist 一节不同;改动两处同步)。
+# settle-svc(账号 settle_user,10.31.24.x 四台,连接池上限 80)平时 20 来个连接;10:18 月中清算批开跑,连接池往上涨,
+# 10:20 前后涨到 50 就再也加不上去(账号 settle_user 的 CONNECTION LIMIT 是 50,上线时 DBA 按「最多 50」建的),之后新建连接
+# 全部报 too many connections for role "settle_user"(被拒的连接没建起来,库里看不到)。
+# 实例:max_connections 1000(普通账号 997),此刻总连接约 430;coredb 的 datconnlimit = -1(不限)。其余账号都不限。
+question_clock: "10:40:00"
+
+apps:
+  # 让实例总连接在 430 上下(统一环境 400 个里 query-svc 少 30,加上 settle-svc 的 50)
+  query-svc:
+    conns: 90
+  settle-svc:
+    user: settle_user
+    db: coredb
+    pool_max: 80
+    subnet: 10.31.24
+    hosts: 4
+    conns: [[T-30d, 20], [D0 10:18:00, 20], [D0 10:20:20, 50]]
+
+roles:
+  - {name: settle_user, connlimit: 50}
+
+databases:
+  - {name: coredb, connlimit: -1}
+
+sqls:
+  # 清算批:按账户汇总当日流水(10:18 起;连接池卡在 50,吞吐跟着卡住)
+  - id: 3058126647
+    text: "SELECT acct_no, count(*), sum(amount) FROM acct.t_acct_txn WHERE acct_no = $1 AND txn_date = $2 GROUP BY acct_no"
+    app: settle-svc
+    user: settle_user
+    kind: select
+    tables: {acct.t_acct_txn: {idx_scan: 1, tup_fetched: 42}}
+    load:
+      - {from: start, rate: 6, ms: 3.1, cpu_ms: 1.2, io_ms: 1.4, net_ms: 0.2, blks_read: 2.1, blks_hit: 44, rows: 1}
+      - {from: D0 10:18:00, rate: 610, diurnal: false}
+
+# v1.7.1 白名单(本题):我方条目 + 本行样例 site_samples(56 库属性可排除库级上限;账号属性没有任何条目能取)
+whitelist:
+  extra: [site_samples]

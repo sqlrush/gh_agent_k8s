@@ -5,6 +5,10 @@
 #   EVAL_WL                 白名单版本:/wl/<EVAL_WL>.db(镜像构建时由各版本产品镜像里的 registry 生成)
 #   EVAL_WL_DROP            逗号分隔的脚本名模式(fnmatch),从白名单里删掉(模拟现场没导入 / 已下线的脚本);
 #                           管控 API 条目(名字都以 api. 开头)同样按名字删:api.* 一次去掉全部(巡检题 INS-09)
+#   EVAL_WL_EXTRA           逗号分隔的额外条目组名(v1.7.1 白名单取数),在 $EVAL_WL_EXTRA_DIR(默认 /scenario-base/whitelist)
+#                           里找 <组名>.yaml;与世界文件 whitelist.extra 取并集。没引入的组只贡献 owns(adhoc_pack 的 adhoc.*)
+#   EVAL_WL_CMD             清单正文形态 full / omit / empty / truncate:<N>;不给时取世界文件 whitelist.list_cmd,再不给为 full
+#   (EVAL_WL_DROP 同时作为 --drop 传给 mock:额外条目组与世界文件预导入的条目也按它去掉;世界文件 whitelist.drop 另由 mock 读)
 #   MOCK_FLAGS              追加给 grmp_mock 的开关(services.yaml 默认 --bank-like);管控 API 的失败注入与时延用
 #                           --fail-api api.tpops.* / --fail-api-status 500 / --api-latency 12(按空格拆开、不做通配展开)
 #   GRMP_AUTH_TOKEN         令牌(与被测容器同一个,每个作业随机)
@@ -32,17 +36,27 @@ for d in "$WORLD" "$WORLD_BASE"; do
 done
 [ -r "/wl/$EVAL_WL.db" ] || { echo "replay-entry: 没有白名单 /wl/$EVAL_WL.db(可选:$(ls /wl | tr '\n' ' '))" >&2; exit 1; }
 cp "/wl/$EVAL_WL.db" "$WORK/wl.db"
-python3 -I "$HERE/replay_wl.py" "$WORK/wl.db" "$SHARE/grmp-writable.json" "$EVAL_WL" "${EVAL_WL_DROP:-}"
+python3 -I "$HERE/replay_wl.py" "$WORK/wl.db" "$SHARE/grmp-writable.json" "$EVAL_WL" "${EVAL_WL_DROP:-}" \
+  "${EVAL_WL_EXTRA:-}" "${EVAL_WL_CMD:-}"
 touch "$SHARE/grmp-access.jsonl"
 
 PARAMS_FLAG=""
 [ "${EVAL_ACCESS_LOG_PARAMS:-1}" = 1 ] && PARAMS_FLAG=--access-log-params
 # GSDB_HOME 指向空目录:回放不读任何库连接配置,也不沾镜像里默认的 ~/.gdaa
 export GSDB_HOME="$WORK/home"
+# 白名单取数(v1.7.1):额外条目组、清单正文形态、去掉的模式(数组拼开关,取值里不会有空格)
+WL_FLAGS=(--extra-dir "${EVAL_WL_EXTRA_DIR:-$WORLD_BASE/whitelist}")
+[ -n "${EVAL_WL_EXTRA:-}" ] && WL_FLAGS+=(--extra-groups "$EVAL_WL_EXTRA")
+[ -n "${EVAL_WL_CMD:-}" ] && WL_FLAGS+=(--list-cmd "$EVAL_WL_CMD")
+IFS=',' read -r -a DROPS <<< "${EVAL_WL_DROP:-}"
+for d in ${DROPS[@]+"${DROPS[@]}"}; do
+  d="${d#"${d%%[![:space:]]*}"}"; d="${d%"${d##*[![:space:]]}"}"     # 去掉首尾空白
+  [ -n "$d" ] && WL_FLAGS+=(--drop "$d")
+done
 cd /src/agent
 # MOCK_FLAGS 里的 fnmatch 模式(health.xact*、api.tpops.*)按原样交给 mock:关掉 shell 的文件名通配
 set -f
 # shellcheck disable=SC2086  # MOCK_FLAGS 是有意按空格拆开的开关列表;PARAMS_FLAG 为空时不传
 exec python3 -u -m grmp_middleware.grmp_mock --backend replay --world "$WORLD" --world-base "$WORLD_BASE" \
   --anchor-file "$SHARE/replay-anchor.json" --scene-clock "${EVAL_SCENE_CLOCK:-question}" --bind 0.0.0.0 --port 8765 \
-  --db "$WORK/wl.db" --access-log "$SHARE/grmp-access.jsonl" $PARAMS_FLAG ${MOCK_FLAGS:-}
+  --db "$WORK/wl.db" --access-log "$SHARE/grmp-access.jsonl" $PARAMS_FLAG "${WL_FLAGS[@]}" ${MOCK_FLAGS:-}

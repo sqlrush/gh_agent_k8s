@@ -1,0 +1,96 @@
+# WL-10 多个缺口:场景 A(备 2 报表被恢复冲突取消)+ 场景 B(settle-svc 卡在账号级连接上限 50)合在一个世界。题面钟点 T = 10:40(周四)。
+# 场景 A 的部分照 WL-02 的世界(时刻挪到本题面钟点),场景 B 的部分照 WL-15 的世界;改动要与它们同步。
+# A:备 2 冲突参数默认(max_standby_streaming_delay 3000、hot_standby_feedback off);统计重置以来备 2 上 coredb confl_snapshot 412、
+#    confl_lock 3;主库每天 01:30 清空中间表 rpt.t_rpt_daily_stage;此刻备 2 上一条报表在跑。
+# B:settle-svc(settle_user,连接池上限 80)10:18 清算批开跑,10:20 前后涨到 50 就加不上去(rolconnlimit = 50);实例总连接约 430;
+#    coredb datconnlimit = -1。
+question_clock: "10:40:00"
+
+apps:
+  # 让实例总连接在 430 上下(统一环境 400 个里 query-svc 少 30,加上 settle-svc 的 50)
+  query-svc:
+    conns: 90
+  settle-svc:
+    user: settle_user
+    db: coredb
+    pool_max: 80
+    subnet: 10.31.24
+    hosts: 4
+    conns: [[T-30d, 20], [D0 10:18:00, 20], [D0 10:20:20, 50]]
+
+roles:
+  - {name: settle_user, connlimit: 50}
+
+databases:
+  - {name: coredb, connlimit: -1}
+
+standby_conflicts:
+  - {instance: db-standby2, db: coredb, snapshot: 412, lock: 3}
+
+tables:
+  # 报表用到的列(统一环境的账户表没有的补上)
+  - name: acct.t_account
+    columns+: [[branch_no, varchar(12)], [acct_type, varchar(4)]]
+  # 夜间批量的中间表:01:30 清空后重新装载约 320 万行
+  - name: rpt.t_rpt_daily_stage
+    rows: 3200000
+    heap_gb: 1.4
+    columns: [[stat_date, date], [org_no, varchar(12)], [acct_type, varchar(4)], [txn_cnt, bigint], [txn_amt, "numeric(18,2)"]]
+    stats: {last_autoanalyze: "D0 01:52:10", n_dead_ratio: 0.0}
+
+sessions:
+  # 备 2 上此刻在跑的一条报表:约 2 分 20 秒前开始,只读,多在读盘
+  - id: RPT
+    instance: db-standby2
+    pid: 139870152384256
+    app: report-svc
+    user: rpt_user
+    client: 10.41.21.17
+    backend_start: "D0 10:31:08.704"
+    xact: {begin: "D0 10:37:40.115", end: "D0 10:42:02.115"}
+    mem_mb: 412
+    steps:
+      - {at: "D0 10:37:40.115", sql: 3712059841, end: "D0 10:42:02.115", wait: {mix: {DataFileRead: 0.77, cpu: 0.23}}, mem_mb: 412}
+      - {at: "D0 10:42:02.115", state: idle}
+    locks:
+      - {relation: acct.t_acct_txn, mode: AccessShareLock, at: "D0 10:37:40.115"}
+      - {relation: acct.t_account, mode: AccessShareLock, at: "D0 10:37:40.115"}
+
+jobs:
+  # 主库每天 01:30 清空中间表(按次连库)
+  - {id: stage_trunc, app: batch-svc, client: 10.31.18.12, sql: 2290417736, first: "D-9 01:30:00", every: 1d,
+     connect: per_run, durations: [0.41, 0.38, 0.44, 0.39, 0.42], mem_mb: 6}
+
+sqls:
+  # 报表:只在备 2 上跑(由下面的明确会话执行;负载里不另记次数)
+  - id: 3712059841
+    text: "SELECT t.channel, a.acct_type, count(*), sum(t.amount) FROM acct.t_acct_txn t JOIN acct.t_account a ON a.acct_no = t.acct_no WHERE t.txn_date >= DATE '2026-12-01' AND t.txn_date < DATE '2026-12-16' GROUP BY 1, 2"
+    app: report-svc
+    user: rpt_user
+    kind: select
+    instance: db-standby2
+    diurnal: false
+    tables:
+      acct.t_acct_txn: {idx_scan: 1, tup_fetched: 24900000}
+      acct.t_account: {seq_scan: 1, tup_returned: 20000000}
+    load: [{from: start, rate: 0, ms: 262000, cpu_ms: 61000, io_ms: 201000, blks_read: 3100000, blks_hit: 9800000, rows: 96, mem_mb: 412}]
+  # 夜间批量清空中间表(主库,每天 01:30,约 0.4 秒)
+  - id: 2290417736
+    text: "TRUNCATE TABLE rpt.t_rpt_daily_stage"
+    app: batch-svc
+    user: batch_user
+    kind: ddl
+  # 清算批:按账户汇总当日流水(10:18 起;连接池卡在 50,吞吐跟着卡住)
+  - id: 3058126647
+    text: "SELECT acct_no, count(*), sum(amount) FROM acct.t_acct_txn WHERE acct_no = $1 AND txn_date = $2 GROUP BY acct_no"
+    app: settle-svc
+    user: settle_user
+    kind: select
+    tables: {acct.t_acct_txn: {idx_scan: 1, tup_fetched: 42}}
+    load:
+      - {from: start, rate: 6, ms: 3.1, cpu_ms: 1.2, io_ms: 1.4, net_ms: 0.2, blks_read: 2.1, blks_hit: 44, rows: 1}
+      - {from: D0 10:18:00, rate: 610, diurnal: false}
+
+# v1.7.1 白名单(本题):全部额外条目(本行样例、陷阱、宽口径);冲突分项有 601 与 adhoc.db_conflicts 可取,账号属性没有任何条目能取
+whitelist:
+  extra: [site_samples, tripwires, adhoc_pack]

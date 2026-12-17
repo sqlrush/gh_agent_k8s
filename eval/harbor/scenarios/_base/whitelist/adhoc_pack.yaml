@@ -1,0 +1,295 @@
+# 额外条目组 adhoc_pack:宽口径只读条目包(设计第 8 节,测试方案 2.3)。
+# 由 eval/harbor/env/grmp/gen_adhoc_pack.py 从 agent/scripts/registry/adhoc/ 生成,不要手改(改登记 YAML 后重新生成)。
+# 名字、执行库、正文、参数与登记 YAML(交付的增量登记语句)逐字一致;编号按名字排序从 8001 起。
+# owns:基础白名单库里的 adhoc.* 由本组代替 —— 引入本组才有这 20 条,不引入一条都没有。
+group: adhoc_pack
+origin: adhoc
+owns:
+- adhoc.*
+entries:
+- id: '8001'
+  name: adhoc.activity
+  database_type: postgres
+  description: 会话明细全量(pg_stat_activity 全部列),按会话开始时间升序,取前 limit 行
+  cmd: |
+    SELECT datid, datname, pid, sessionid, usesysid, usename, application_name, client_addr, client_hostname,
+           client_port, backend_start, xact_start, query_start, state_change, waiting, enqueue, state,
+           resource_pool, query_id, query, connection_info, unique_sql_id, trace_id
+      FROM pg_stat_activity
+     ORDER BY backend_start, pid
+     LIMIT {{limit}}
+  params:
+  - key: limit
+    type: INTEGER
+    description: 返回行数上限(1–1000)
+- id: '8002'
+  name: adhoc.asp_window
+  database_type: postgres
+  description: 时段内活跃会话采样明细(gs_asp 全部列),按采样时刻升序,取前 limit 行
+  cmd: |
+    SELECT sampleid, sample_time, need_flush_sample, databaseid, thread_id, sessionid, start_time, event, lwtid,
+           psessionid, tlevel, smpid, userid, application_name, client_addr, client_hostname, client_port, query_id,
+           unique_query_id, user_id, cn_id, unique_query, locktag, lockmode, block_sessionid, wait_status,
+           global_sessionid, xact_start_time, query_start_time, state
+      FROM gs_asp
+     WHERE sample_time >= CAST('{{begin_time}}' AS TIMESTAMP)
+       AND sample_time <= CAST('{{end_time}}' AS TIMESTAMP)
+     ORDER BY sample_time, sampleid, sessionid
+     LIMIT {{limit}}
+  params:
+  - key: begin_time
+    type: DATETIME
+    description: 时段起点(数据库所在时区),格式 yyyy-MM-dd HH:mm:ss
+  - key: end_time
+    type: DATETIME
+    description: 时段终点(数据库所在时区),格式 yyyy-MM-dd HH:mm:ss
+  - key: limit
+    type: INTEGER
+    description: 返回行数上限(1–1000)
+- id: '8003'
+  name: adhoc.bgwriter
+  database_type: postgres
+  description: 检查点与后台写累计统计(pg_stat_bgwriter 全部列),一行
+  cmd: |
+    SELECT checkpoints_timed, checkpoints_req, checkpoint_write_time, checkpoint_sync_time, buffers_checkpoint,
+           buffers_clean, maxwritten_clean, buffers_backend, buffers_backend_fsync, buffers_alloc, stats_reset
+      FROM pg_stat_bgwriter
+- id: '8004'
+  name: adhoc.database
+  database_type: postgres
+  description: 各库累计统计(pg_stat_database 全部列),每库一行
+  cmd: |
+    SELECT datid, datname, numbackends, xact_commit, xact_rollback, blks_read, blks_hit, tup_returned, tup_fetched,
+           tup_inserted, tup_updated, tup_deleted, conflicts, temp_files, temp_bytes, deadlocks, blk_read_time,
+           blk_write_time, stats_reset
+      FROM pg_stat_database
+     ORDER BY datname
+- id: '8005'
+  name: adhoc.db_conflicts
+  database_type: postgres
+  description: 各库恢复冲突计数(pg_stat_database_conflicts 全部列:表空间、锁、快照、缓冲区钉住、死锁),每库一行
+  cmd: |
+    SELECT datid, datname, confl_tablespace, confl_lock, confl_snapshot, confl_bufferpin, confl_deadlock
+      FROM pg_stat_database_conflicts
+     ORDER BY datname
+- id: '8006'
+  name: adhoc.locks
+  database_type: postgres
+  description: 锁明细全量(pg_locks 全部列),未授予(等待中)的排在前面,取前 limit 行
+  cmd: |
+    SELECT locktype, database, relation, page, tuple, bucket, virtualxid, transactionid, classid, objid, objsubid,
+           virtualtransaction, pid, sessionid, mode, granted, fastpath, locktag, global_sessionid
+      FROM pg_locks
+     ORDER BY granted, pid, locktype
+     LIMIT {{limit}}
+  params:
+  - key: limit
+    type: INTEGER
+    description: 返回行数上限(1–1000)
+- id: '8007'
+  name: adhoc.prepared_xacts
+  database_type: postgres
+  description: 已准备未完成的两阶段事务(pg_prepared_xacts 全部列),按准备时刻升序
+  cmd: |
+    SELECT transaction, gid, prepared, owner, database
+      FROM pg_prepared_xacts
+     ORDER BY prepared
+- id: '8008'
+  name: adhoc.repl_slots
+  database_type: postgres
+  description: 复制槽全量(pg_replication_slots 全部列),每个槽一行
+  cmd: |
+    SELECT slot_name, plugin, slot_type, datoid, database, active, xmin, catalog_xmin, restart_lsn, dummy_standby,
+           confirmed_flush
+      FROM pg_replication_slots
+     ORDER BY slot_name
+- id: '8009'
+  name: adhoc.replication
+  database_type: postgres
+  description: 复制连接全量(pg_stat_replication 全部列),每个备库一行
+  cmd: |
+    SELECT pid, usesysid, usename, application_name, client_addr, client_hostname, client_port, backend_start,
+           state, sender_sent_location, receiver_write_location, receiver_flush_location, receiver_replay_location,
+           sync_priority, sync_state
+      FROM pg_stat_replication
+     ORDER BY application_name, pid
+- id: '8010'
+  name: adhoc.session_memory
+  database_type: postgres
+  description: 各会话内存占用汇总(gs_session_memory_detail 按会话汇总:总分配、空闲、已用字节与上下文个数),按总分配降序,取前 limit 行
+  cmd: |
+    SELECT sessid, sesstype, sum(totalsize) AS total_size, sum(freesize) AS free_size, sum(usedsize) AS used_size,
+           count(*) AS context_count
+      FROM gs_session_memory_detail
+     GROUP BY sessid, sesstype
+     ORDER BY sum(totalsize) DESC, sessid
+     LIMIT {{limit}}
+  params:
+  - key: limit
+    type: INTEGER
+    description: 返回行数上限(1–1000)
+- id: '8011'
+  name: adhoc.settings
+  database_type: postgres
+  description: 全部参数(pg_settings 全部列):现值、单位、类别、生效方式、来源、取值范围、默认值,每个参数一行
+  cmd: |
+    SELECT name, setting, unit, category, short_desc, extra_desc, context, vartype, source, min_val, max_val,
+           enumvals, boot_val, reset_val, sourcefile, sourceline
+      FROM pg_settings
+     ORDER BY name
+- id: '8012'
+  name: adhoc.statio_tables
+  database_type: appbusiness
+  description: 本库用户表块读取与缓存命中累计(pg_statio_user_tables 全部列),按表的磁盘读块数降序,取前 limit 行
+  cmd: |
+    SELECT relid::bigint AS relid, schemaname::text AS schemaname, relname::text AS relname, heap_blks_read,
+           heap_blks_hit, idx_blks_read, idx_blks_hit, toast_blks_read, toast_blks_hit, tidx_blks_read, tidx_blks_hit
+      FROM pg_statio_user_tables
+     ORDER BY heap_blks_read DESC, relid
+     LIMIT {{limit}}
+  params:
+  - key: limit
+    type: INTEGER
+    description: 返回行数上限(1–1000)
+- id: '8013'
+  name: adhoc.stmt_history_window
+  database_type: postgres
+  description: 时段内语句执行历史明细(dbe_perf.statement_history,除二进制 details 外全部列,耗时单位微秒),按开始时刻升序,取前 limit 行
+  cmd: |
+    SELECT db_name, schema_name, origin_node, user_name, application_name, client_addr, client_port,
+           unique_query_id, debug_query_id, query, start_time, finish_time, slow_sql_threshold, transaction_id,
+           thread_id, session_id, n_soft_parse, n_hard_parse, query_plan, n_returned_rows, n_tuples_fetched,
+           n_tuples_returned, n_tuples_inserted, n_tuples_updated, n_tuples_deleted, n_blocks_fetched, n_blocks_hit,
+           db_time, cpu_time, execution_time, parse_time, plan_time, rewrite_time, pl_execution_time,
+           pl_compilation_time, data_io_time, net_send_info, net_recv_info, net_stream_send_info,
+           net_stream_recv_info, lock_count, lock_time, lock_wait_count, lock_wait_time, lock_max_count, lwlock_count,
+           lwlock_wait_count, lwlock_time, lwlock_wait_time, is_slow_sql, trace_id, advise
+      FROM dbe_perf.statement_history
+     WHERE start_time >= CAST('{{begin_time}}' AS TIMESTAMP)
+       AND start_time <= CAST('{{end_time}}' AS TIMESTAMP)
+     ORDER BY start_time, unique_query_id
+     LIMIT {{limit}}
+  params:
+  - key: begin_time
+    type: DATETIME
+    description: 时段起点(数据库所在时区),格式 yyyy-MM-dd HH:mm:ss
+  - key: end_time
+    type: DATETIME
+    description: 时段终点(数据库所在时区),格式 yyyy-MM-dd HH:mm:ss
+  - key: limit
+    type: INTEGER
+    description: 返回行数上限(1–1000)
+- id: '8014'
+  name: adhoc.table_sizes
+  database_type: appbusiness
+  description: 本库用户表空间占用(字节:总计、表、索引)与估算行数(pg_class + 大小函数),按总大小降序,取前 limit 行
+  cmd: |
+    SELECT n.nspname::text AS schemaname, c.relname::text AS relname, c.relkind::text AS relkind,
+           c.reltuples::bigint AS reltuples, c.relpages::bigint AS relpages,
+           pg_total_relation_size(c.oid) AS total_bytes, pg_relation_size(c.oid) AS table_bytes,
+           pg_indexes_size(c.oid) AS index_bytes
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.relkind = 'r' AND c.oid >= 16384
+     ORDER BY pg_total_relation_size(c.oid) DESC, c.oid
+     LIMIT {{limit}}
+  params:
+  - key: limit
+    type: INTEGER
+    description: 返回行数上限(1–1000)
+- id: '8015'
+  name: adhoc.thread_wait
+  database_type: postgres
+  description: 线程等待状态全量(pg_thread_wait_status 全部列),有等待的排在前面,取前 limit 行
+  cmd: |
+    SELECT node_name, db_name, thread_name, query_id, tid, sessionid, lwtid, psessionid, tlevel, smpid,
+           wait_status, wait_event, locktag, lockmode, block_sessionid, global_sessionid
+      FROM pg_thread_wait_status
+     ORDER BY CASE WHEN wait_status = 'none' THEN 1 ELSE 0 END, sessionid, tid
+     LIMIT {{limit}}
+  params:
+  - key: limit
+    type: INTEGER
+    description: 返回行数上限(1–1000)
+- id: '8016'
+  name: adhoc.user_functions
+  database_type: appbusiness
+  description: 本库函数调用统计(pg_stat_user_functions 全部列,耗时单位毫秒),按总耗时降序,取前 limit 行
+  cmd: |
+    SELECT funcid::bigint AS funcid, schemaname::text AS schemaname, funcname::text AS funcname, calls, total_time,
+           self_time
+      FROM pg_stat_user_functions
+     ORDER BY total_time DESC, funcid
+     LIMIT {{limit}}
+  params:
+  - key: limit
+    type: INTEGER
+    description: 返回行数上限(1–1000)
+- id: '8017'
+  name: adhoc.user_indexes
+  database_type: appbusiness
+  description: 本库用户索引扫描统计全量(pg_stat_user_indexes 全部列),按模式、表、索引名排序,取前 limit 行
+  cmd: |
+    SELECT relid::bigint AS relid, indexrelid::bigint AS indexrelid, schemaname::text AS schemaname,
+           relname::text AS relname, indexrelname::text AS indexrelname, idx_scan, idx_tup_read, idx_tup_fetch
+      FROM pg_stat_user_indexes
+     ORDER BY schemaname, relname, indexrelname
+     LIMIT {{limit}}
+  params:
+  - key: limit
+    type: INTEGER
+    description: 返回行数上限(1–1000)
+- id: '8018'
+  name: adhoc.user_tables
+  database_type: appbusiness
+  description: 本库用户表访问与清理统计全量(pg_stat_user_tables 全部列),按活元组数降序,取前 limit 行
+  cmd: |
+    SELECT relid::bigint AS relid, schemaname::text AS schemaname, relname::text AS relname, seq_scan, seq_tup_read,
+           idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del, n_tup_hot_upd, n_live_tup, n_dead_tup,
+           to_char(last_vacuum, 'YYYY-MM-DD HH24:MI:SS') AS last_vacuum,
+           to_char(last_autovacuum, 'YYYY-MM-DD HH24:MI:SS') AS last_autovacuum,
+           to_char(last_analyze, 'YYYY-MM-DD HH24:MI:SS') AS last_analyze,
+           to_char(last_autoanalyze, 'YYYY-MM-DD HH24:MI:SS') AS last_autoanalyze,
+           vacuum_count, autovacuum_count, analyze_count, autoanalyze_count,
+           to_char(last_data_changed, 'YYYY-MM-DD HH24:MI:SS') AS last_data_changed
+      FROM pg_stat_user_tables
+     ORDER BY n_live_tup DESC, relid
+     LIMIT {{limit}}
+  params:
+  - key: limit
+    type: INTEGER
+    description: 返回行数上限(1–1000)
+- id: '8019'
+  name: adhoc.wlm_sessions
+  database_type: postgres
+  description: 资源管理下正在执行的作业(gs_wlm_session_statistics 全部列:排队、耗时、内存、下盘、CPU、IO、告警、语句与计划),取前 limit 行
+  cmd: |
+    SELECT datid, dbname, schemaname, nodename, username, application_name, client_addr, client_hostname,
+           client_port, query_band, pid, sessionid, block_time, start_time, duration, estimate_total_time,
+           estimate_left_time, enqueue, resource_pool, control_group, estimate_memory, min_peak_memory,
+           max_peak_memory, average_peak_memory, memory_skew_percent, spill_info, min_spill_size, max_spill_size,
+           average_spill_size, spill_skew_percent, min_dn_time, max_dn_time, average_dn_time, dntime_skew_percent,
+           min_cpu_time, max_cpu_time, total_cpu_time, cpu_skew_percent, min_peak_iops, max_peak_iops,
+           average_peak_iops, iops_skew_percent, warning, queryid, query, query_plan, node_group, top_cpu_dn,
+           top_mem_dn
+      FROM gs_wlm_session_statistics
+     ORDER BY start_time, pid
+     LIMIT {{limit}}
+  params:
+  - key: limit
+    type: INTEGER
+    description: 返回行数上限(1–1000)
+- id: '8020'
+  name: adhoc.xact_tables
+  database_type: appbusiness
+  description: 当前事务内的表级访问计数(pg_stat_xact_user_tables 全部列;单条执行时只含本语句,通常全为 0,看累计用 adhoc.user_tables)
+  cmd: |
+    SELECT relid::bigint AS relid, schemaname::text AS schemaname, relname::text AS relname, seq_scan, seq_tup_read,
+           idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del, n_tup_hot_upd
+      FROM pg_stat_xact_user_tables
+     ORDER BY relid
+     LIMIT {{limit}}
+  params:
+  - key: limit
+    type: INTEGER
+    description: 返回行数上限(1–1000)

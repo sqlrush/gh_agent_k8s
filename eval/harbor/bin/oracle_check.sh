@@ -127,7 +127,8 @@ verify_rc=0
 "${DC[@]}" exec -T "${EXEC_ENV[@]}" main bash -c '
 set -e
 V=/tmp/vt; rm -rf $V; mkdir -p $V/gates $V/quality
-cp /oracle/tests/*.py /oracle/tests/*.sql $V/ 2>/dev/null || true
+# *.json:WL 题(v1.7.1)生成时写的白名单正文清单 wl_bodies.json(判「复述内置 SQL」用;Harbor 正式跑是整个 tests/ 进容器)
+cp /oracle/tests/*.py /oracle/tests/*.sql /oracle/tests/*.json $V/ 2>/dev/null || true
 install -m 0444 /oracle/tests/gsdb_health_thresholds.md "$V/gsdb_health_thresholds.md"
 cp /oracle/tests/gates/checks.py /oracle/tests/gates/reward.toml $V/gates/
 cp /oracle/tests/quality/*.py "$V/quality/"

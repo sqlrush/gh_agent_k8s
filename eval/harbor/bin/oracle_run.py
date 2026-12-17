@@ -47,6 +47,10 @@ RECEIPT_SESSION = re.compile(r"--session ([a-z0-9]{4,16})(?![A-Za-z0-9_])")
 # triage.lock_chain、record:gaussdb-lockwait),@ 后缀比条目的 metric 或 category:巡检信息槽(phenomenon / time / object …)、
 # 诊断记录的指标名(概况、临时文件溢出 …)或维度(Database Stat、Load Profile …)
 EID = re.compile(r"\{eid:([^{}@\n]+?)(?:@([^{}@\n]+?))?\}")
+# 白名单条目编号占位符 {wl:名字}(v1.7.1):编号是白名单库装载时分配的(宽口径、按申请导入的条目每个环境都可能不同),
+# 取前面 whitelist.py search 输出里候选标题「#### #<编号> <名字>(…」的编号
+WL_CANDIDATE = re.compile(r"(?m)^#### #(\d+) (\S+?)(?=（|\()")
+WL_ID = re.compile(r"\{wl:([^{}\s]+)\}")
 
 
 def commands(path: Path) -> list[str]:
@@ -104,7 +108,19 @@ def bindings(output):
     window = SNAPSHOT_WINDOW.search(output)
     if window:
         found["begin_snap"], found["end_snap"] = window.groups()
+    for m in WL_CANDIDATE.finditer(output):
+        found.setdefault("wl:" + m.group(2), m.group(1))
     return found
+
+
+def expand_wl_ids(cmd: str, values: dict) -> str:
+    """{wl:名字} 换成前面检索输出里这条候选的编号;取不到抛 ValueError(不留空、不猜)。"""
+    def one(m: re.Match) -> str:
+        key = "wl:" + m.group(1)
+        if key not in values:
+            raise ValueError("前面的白名单检索输出里没有候选 %s" % m.group(1))
+        return values[key]
+    return WL_ID.sub(one, cmd)
 
 
 def _ledger_items(values: dict) -> tuple[str, list]:
@@ -173,6 +189,11 @@ def run_commands(solve: Path, steps: list[dict], env: dict | None = None) -> lis
             cmd = expand_eids(cmd, values)
         except ValueError as exc:
             errors.append("标准解第 %d 条的 {eid:…} 取不到:%s" % (i, exc))
+            break
+        try:
+            cmd = expand_wl_ids(cmd, values)
+        except ValueError as exc:
+            errors.append("标准解第 %d 条的 {wl:…} 取不到:%s" % (i, exc))
             break
         try:
             cmd = expand_scene_dates(cmd)
@@ -297,7 +318,8 @@ def fill_answer(answer: Path, outputs: str, errors: list[str]) -> tuple[str, lis
 
     text = re.sub(r"\{\{re:(.+?)\}\}", fill, answer.read_text(encoding="utf-8").strip())
     text = render_scene_times(text, errors)
-    if "{{" in text:
+    # 只认没换掉的 {{re:…}} / {{T…}}:WL 题标准回答里的申请区块本来就有 SQL 参数占位 {{db_name}} 与「`{{ }}` 为参数」
+    if re.search(r"\{\{\s*(?:re:|T\b)", text):
         errors.append("回答含有未解析的证据占位符")
     return text, missing
 

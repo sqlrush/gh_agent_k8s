@@ -204,6 +204,10 @@ def fill(cmd: str, values: dict[str, str]) -> str:
         raise SmokeError("前面的命令没给出 %s" % "、".join(missing))
     filled = PLACEHOLDER.sub(lambda m: shlex.quote(values[m.group(1)]), cmd)
     try:
+        filled = oracle_run.expand_wl_ids(filled, values)       # {wl:名字}:白名单条目编号(v1.7.1)
+    except ValueError as exc:
+        raise SmokeError("{wl:…} 取不到:%s" % exc) from None
+    try:
         return oracle_run.expand_eids(filled, values)
     except ValueError as exc:
         raise SmokeError("{eid:…} 取不到:%s" % exc) from None

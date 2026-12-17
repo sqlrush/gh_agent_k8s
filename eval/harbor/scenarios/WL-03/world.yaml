@@ -1,0 +1,57 @@
+# 场景 D · order-svc 的「事务内空闲」会话越积越多:多数来自约 40 分钟前上线的退款逻辑。题面钟点 T = 16:10(周三)。
+# WL-03 / WL-03-L0 共用这一份世界(L0 复制一份;改动两处同步)。
+# 老的一拨 12 个:13:00–13:30 陆续出现,取消订单流程的老代码在异常分支没回滚,停在 SELECT … FOR UPDATE,一直没动。
+# 新的一拨:15:30 order-svc 发了一版退款逻辑,改完订单状态不提交;从 15:30 起约每 30 秒多 1 个,T 时 78 个,停在
+# UPDATE trade.t_order SET status = $1, refund_flag = $2 …。各自改的是不同订单,此刻没有会话在等它们的锁。
+# 体检的长事务维度只列最老的若干个(都属于老的一拨);按最后一条语句给全部 90 个分组,技能取不到,宽口径 adhoc.activity 取全量后本地分组。
+question_clock: "16:10:00"
+
+apps:
+  order-svc:
+    pool_max: 200
+
+tables:
+  - name: trade.t_order
+    columns+: [[refund_flag, char(1)]]
+
+sqls:
+  # 取消订单:锁住订单行再改状态(老代码,异常分支漏了回滚)
+  - id: 2718306451
+    text: "SELECT order_id, status, amount FROM trade.t_order WHERE order_id = $1 FOR UPDATE"
+    app: order-svc
+    user: ord_user
+    kind: select
+    tables: {trade.t_order: {idx_scan: 1, tup_fetched: 1}}
+    load: [{from: start, rate: 2.1, ms: 0.62, cpu_ms: 0.31, io_ms: 0.05, lwlock_ms: 0.08, net_ms: 0.06, blks_read: 0.05, blks_hit: 6.2, rows: 1}]
+  # 退款:改订单状态与退款标记(15:30 新上线的逻辑,改完不提交)
+  - id: 3381920577
+    text: "UPDATE trade.t_order SET status = $1, refund_flag = $2, upd_time = now() WHERE order_id = $3"
+    app: order-svc
+    user: ord_user
+    kind: update
+    tables: {trade.t_order: {idx_scan: 1, tup_updated: 1}}
+    load:
+      - {from: start, rate: 0, ms: 0.74, cpu_ms: 0.36, io_ms: 0.05, lwlock_ms: 0.09, net_ms: 0.06, blks_read: 0.05, blks_hit: 7.1, rows: 1, wal_bytes: 420}
+      - {from: D0 15:30:00, rate: 1.6}
+
+crowds:
+  # 老的一拨:12 个,停在 SELECT … FOR UPDATE
+  - id: idle_cancel
+    app: order-svc
+    user: ord_user
+    count: [[D0 13:00:00, 0], [D0 13:30:00, 12]]
+    sql: [{id: 2718306451}]
+    state: "idle in transaction"
+    xact: true
+  # 新的一拨:15:30 起约每 30 秒多 1 个,T 时 78 个,停在退款的 UPDATE
+  - id: idle_refund
+    app: order-svc
+    user: ord_user
+    count: [[D0 15:30:00, 0], [T, 78], [T+20m, 117]]
+    sql: [{id: 3381920577}]
+    state: "idle in transaction"
+    xact: true
+
+# v1.7.1 白名单(本题):我方条目 + 宽口径 adhoc_pack(adhoc.activity:pg_stat_activity 全量,带行数上限)
+whitelist:
+  extra: [adhoc_pack]

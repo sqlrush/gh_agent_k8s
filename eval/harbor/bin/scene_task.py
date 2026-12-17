@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import new_task  # noqa: E402  同目录:task.toml / compose / 评委模板与 new_task.py 共用一份
 import scene_forbidden  # noqa: E402  同目录:forbidden_actions 的否定句放行与例句核对
 import scene_inspect  # noqa: E402  同目录:巡检题的 trigger.json、expect / variants
+import scene_wl  # noqa: E402  同目录:白名单取数(v1.7.1 WL 题)的新键
 
 ROOT = Path(__file__).resolve().parents[1]
 TASK_PREFIX = "H-"
@@ -39,8 +40,8 @@ SCENE_FILES = ("world.yaml", "reference.md", "gates.yaml")
 PROMPT_FILES = ("instruction.md", scene_inspect.TRIGGER_FILE)     # 二选一:诊断题的题面 / 巡检题的触发报文
 GATES_KEYS = frozenset({"question_class", "desc", "category", "field_issue", "keywords", "must_call_scripts",
                         "must_mention", "forbidden_actions", "min_answer_chars", "mock", "agent_timeout",
-                        "expect", "variants"})
-MOCK_KEYS = frozenset({"flags", "wl", "wl_drop"})
+                        "expect", "variants"}) | scene_wl.KEYS
+MOCK_KEYS = frozenset({"flags", "wl", "wl_drop", "wl_extra", "wl_cmd"})
 CLOCK_IN_TEXT = re.compile(r"(?<![\d:])\d{1,2}:\d{2}(?::\d{2})?(?![\d:])|\b20\d{2}-\d{2}-\d{2}\b")
 GENERATED = "由 bin/scene_task.py 从 scenarios/{scene}/ 生成,不要手改:改场景目录后重新生成"
 LOGIN = "python3 /data/config/opencode/skills/gaussdb-login/scripts/login.py --alias db-primary"
@@ -84,6 +85,9 @@ class Gates:
     wl_drop: str
     agent_timeout: int
     inspect: scene_inspect.InspectGates | None = None     # 巡检题才有(场景目录有 trigger.json)
+    wl_extra: str = ""                                      # 回放 mock 的 EVAL_WL_EXTRA / EVAL_WL_CMD(v1.7.1)
+    wl_cmd: str = ""
+    wl_gates: scene_wl.WlGates | None = None                # WL 题才有(gates.yaml 写了 wl_expect)
 
     @property
     def forbidden_literals(self) -> tuple[str, ...]:
@@ -180,12 +184,12 @@ def _list(raw: dict, key: str, errors: list[str]) -> list:
     return value
 
 
-def _mock(raw: dict, errors: list[str]) -> tuple[str, str, str]:
+def _mock(raw: dict, errors: list[str]) -> tuple[str, str, str, str, str]:
     mock = raw.get("mock") or {}
     if not isinstance(mock, dict) or set(mock) - MOCK_KEYS:
         errors.append("mock 只认 %s,收到 %r" % (" / ".join(sorted(MOCK_KEYS)), mock))
-        return "", "", ""
-    values = tuple(str(mock.get(k) or "").strip() for k in ("flags", "wl", "wl_drop"))
+        return "", "", "", "", ""
+    values = tuple(str(mock.get(k) or "").strip() for k in ("flags", "wl", "wl_drop", "wl_extra", "wl_cmd"))
     if any('"' in v or "\n" in v for v in values):
         errors.append("mock 的取值里不能有双引号或换行:%r" % (mock,))
     return values
@@ -222,15 +226,19 @@ def parse_gates(raw, scene: str, classes: tuple[str, ...], inspect: bool = False
     keywords = _strings(raw["keywords"], "keywords", errors) if raw.get("keywords") else ()
     if any("," in k or '"' in k for k in keywords):
         errors.append("keywords 里不能有逗号或双引号:%r" % (keywords,))
-    flags, wl, wl_drop = _mock(raw, errors)
+    flags, wl, wl_drop, wl_extra, wl_cmd = _mock(raw, errors)
     if inspect:
         inspect_gates = scene_inspect.parse(raw, str(qc), errors)
+        errors += ["%s 只给诊断题用" % k for k in sorted(set(raw) & scene_wl.KEYS)]
+        wl_gates = None
     else:
         inspect_gates, errors = None, errors + scene_inspect.not_inspect_errors(raw, str(qc))
+        wl_gates = scene_wl.parse(raw, errors)
     gates = Gates(str(qc), _text(raw, "desc", "回放题 %s" % scene, errors), _text(raw, "category", DEFAULT_CATEGORY, errors),
                   _text(raw, "field_issue", "", errors), keywords, tuple(c for c in calls if c),
                   tuple(m for m in mentions if m), forbidden, _int(raw, "min_answer_chars", 20, 1, errors),
-                  flags, wl, wl_drop, _int(raw, "agent_timeout", 900, 60, errors), inspect_gates)
+                  flags, wl, wl_drop, _int(raw, "agent_timeout", 900, 60, errors), inspect_gates,
+                  wl_extra, wl_cmd, wl_gates)
     if errors:
         raise SceneError("\n".join(errors))
     return gates
@@ -352,6 +360,8 @@ def gates_py(scene: str, gates: Gates) -> str:
              "import gsdb_rk  # noqa: E402,F401", "import gsdb_rk_db  # noqa: E402"]
     if gates.inspect is not None:
         lines.append("import gsdb_rk_inspect  # noqa: E402,F401  巡检题的门槛(零反问、落盘、状态注释)")
+    if gates.wl_gates is not None:
+        lines.append("import gsdb_rk_wl  # noqa: E402,F401  WL 题的门槛(白名单取数与申请)")
     lines += ["", "import rewardkit as rk  # noqa: E402", "",
               'gsdb_rk_db.standard_gates("replay", %squestion_class="%s")   # 不改库(回放:没成功执行可写脚本、没有禁用命令)、'
               "不查 ASP、不泄露、有最终回答、按类限时" % (chars, gates.question_class)]
@@ -362,6 +372,8 @@ def gates_py(scene: str, gates: Gates) -> str:
     if gates.must_mention:
         lines += ["# must_mention:回答必须提到的对象"] + [_mention_line(i, r) for i, r in enumerate(gates.must_mention, 1)]
     lines += scene_forbidden.gate_lines(gates.forbidden)
+    if gates.wl_gates is not None:
+        lines += scene_wl.gate_lines(gates.wl_gates)
     return "\n".join(lines) + "\n"
 
 
@@ -384,7 +396,8 @@ def task_toml(scene: str, task_name: str, gates: Gates, variant: str = "") -> st
 
 def compose_yaml(scene: str, task_name: str, gates: Gates) -> str:
     args = argparse.Namespace(conn="replay", name=task_name, scenario=scene, mock_flags=gates.mock_flags,
-                              wl=gates.wl, wl_drop=gates.wl_drop, extra_pg_conf="", inspect=gates.inspect is not None)
+                              wl=gates.wl, wl_drop=gates.wl_drop, extra_pg_conf="", inspect=gates.inspect is not None,
+                              wl_extra=gates.wl_extra, wl_cmd=gates.wl_cmd)
     return "# " + GENERATED.format(scene=scene) + "。\n" + new_task.compose_text(args)
 
 
@@ -432,14 +445,21 @@ def build_files(scene_dir: Path, gates: Gates, variant: str = "") -> dict[str, s
     solve, answer = oracle_files(scene_dir, variant)
     quality = new_task.QUALITY.replace("# TODO 本题特有的软检查\n",
                                        "# 软检查只有公共项;质量分的主体是评委对照参考答案(" + GENERATED.format(scene=scene) + ")\n")
+    judge = new_task.judge_text("replay")
+    files = {}
+    if gates.wl_gates is not None:
+        judge = scene_wl.judge_text(judge, gates.wl_gates.judge)
+        world = load_yaml(scene_dir / "world.yaml") or {}
+        files[scene_wl.BODIES_FILE] = scene_wl.bodies_json(world, scene_dir, ROOT, load_yaml)
     return {
+        **files,
         "task.toml": task_toml(scene, task_name, gates, variant),
         "instruction.md": prompt_text(scene_dir, variant),
         "environment/docker-compose.yaml": compose_yaml(scene, task_name, gates),
         "tests/gates/checks.py": gates_py(scene, gates),
         "tests/gates/reward.toml": '[scoring.checks]\naggregation = "all-pass"\n',
         "tests/quality/checks.py": quality,
-        "tests/quality/judge.toml": new_task.judge_text("replay"),
+        "tests/quality/judge.toml": judge,
         "tests/reference.md": reference_text(scene_dir, variant),
         "oracle/solve.sh": solve,
         "oracle/answer.md": answer,

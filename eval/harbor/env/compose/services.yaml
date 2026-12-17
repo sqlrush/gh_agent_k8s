@@ -33,6 +33,11 @@ services:
       EVAL_CONN_MODE: replay
       GRMP_AUTH_TOKEN: ${EVAL_GRMP_TOKEN:?}
       GRMP_PATH_PREFIX: /example/grmp/diagnostic/agent
+      # 白名单取数开关(v1.7.1,默认值同 IMPL-SPEC 第 2 节):回归组 GSDB_WL_MODE=off 等在 bin/run.sh 的环境里设
+      GSDB_WL_MODE: ${GSDB_WL_MODE:-full}
+      GSDB_WL_BUDGET: ${GSDB_WL_BUDGET:-3,4,2}
+      GSDB_WL_PROPOSAL_DISPLAY: ${GSDB_WL_PROPOSAL_DISPLAY:-answer}
+      GSDB_WL_PROPOSAL_DML: ${GSDB_WL_PROPOSAL_DML:-answer}
     volumes:
       - evalshare:/var/eval/share:ro
     depends_on:
@@ -89,7 +94,8 @@ services:
     shm_size: 512m
     mem_limit: 3g
 
-  # 中间件替身(env/grmp/)
+  # 中间件替身(env/grmp/)。白名单取数(v1.7.1)的额外条目组(scenarios/_base/whitelist)只读挂在 /wl-extra,
+  # 题目 compose 用 EVAL_WL_EXTRA / EVAL_WL_CMD / EVAL_WL_DROP 选组、选清单正文形态、去掉条目(见 mock-entry.sh)
   grmp:
     image: ${EVAL_GRMP_IMAGE:-gsdb-eval-grmp:latest}
     environment:
@@ -101,6 +107,7 @@ services:
       TZ: Asia/Shanghai
     volumes:
       - evalshare:/eval-share
+      - ../../scenarios/_base/whitelist:/wl-extra:ro
     depends_on:
       db: {condition: service_healthy}
     mem_limit: 512m

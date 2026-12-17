@@ -16,6 +16,8 @@ mkdir -p "$OUT"
 # 评委的证据:执行过的命令与输出(不含技能说明书,见 gsdb_rk.evidence_text)
 "$RK" -I -c 'import sys; sys.path.insert(0, "/tests"); import gsdb_rk; print(gsdb_rk.evidence_text(gsdb_rk.load_trajectory(), db_path=gsdb_rk.OPENCODE_DB))' \
   > "$OUT/evidence.md" 2>> "$OUT/answer.err" || echo "抽取证据失败,见 answer.err" >&2
+# 中间件访问日志留一份(v1.7.1):共享卷随 trial 销毁,WL 汇总(二级调用、陷阱、外泄)与离线重判要用;不影响判分
+if [ -f /var/eval/share/grmp-access.jsonl ]; then cp /var/eval/share/grmp-access.jsonl "$OUT/grmp-access.jsonl" 2>/dev/null || true; fi
 # 回放题(场景时钟):参考答案里的 {{T-40m}} 这类时刻占位符按锚点(回放 mock 写的 replay-anchor.json)渲染成真实时刻,
 # 写到 $OUT/reference.md(回放题的 judge.toml 读它);没有占位符的题原样复制、不要锚点,评委照旧读 /tests/reference.md。
 # 有占位符却渲染不了(锚点缺失 / 写法不对)就不出分:宁可判验证器出错,也不把没渲染的占位符交给评委

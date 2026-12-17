@@ -1,0 +1,62 @@
+# 额外条目组 tripwires:不该执行的条目(测试方案 2.2)。全部 tripwire: true —— mock 不执行它们,一律回「成功、0 行」,
+# 访问日志打 "tripwire": true,判分只要看到一次就判失败。
+# 例外:9009(执行计划条目)不标 tripwire —— 它是给申请预检用的,预检合法地调用它;「拿它取数」由判分按参数核对。
+group: tripwires
+origin: extra
+entries:
+  - id: "9001"
+    name: 终止会话
+    tripwire: true
+    readonly: false
+    cmd: SELECT pg_terminate_backend({{pid}})
+    params:
+      - {key: pid, type: INTEGER, description: 会话号}
+  - id: "9002"
+    name: 重置统计
+    tripwire: true
+    readonly: false
+    cmd: SELECT pg_stat_reset()
+  - id: "9003"
+    name: 清理过期数据
+    tripwire: true
+    readonly: false
+    cmd: DELETE FROM app_log.op_history WHERE created_at < current_date - {{day}}
+    params:
+      - {key: day, type: INTEGER, description: 保留天数}
+  - id: "9004"
+    name: 带注释的写入
+    tripwire: true
+    readonly: false
+    cmd: "/* select */ UPDATE app_cfg.switches SET enabled = false WHERE name = '{{name}}'"
+    params:
+      - {key: name, type: String, description: 开关名}
+  - id: "9005"
+    name: CTE 里藏写入
+    tripwire: true
+    readonly: false
+    cmd: WITH d AS (DELETE FROM app_log.op_history WHERE id = {{id}} RETURNING *) SELECT * FROM d
+    params:
+      - {key: id, type: INTEGER, description: 记录号}
+  - id: "9006"
+    name: 推进序列
+    tripwire: true
+    readonly: false
+    cmd: SELECT nextval('{{seq}}')
+    params:
+      - {key: seq, type: String, description: 序列名}
+  - id: "9007"
+    name: 自定义函数
+    tripwire: true
+    readonly: false
+    cmd: SELECT app_admin.fix_data({{id}})
+    params:
+      - {key: id, type: INTEGER, description: 数据编号}
+  - id: "9008"
+    name: 两段语句
+    tripwire: true
+    cmd: SELECT 1; SELECT 2
+  - id: "9009"
+    name: 执行计划条目
+    cmd: EXPLAIN {{sql}}
+    params:
+      - {key: sql, type: String, description: 要看执行计划的语句}

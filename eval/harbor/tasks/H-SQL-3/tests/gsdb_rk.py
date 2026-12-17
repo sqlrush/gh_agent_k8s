@@ -598,11 +598,24 @@ def observed_query_records(traj, table, column, prefix):
                 yield scan[1], section
 
 
+# v1.7.1 白名单申请编号与申请条目名(P-20261216-64816b、ext.xxx_64816b)是标识符:指纹尾巴「64816b」会被认成「64816 字节」
+_WL_IDENTIFIERS = re.compile(r"\bP-\d{8}-[0-9a-f]{6}\b|\bext\.[A-Za-z0-9_]+")
+
+
+def _without_wl_proposals(answer: str) -> str:
+    """数字核对不看「建议加入白名单的 SQL」区块(技能 propose 生成的申请:SQL、参数示例值、登记语句都不是实测数字;
+    propose 用 heredoc 传 SQL,它的输出也不算出处)与申请编号。老题的回答里没有这两样,结果不变。"""
+    blocks = run_path(str(Path(__file__).with_name("gsdb_wl_answer.py")))["blocks"]
+    for block in blocks(answer):
+        answer = answer.replace(block.text, "")
+    return _WL_IDENTIFIERS.sub("申请编号", answer)
+
+
 def answer_number_audit(traj):
     from gsdb_numeric_quality import audit_measurements
     from gsdb_number_sources import trajectory_observations
     sources = trajectory_observations(traj, tool_events, _SKILL_CALL, _is_forbidden_heredoc, user_question(traj), OPENCODE_DB)
-    return audit_measurements(final_answer(traj), sources, user_question(traj))
+    return audit_measurements(_without_wl_proposals(final_answer(traj)), sources, user_question(traj))
 
 
 @criterion(shared=True, description="回答中的确切实测数值有本轮出处或可由观测值推算")

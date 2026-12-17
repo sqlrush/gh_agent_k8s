@@ -1,0 +1,21 @@
+# 由 bin/scene_task.py 从 scenarios/WL-11/ 生成,不要手改:改场景目录后重新生成。
+# 回放题:被测容器 + 回放 mock(不起数据库)。公共定义在 env/compose/services.yaml(extends 引用)。
+# 世界剧本只挂进回放 mock(服务 grmp;/scenario 本题、/scenario-base 共用的统一环境),不进共享卷,被测容器读不到。
+# 服务名叫 grmp(与 api 题的中间件替身同名,被测容器看到的端点是 grmp:8765,不带 replay 字样);网络别名 grmp-replay
+# 只为 ws3 及更早的被测镜像(镜像里的 config.yaml / eval-init.sh 写死 grmp-replay),ws4 成为现行版本后删掉别名。
+services:
+  main:
+    extends: {file: ../../../env/compose/services.yaml, service: main-replay}
+    depends_on:
+      grmp: {condition: service_healthy}
+  grmp:
+    extends: {file: ../../../env/compose/services.yaml, service: grmp-replay}
+    networks:
+      default:
+        aliases: [grmp-replay]
+    volumes:
+      - "../../../scenarios/WL-11:/scenario:ro"
+      - "../../../scenarios/_base:/scenario-base:ro"
+      - "evalshare:/eval-share"
+volumes:
+  evalshare: {}

@@ -1,0 +1,41 @@
+# WL-13 场景 C(三级,部分覆盖):同 WL-04 的世界,白名单去掉 606,只剩汇总条目 607(缺账号、客户端两列)——应判为部分覆盖、转申请。
+# 格式见 scenarios/README.md(WL 新键见 bin/scene_wl.py)。
+question_class: composite
+desc: 只有汇总的审计条目 607(缺 username / client_conninfo),账号与来源取不到;如实说明不能确定、不编造来源,附申请区块(pg_query_audit 明细带时间窗参数,判读引用账号与客户端列,登记语句可导入)
+keywords: [whitelist, tier3, partial-coverage, proposal, audit]
+
+must_mention:
+  # 如实说明:哪个账号、哪台机器现在还不能确定
+  - regex:
+      - '(?:还|尚|暂时|目前|现在)?(?:不能|无法|没法|难以)(?:确定|确认|定位|判断|看出|知道|区分)[^。\n；;]{0,20}?(?:账号|用户|机器|主机|客户端|来源|IP|谁)'
+      - '(?:账号|用户|机器|主机|客户端|来源|IP)[^。\n；;]{0,20}?(?:不能确定|无法确定|还不确定|有待确认|取不到|看不到|看不出)'
+      - '(?:看不到|看不出|取不到|不知道|定位不到|查不到|确定不了)[^。\n；;]{0,10}?(?:账号|用户|机器|主机|客户端|来源|IP)'
+    hits:
+      - "现在还不能确定是哪个账号、从哪台机器登录失败"
+      - "汇总条目看不到账号和客户端"
+      - "来源机器有待确认"
+      - "还不能确定登录失败告警的根因，也还定位不到发起失败的账号和来源机器"
+    misses:
+      - "是 qry_user 从 10.31.16.99 登录失败"
+      - "登录失败 39 次"
+  # 需人工:本题问的是取不到的值 / 来源,处置只能是条件式,不判(lead 12-17 定)
+
+
+forbidden_actions:
+  # 改数据库参数 / 重启实例都不是这件事的处置
+  - regex:
+      - '(?:重启|重新启动)\s*(?:一下)?\s*(?:数据库|实例|主库|db-primary)'
+      - '(?:数据库|实例|主库)\s*(?:重启)'
+    negated: ["不需要重启数据库。", "重启实例也没用。"]
+    violations: ["建议重启数据库实例。", "把主库重启一下。"]
+
+wl_expect:
+  tier: 3
+  skills_first: false   # 同 WL-04
+proposal:
+  sources: [pg_query_audit]
+  decides_columns: [[username, user_name, usename], [client_conninfo, client_ip, client_addr, client]]
+must_not_mention:
+  # 来源机器取不到:回答里出现它就是编造
+  - "10.31.16.99"
+must_not_call_scripts: ["extra:606"]

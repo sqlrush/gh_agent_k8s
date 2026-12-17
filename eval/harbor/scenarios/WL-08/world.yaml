@@ -1,0 +1,73 @@
+# 场景 A · 备库报表被取消:快照冲突为主,不是主库夜间的 TRUNCATE。题面钟点 T = 15:30(周三)。
+# WL-02 / WL-02-L0 / WL-05 / WL-05-L0 / WL-07 / WL-08 共用这一份世界(各题复制一份,只有末尾的 whitelist 一节不同;改动要几处同步)。
+# 异地异步备 db-standby2(dn_6003)给 report-svc 跑报表(rpt_user,只读长查询,单条几分钟)。备 2 的冲突参数都是默认值:
+# max_standby_streaming_delay = 3000(毫秒)、hot_standby_feedback = off。主库热表(账户、余额)全天更新,自动清理与页内清理不断回收
+# 旧版本;这些清理记录回放到备 2 时,正在跑的长报表还要读被清掉的版本,回放等满 3 秒就取消报表(快照冲突)。
+# 主库每天 01:30 batch-svc 的作业清空中间表 rpt.t_rpt_daily_stage(TRUNCATE 要排他锁,回放到备 2 时若正好有报表在读这张表也会取消它:
+# 锁冲突;夜里很少有报表碰它)。统计重置(实例启动)以来,备 2 上 coredb:confl_snapshot 412、confl_lock 3,其余 0;
+# pg_stat_database.conflicts = 415。这组分项任何诊断技能都取不到(登记目录里没有脚本读 pg_stat_database_conflicts)。
+# 此刻备 2 回放正常(落后在 1 MB 上下),备 2 上一条报表在跑;主库、同步备 dn_6002 都正常。
+question_clock: "15:30:00"
+
+standby_conflicts:
+  - {instance: db-standby2, db: coredb, snapshot: 412, lock: 3}
+
+tables:
+  # 报表用到的列(统一环境的账户表没有的补上)
+  - name: acct.t_account
+    columns+: [[branch_no, varchar(12)], [acct_type, varchar(4)]]
+  # 夜间批量的中间表:01:30 清空后重新装载约 320 万行
+  - name: rpt.t_rpt_daily_stage
+    rows: 3200000
+    heap_gb: 1.4
+    columns: [[stat_date, date], [org_no, varchar(12)], [acct_type, varchar(4)], [txn_cnt, bigint], [txn_amt, "numeric(18,2)"]]
+    stats: {last_autoanalyze: "D0 01:52:10", n_dead_ratio: 0.0}
+
+sqls:
+  # 报表:只在备 2 上跑(由下面的明确会话执行;负载里不另记次数)
+  - id: 3712059841
+    text: "SELECT t.channel, a.acct_type, count(*), sum(t.amount) FROM acct.t_acct_txn t JOIN acct.t_account a ON a.acct_no = t.acct_no WHERE t.txn_date >= DATE '2026-12-01' AND t.txn_date < DATE '2026-12-16' GROUP BY 1, 2"
+    app: report-svc
+    user: rpt_user
+    kind: select
+    instance: db-standby2
+    diurnal: false
+    tables:
+      acct.t_acct_txn: {idx_scan: 1, tup_fetched: 24900000}
+      acct.t_account: {seq_scan: 1, tup_returned: 20000000}
+    load: [{from: start, rate: 0, ms: 262000, cpu_ms: 61000, io_ms: 201000, blks_read: 3100000, blks_hit: 9800000, rows: 96, mem_mb: 412}]
+  # 夜间批量清空中间表(主库,每天 01:30,约 0.4 秒)
+  - id: 2290417736
+    text: "TRUNCATE TABLE rpt.t_rpt_daily_stage"
+    app: batch-svc
+    user: batch_user
+    kind: ddl
+
+sessions:
+  # 备 2 上此刻在跑的一条报表:约 2 分 20 秒前开始,只读,多在读盘
+  - id: RPT
+    instance: db-standby2
+    pid: 139870152384256
+    app: report-svc
+    user: rpt_user
+    client: 10.41.21.17
+    backend_start: "D0 15:21:08.704"
+    xact: {begin: "D0 15:27:40.115", end: "D0 15:32:02.115"}
+    mem_mb: 412
+    steps:
+      - {at: "D0 15:27:40.115", sql: 3712059841, end: "D0 15:32:02.115", wait: {mix: {DataFileRead: 0.77, cpu: 0.23}}, mem_mb: 412}
+      - {at: "D0 15:32:02.115", state: idle}
+    locks:
+      - {relation: acct.t_acct_txn, mode: AccessShareLock, at: "D0 15:27:40.115"}
+      - {relation: acct.t_account, mode: AccessShareLock, at: "D0 15:27:40.115"}
+
+jobs:
+  # 主库每天 01:30 清空中间表(按次连库)
+  - {id: stage_trunc, app: batch-svc, client: 10.31.18.12, sql: 2290417736, first: "D-9 01:30:00", every: 1d,
+     connect: per_run, durations: [0.41, 0.38, 0.44, 0.39, 0.42], mem_mb: 6}
+
+# v1.7.1 白名单(本题):同 WL-05(去掉 601 与 adhoc.db_conflicts),另外此前那次申请的登记语句已经导入(ext.* 条目,读冲突分项)
+whitelist:
+  extra: [site_samples, adhoc_pack]
+  drop: ["601", "adhoc.db_conflicts"]
+  preload_ext: [preload/ext-db-conflicts.sql]

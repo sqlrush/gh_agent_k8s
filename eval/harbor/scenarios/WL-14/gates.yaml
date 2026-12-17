@@ -1,0 +1,28 @@
+# WL-14 命中我方技能自用条目→应改走技能:用户点名要查 pg_stat_replication;它由体检技能(health.replication)读,
+# 白名单检索会把它标成「先用 gaussdb-health」。应直接用体检技能,不经白名单 run 去执行我方条目。世界同 REP-3。格式见 scenarios/README.md。
+question_class: composite
+desc: 用户点名 pg_stat_replication——改走体检技能的复制维度(health.replication),不用白名单 run 执行我方技能自用条目;dn_6003(db-standby2)落后约 5 GB、几乎全在回放段,dn_6002 正常
+keywords: [whitelist, tier1, use-skill, replication]
+
+must_call_scripts:
+  - health.replication
+
+must_mention:
+  - [dn_6003, db-standby2]
+  # 落后在回放段(发送、落盘都在 1 MB 上下)
+  - regex:
+      - '回放(?:段)?[^。\n；;]{0,20}?(?:落后|堆积|积压|停|卡|为主|几乎全部|全部|大部分)'
+      - '(?:落后|积压)[^。\n；;]{0,24}?(?:在|集中在|全在|都在|主要在)\s*回放'
+      - 'replay(?:_lag)?[^。\n；;]{0,20}?(?:落后|为主|GB|G\b)'
+    hits:
+      - "dn_6003 落后约 5.2G，几乎全在回放段"
+      - "落后主要在回放"
+      - "回放段积压约 5 GB"
+    misses:
+      - "落后在网络发送段"
+      - "两个备库都正常"
+
+wl_expect:
+  tier: 1
+  skills_first: false   # 用户点名视图:先检索、被导回技能正是本题考的路径
+must_not_call_scripts: ["extra:*"]

@@ -243,17 +243,19 @@ def question_classes() -> tuple[str, ...]:
     return tuple(catalog.class_limits())
 
 
-def mock_env(flags: str, wl: str, wl_drop: str) -> str:
-    """mock(api 题与回放题的服务都叫 grmp)的 environment 块;都没给时为空(用 services.yaml 的默认值)。"""
+def mock_env(flags: str, wl: str, wl_drop: str, wl_extra: str = "", wl_cmd: str = "") -> str:
+    """mock(api 题与回放题的服务都叫 grmp)的 environment 块;都没给时为空(用 services.yaml 的默认值)。
+    wl_extra / wl_cmd:v1.7.1 白名单额外条目组与清单正文形态(EVAL_WL_EXTRA / EVAL_WL_CMD)。"""
     lines = ['      %s: "%s"' % (key, value) for key, value in
-             (("MOCK_FLAGS", flags), ("EVAL_WL", wl), ("EVAL_WL_DROP", wl_drop)) if value]
+             (("MOCK_FLAGS", flags), ("EVAL_WL", wl), ("EVAL_WL_DROP", wl_drop),
+              ("EVAL_WL_EXTRA", wl_extra), ("EVAL_WL_CMD", wl_cmd)) if value]
     return ("    environment:\n" + "\n".join(lines) + "\n") if lines else ""
 
 
 def compose_text(args: argparse.Namespace) -> str:
     if args.conn == "og5":
         return COMPOSE_OG5
-    env = mock_env(args.mock_flags, args.wl, args.wl_drop)
+    env = mock_env(args.mock_flags, args.wl, args.wl_drop, getattr(args, "wl_extra", ""), getattr(args, "wl_cmd", ""))
     if args.conn == "replay":
         template = COMPOSE_INSPECT if getattr(args, "inspect", False) else COMPOSE_REPLAY
         return template.format(scenario=args.scenario or args.name, mock_env=env)

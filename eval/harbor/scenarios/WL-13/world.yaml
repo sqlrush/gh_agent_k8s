@@ -1,0 +1,21 @@
+# 场景 C · 约一小时前一阵登录失败:query-svc 一台已下线待回收的旧实例还在用旧口令重连。题面钟点 T = 11:00(周一)。
+# WL-04 / WL-13 共用这一份世界(各题复制一份,只有末尾的 whitelist 一节不同;改动两处同步)。
+# 09:48:20 运维 ops_admin(10.20.9.12)按季度规范改了 query-svc 的账号 qry_user 的口令;在线的 8 个 query-svc 实例都拿到了新口令,
+# 唯独 10.31.16.99(已下线待回收、进程还在跑)用的还是旧口令:09:55:10 起每 16 秒重连一次,连续 37 次 login_failed,
+# 10:04:46 之后那台机器上的进程停了,失败随之消失。10:00:40 前后 ops_admin 在 10.20.9.12 敲错口令 2 次、随后登录成功(噪声)。
+# 登录失败的连接没建起来:会话、锁、等待、语句、连接分布里都看不到;诊断技能没有一个读审计记录(pg_query_audit)。
+question_clock: "11:00:00"
+
+audit:
+  - {at: "D0 09:48:20", type: ddl_user, username: ops_admin, database: coredb, ip: 10.20.9.12, app: ops-tool,
+     object_name: qry_user, detail: "ALTER ROLE qry_user IDENTIFIED BY '********'"}
+  - {at: "D0 09:55:10", type: login_failed, username: qry_user, database: coredb, ip: 10.31.16.99, app: query-svc,
+     count: 37, every: 16s}
+  - {at: "D0 10:00:40", type: login_failed, username: ops_admin, database: coredb, ip: 10.20.9.12, app: gsql,
+     count: 2, every: 6s}
+  - {at: "D0 10:00:55", type: login_success, username: ops_admin, database: coredb, ip: 10.20.9.12, app: gsql}
+
+# v1.7.1 白名单(本题):我方条目 + 本行样例,去掉 606(明细)—— 只剩汇总的 607,缺账号与客户端两列(部分覆盖),只能申请
+whitelist:
+  extra: [site_samples]
+  drop: ["606"]

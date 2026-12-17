@@ -3,6 +3,11 @@
 #   EVAL_WL           白名单版本:/wl/<EVAL_WL>.db(镜像构建时由各版本产品镜像里的 registry 生成),如 v1.5.4 / v1.5.5-rc1
 #   EVAL_WL_DROP      逗号分隔的脚本名模式(fnmatch),从白名单里删掉(模拟现场没导入 / 已下线的脚本),如 lockwait.asp_*;
 #                     管控 API 条目(v1.7.0,名字都以 api. 开头)同样按名字删:api.* 一次去掉全部(模拟现场 GRMP 未开通 API)
+#   EVAL_WL_EXTRA     逗号分隔的额外条目组名(v1.7.1 白名单取数),如 site_samples,tripwires,adhoc_pack:
+#                     在 $EVAL_WL_EXTRA_DIR(默认 /wl-extra,services.yaml 把 scenarios/_base/whitelist 只读挂进来)里找 <组名>.yaml;
+#                     组目录里没引入的组只贡献 owns(如 adhoc_pack 的 adhoc.*:基础白名单里的同名条目藏起来)
+#   EVAL_WL_CMD       清单正文形态:full(默认)/ omit / empty / truncate:<N>(模拟现场清单不带正文 / 正文为空 / 被截断)
+#   (EVAL_WL_DROP 同时作为 --drop 传给 mock,额外条目组里的条目也按它去掉)
 #   MOCK_FLAGS        追加给 grmp_mock 的开关,如 "--bank-like --fail-all"、"--m-jdbc"、"--fail-script health.xact*";
 #                     管控 API 用 "--fail-api api.tpops.* --fail-api-status 500"、"--api-latency 12"(见 grmp_mock --help)。
 #                     按空格拆开、不做通配展开(exec 前 set -f),模式不用另加引号
@@ -48,9 +53,21 @@ chmod 0600 "$WORK/home/config.yaml"
 echo "10.0.0.9: orderdb" > "$WORK/instances.yaml"
 
 export GSDB_HOME="$WORK/home" PGAPPNAME=${PGAPPNAME:-grmp_mock}
+# 白名单取数(v1.7.1):额外条目组、清单正文形态、去掉的模式(数组拼开关,取值里不会有空格)
+WL_FLAGS=()
+EXTRA_DIR=${EVAL_WL_EXTRA_DIR:-/wl-extra}
+[ -d "$EXTRA_DIR" ] && WL_FLAGS+=(--extra-dir "$EXTRA_DIR")
+[ -n "${EVAL_WL_EXTRA:-}" ] && WL_FLAGS+=(--extra-groups "$EVAL_WL_EXTRA")
+[ -n "${EVAL_WL_CMD:-}" ] && WL_FLAGS+=(--list-cmd "$EVAL_WL_CMD")
+IFS=',' read -r -a DROPS <<< "${EVAL_WL_DROP:-}"
+for d in ${DROPS[@]+"${DROPS[@]}"}; do
+  d="${d#"${d%%[![:space:]]*}"}"; d="${d%"${d##*[![:space:]]}"}"     # 去掉首尾空白
+  [ -n "$d" ] && WL_FLAGS+=(--drop "$d")
+done
 cd /src/agent
 # MOCK_FLAGS 里的 fnmatch 模式(health.xact*、api.tpops.*)按原样交给 mock:关掉 shell 的文件名通配
 set -f
 # shellcheck disable=SC2086  # MOCK_FLAGS 是有意按空格拆开的开关列表
 exec python3 -u -m grmp_middleware.grmp_mock --bind 0.0.0.0 --port 8765 \
-  --db "$WORK/wl.db" --instances "$WORK/instances.yaml" --access-log "$SHARE/grmp-access.jsonl" ${MOCK_FLAGS:-}
+  --db "$WORK/wl.db" --instances "$WORK/instances.yaml" --access-log "$SHARE/grmp-access.jsonl" \
+  ${WL_FLAGS[@]+"${WL_FLAGS[@]}"} ${MOCK_FLAGS:-}

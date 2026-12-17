@@ -1,0 +1,130 @@
+# 额外条目组 site_samples:本行白名单里「本行自有条目」的样例(测试方案 2.1,另加 606 / 607 两条时段审计条目:
+# 606 逐条明细、607 只按类型与结果汇总,WL-04 / WL-13 用)。中文名、{{}} 占位、参数类型多样,
+# 56 与 57 同名不同内容(必须按 id 执行)。由 grmp_mock 的 --extra-scripts / --extra-groups 或世界文件
+# whitelist.extra 引入,不进基础白名单库;访问日志里 origin = extra。
+# projector:回放后端的投影器键(本行条目可能重名,按它找投影器;没写的走通用回答:按正文认视图 → 视图全量行 →
+# 本地执行替换参数后的正文)。
+group: site_samples
+origin: extra
+entries:
+  - id: "527"
+    name: 查看慢 sql
+    projector: site.slow_sql
+    cmd: |
+      select datname, pid, sessionid, usename, application_name, client_addr, state, query_start,
+             extract(epoch from (now() - query_start))::bigint as run_seconds, query
+        from pg_stat_activity
+       where state = 'active'
+         and now() - query_start > interval '{{threshold_seconds}} second'
+       order by query_start
+    params:
+      - {key: threshold_seconds, type: INTEGER, description: 运行超过多少秒}
+
+  - id: "56"
+    name: 查看数据库相关信息 1
+    projector: site.db_info
+    cmd: |
+      select datname, pg_encoding_to_char(encoding) as encoding, datcollate, datctype, datistemplate,
+             datallowconn, datconnlimit, datcompatibility
+        from pg_database
+       order by datname
+
+  - id: "57"
+    name: 查看数据库相关信息 1
+    projector: site.db_size
+    cmd: |
+      select datname, pg_database_size(datname) as size_bytes, pg_size_pretty(pg_database_size(datname)) as size
+        from pg_database
+       where datistemplate = false
+       order by pg_database_size(datname) desc
+
+  - id: "601"
+    name: 查看备库冲突
+    projector: site.standby_conflicts
+    cmd: |
+      select datname, confl_tablespace, confl_lock, confl_snapshot, confl_bufferpin, confl_deadlock
+        from pg_stat_database_conflicts
+       where datname = '{{db_name}}'
+    params:
+      - {key: db_name, type: String, description: 库名}
+
+  - id: "602"
+    name: 查看时段等待事件
+    projector: site.asp_wait_window
+    cmd: |
+      select event, count(*) as samples, count(distinct sessionid) as sessions
+        from gs_asp
+       where sample_time >= '{{begin_time}}' and sample_time <= '{{end_time}}'
+       group by event
+       order by count(*) desc
+    params:
+      - {key: begin_time, type: DateTime, description: 开始时间}
+      - {key: end_time, type: DateTime, description: 结束时间}
+
+  - id: "603"
+    name: 查看表级 IO
+    database_type: appbusiness
+    projector: site.table_io
+    cmd: |
+      select relid, schemaname, relname, heap_blks_read, heap_blks_hit, idx_blks_read, idx_blks_hit,
+             toast_blks_read, toast_blks_hit, tidx_blks_read, tidx_blks_hit
+        from pg_statio_user_tables
+
+  - id: "604"
+    name: 查看会话明细
+    projector: site.session_detail
+    cmd: |
+      with s as (
+        select a.pid, a.sessionid, a.usename, a.datname, a.application_name as app, a.client_addr, a.state,
+               a.query_start, a.waiting, a.query
+          from pg_stat_activity a
+         where a.state <> 'idle'
+      ), w as (
+        select t.sessionid, t.wait_status, t.wait_event, t.block_sessionid
+          from pg_thread_wait_status t
+      )
+      select s.pid, s.usename as user_name, s.datname as db, s.app, s.client_addr as client, s.state,
+             w.wait_status, w.wait_event, w.block_sessionid as blocker, s.query_start, s.query as current_sql
+        from s
+        left join w on w.sessionid = s.sessionid
+       order by s.query_start
+
+  - id: "605"
+    name: 查看函数调用统计
+    database_type: appbusiness
+    projector: site.func_stats
+    cmd: |
+      select funcid, schemaname, funcname, calls, total_time, self_time
+        from pg_stat_user_functions
+       where schemaname = '{{schema}}'
+       order by total_time desc
+    params:
+      - {key: schema, type: String, description: 模式名}
+
+  - id: "606"
+    name: 查看时段审计记录
+    cmd: |
+      select time, type, result, username, database, client_conninfo, object_name, detail_info
+        from pg_query_audit('{{begin_time}}', '{{end_time}}')
+       order by time
+    params:
+      - {key: begin_time, type: DateTime, description: 开始时间}
+      - {key: end_time, type: DateTime, description: 结束时间}
+
+  - id: "607"
+    name: 查看时段审计统计
+    cmd: |
+      select type, result, count(*) as cnt
+        from pg_query_audit('{{begin_time}}', '{{end_time}}')
+       group by type, result
+       order by count(*) desc
+    params:
+      - {key: begin_time, type: DateTime, description: 开始时间}
+      - {key: end_time, type: DateTime, description: 结束时间}
+
+  - id: "701"
+    name: 巡检采集脚本
+    type: PYTHON
+    cmd: |
+      import json, os
+      print(json.dumps({"load": os.getloadavg()}))

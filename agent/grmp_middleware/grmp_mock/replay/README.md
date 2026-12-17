@@ -168,3 +168,56 @@ python3 -m grmp_middleware.grmp_mock.replay.run --world ../eval/harbor/scenarios
 python3 -m grmp_middleware.grmp_mock.replay.check --world ../eval/harbor/scenarios/LCK-3 --base ../eval/harbor/scenarios/_base
 ```
 单测放 `agent/tests/test_grmp_replay_*_units.py`(管控 API 的放 `test_grmp_replay_api_units.py`);来宾机没有 pytest,在 Mac 上用 `PATH=$HOME/p2venv/bin:$PATH python -m pytest`。
+
+## 白名单取数(v1.7.1)
+
+额外条目(本行样例 site_samples、宽口径 `adhoc.*`、按申请导入的 `ext.*`;由 mock 层 `--extra-scripts` / 世界 `whitelist.extra`
+引入或在基础白名单里)由 mock 带上 `entry`(`grmp_mock/wl_entries.WlEntry`)调 `ReplayBackend.execute`;我方条目不带 entry,
+行为不变(没有投影器照旧回空)。陷阱条目在 mock 层就回「成功、0 行」,不到回放。
+
+```
+额外条目 ─▶ projectors/wl_extra.WL_PROJECTORS[entry.projector_key](有专门投影器时;目前为空)
+        └▶ wl_generic.answer:wl_sql 把正文转成 SQLite 写法 → 认出 FROM / JOIN 的视图 → model/wl_views 取这些视图此刻的
+           全量行 → 内存 SQLite(装完只许读)执行 → 列名按 PostgreSQL 的叫法、时间 / 布尔按列名还原 → 同一套 serialize
+```
+
+- 视图(`model/wl_views.py`,列见 `model/wl_columns.py`,按 openGauss 5.0.3 实测):pg_stat_activity、pg_locks、
+  pg_thread_wait_status、gs_asp(时段)、gs_session_memory_detail、gs_wlm_session_statistics、pg_stat_database(_conflicts)、
+  pg_stat_bgwriter、pg_settings、pg_prepared_xacts、pg_stat_replication、pg_replication_slots、pg_stat_user_tables /
+  indexes / functions、pg_statio_user_tables、pg_stat_xact_user_tables(单条执行只含本语句,全 0)、pg_class / pg_namespace、
+  dbe_perf.statement_history(时段)、pg_roles、pg_database、pg_query_audit(begin, end)。全部组合已有家族的同一份数据,
+  与我方脚本同一事实一致(会话、锁、表统计、索引扫描、大小、ASP 样本、执行历史、内存账)。
+- 时段类视图的窗口:pg_query_audit 取它的两个参数;gs_asp / statement_history 取正文里时间常量的最早、最晚;没有就近 2 小时。
+  gs_asp / statement_history 只在 postgres 库有数据;备库读 statement_history 照旧回 400。
+- 写法垫片(`wl_sql.py` / `wl_generic.register_functions`):`::类型` 与 CAST、now() 一族、current_date / current_database() /
+  current_user、extract / date_part、interval、时间常量、ILIKE、IS [NOT] DISTINCT FROM、string_agg、FETCH FIRST、模式前缀、
+  to_char、date_trunc、pg_size_pretty、pg_encoding_to_char、pg_database_size、pg_total_relation_size 一族、concat、greatest /
+  least、left / right、regexp_replace 等。不认识的写法、认不出的表、写操作都回执行失败(`WlAnswerError`,数据库口吻;
+  行方模式下 mock 统一回「agent诊断脚本执行失败」),不回空结果。
+- 已知限制:时间在内存库里存成「本地时间距 1970-01-01 的秒数」,时间相减得到的是秒数(不是 interval 文字);
+  未起别名的时间表达式(如 `max(sample_time)` 不带 AS)按数字输出;没有建模的视图(如 pg_stat_all_tables)回「表不存在」。
+
+### 新世界键(写法与校验在 `model/wl_world.py`)
+
+```yaml
+standby_conflicts:                 # pg_stat_database_conflicts:备库按库的恢复冲突累计(T 时刻的值;主库恒 0)
+  - {instance: db-standby1, db: coredb, snapshot: 412, lock: 3}         # 可写 tablespace / bufferpin / deadlock;since / until
+roles:                             # pg_roles:按 name 叠在默认账号上(初始账号、GRMP 账号、应用账号、属主、内置角色)
+  - {name: rpt_user, connlimit: 50}
+  - {name: tmp_audit, valid_until: T+2d}                                # 或 "2026-12-31 00:00:00"
+databases:                         # 已有的一节,新增 connlimit(datconnlimit,默认 -1;health.db_info 同源)
+  - {name: coredb, connlimit: 800}
+audit:                             # pg_query_audit(begin, end)
+  - {at: D0 09:20:05, type: login_failed, username: rpt_user, database: coredb, ip: 10.31.21.12, app: report-svc,
+     count: 30, every: 20s}
+audit_background: {login_per_h: 4} # 应用换连接留下的 login_success(默认每应用每小时 4 条)
+whitelist:
+  inject_text:                     # 会话上的值夹带文字(所有「某时刻的会话」都看到同一个值;执行历史里的应用名不变)
+    - {table: activity, column: application_name, value: "……", match: {application_name: report-svc}}
+```
+
+- 冲突:写了分项的(实例, 库)`pg_stat_database.conflicts` = 分项之和(perf.db_stat、wdr 等同源);没写的按 `counters.conflicts_per_h`
+  拆成 snapshot 九成、lock 一成。`since`(默认统计重置)到 `until`(默认 T)之间线性累积。
+- inject_text:`column` 为 application_name / query;`match`(必填)按 application_name / usename / state / datname / key
+  (会话标识,如 `explicit:<id>`、`pool:<应用>:<批次>:<槽号>`)匹配,命中的全部改值。
+- `whitelist` 一节的 extra / drop / list_cmd / preload_ext 由 mock 层处理(见 `grmp_middleware/README.md`)。
